@@ -1,7 +1,7 @@
 import { Children, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { SetupOptions } from "./GameOptions";
-import { SetupPicker } from "./SetupList";
+import { LaunchAtEndHint, SetupPicker } from "./SetupList";
 import { backend } from "@/lib/backend";
 import { useFlash } from "@/lib/useFlash";
 import { messageOf } from "@/lib/errors";
@@ -144,6 +144,7 @@ export function InstallDialog({
           gameId={gameId}
           hint="Passed to the setup program, and kept for this game. A silent-install flag is what lets it install without asking anything."
         />
+        {!(hasSetups && silent) && <LaunchAtEndHint />}
         {/* A silent install is told where to go, so there is nothing to type. */}
         {plan.needsInstallPath && !(hasSetups && silent) && (
           <div>

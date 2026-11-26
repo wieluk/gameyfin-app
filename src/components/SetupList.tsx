@@ -196,6 +196,16 @@ export function SetupList({ setups, selected, onToggle, onMove, disabled = false
   );
 }
 
+/** A game an installer starts itself skips the save restore and the backup after playing. */
+export function LaunchAtEndHint() {
+  return (
+    <p className="text-[0.6875rem] leading-relaxed text-foreground/45">
+      If the installer offers to start the game when it finishes, untick that. Start it from
+      Gameyfin so your saves sync.
+    </p>
+  );
+}
+
 /** Every other program in the download, folded away, for when the names gave nothing away. */
 function OtherPrograms({ setups, selected, onToggle, disabled }: ListProps) {
   return (

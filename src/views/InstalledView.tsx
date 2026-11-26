@@ -5,7 +5,7 @@ import { Alert } from "@/components/Alert";
 import { FolderActions } from "@/components/FolderActions";
 import { LaunchOptions, SetupOptions } from "@/components/GameOptions";
 import { PrefixOptions } from "@/components/PrefixOptions";
-import { SetupPicker } from "@/components/SetupList";
+import { LaunchAtEndHint, SetupPicker } from "@/components/SetupList";
 import { ShortcutOptions } from "@/components/ShortcutOptions";
 import { TransferProgress } from "@/components/TransferProgress";
 import { UninstallDialog, type UninstallOptions } from "@/components/UninstallDialog";
@@ -566,6 +566,11 @@ function InstalledSetups({ gameId }: { gameId: number }) {
           {selected.length > 1 ? `Install ${selected.length} setups` : "Install"}
         </Button>
       </div>
+      {!silent && (
+        <div className="mt-2">
+          <LaunchAtEndHint />
+        </div>
+      )}
       {error && (
         <Alert inline className="mt-2">
           {error}
