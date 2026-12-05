@@ -50,9 +50,9 @@
       groupName: "archive crates",
     },
     {
-      // Only one gtk may link GTK 3, and Tauri's is 0.18.
+      // Only one gtk may link GTK 3, and Tauri's is 0.19 (from 2.13). Move them with Tauri.
       matchPackageNames: ["gtk", "gdkwayland-sys"],
-      allowedVersions: "<0.19",
+      allowedVersions: "<0.20",
     },
     {
       // A .deb built on a newer Ubuntu needs its newer libraries, which older systems lack.
