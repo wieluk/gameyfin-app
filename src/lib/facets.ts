@@ -4,6 +4,7 @@ import type { Game, LibraryEntry } from "@/types";
 /** Where each filter reads its values from. One place, so nothing is filtered on but not offered. */
 export const FACET_VALUES: Record<FacetKey, (game: Game) => string[]> = {
   genre: (game) => game.genres,
+  series: (game) => game.series,
   developer: (game) => game.developers,
   publisher: (game) => game.publishers,
   theme: (game) => game.themes,
@@ -15,6 +16,7 @@ export const FACET_VALUES: Record<FacetKey, (game: Game) => string[]> = {
 
 export const FACET_LABELS: Record<FacetKey, string> = {
   genre: "All genres",
+  series: "All series",
   developer: "All developers",
   publisher: "All publishers",
   theme: "All themes",

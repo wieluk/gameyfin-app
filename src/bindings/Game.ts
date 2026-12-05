@@ -13,4 +13,8 @@ release: string | null,
 /**
  * ISO-8601 instants. Absent from catalogues cached before they were read.
  */
-createdAt: string | null, updatedAt: string | null, userRating: number | null, criticRating: number | null, platforms: Array<string>, genres: Array<string>, themes: Array<string>, publishers: Array<string>, developers: Array<string>, features: Array<string>, keywords: Array<string>, perspectives: Array<string>, collectionIds: Array<number>, cover: Image | null, header: Image | null, images: Array<Image>, videoUrls: Array<string>, metadata: GameMetadata, };
+createdAt: string | null, updatedAt: string | null, userRating: number | null, criticRating: number | null, platforms: Array<string>, 
+/**
+ * Series or franchise, from Gameyfin 2.8.
+ */
+series: Array<string>, genres: Array<string>, themes: Array<string>, publishers: Array<string>, developers: Array<string>, features: Array<string>, keywords: Array<string>, perspectives: Array<string>, collectionIds: Array<number>, cover: Image | null, header: Image | null, images: Array<Image>, videoUrls: Array<string>, metadata: GameMetadata, };

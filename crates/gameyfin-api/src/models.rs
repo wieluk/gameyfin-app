@@ -104,6 +104,9 @@ pub struct Game {
     pub critic_rating: Option<i32>,
     #[serde(default, deserialize_with = "string_list")]
     pub platforms: Vec<String>,
+    /// Series or franchise, from Gameyfin 2.8.
+    #[serde(default, deserialize_with = "string_list")]
+    pub series: Vec<String>,
     #[serde(default, deserialize_with = "string_list")]
     pub genres: Vec<String>,
     #[serde(default, deserialize_with = "string_list")]
@@ -257,10 +260,12 @@ mod tests {
     #[test]
     fn null_lists_read_as_empty() {
         let game: Game = serde_json::from_str(
-            r#"{"id":1,"title":"Celeste","images":null,"videoUrls":null,"collectionIds":null,"genres":null}"#,
+            r#"{"id":1,"title":"Celeste","images":null,"videoUrls":null,"collectionIds":null,"genres":null,"series":null}"#,
         )
         .unwrap();
         assert!(game.images.is_empty() && game.video_urls.is_empty() && game.genres.is_empty());
+        // Hilla sends null for a game in no series; servers before 2.8 send nothing.
+        assert!(game.series.is_empty());
     }
 
     #[test]

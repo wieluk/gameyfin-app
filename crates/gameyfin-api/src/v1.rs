@@ -93,6 +93,9 @@ struct GameV1 {
     genres: Vec<String>,
     #[serde(default)]
     themes: Vec<String>,
+    /// From Gameyfin 2.8.1.
+    #[serde(default)]
+    series: Vec<String>,
     #[serde(default)]
     features: Vec<String>,
     #[serde(default)]
@@ -153,6 +156,7 @@ impl From<GameV1> for Game {
             user_rating: g.user_rating,
             critic_rating: g.critic_rating,
             platforms: g.platforms,
+            series: g.series,
             genres: g.genres,
             themes: g.themes,
             publishers: g.publishers,
@@ -471,7 +475,9 @@ mod tests {
         v1["externalIds"] =
             json!([{ "provider": "org.gameyfin.plugins.metadata.steam", "id": "504230" }]);
         v1["fileSize"] = json!(42);
+        v1["series"] = json!(["Celeste"]);
         let game: Game = serde_json::from_value::<GameV1>(v1).unwrap().into();
+        assert_eq!(game.series, ["Celeste"]);
 
         assert_eq!(
             (game.id, game.library_id, game.title.as_str()),

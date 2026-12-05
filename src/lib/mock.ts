@@ -26,6 +26,7 @@ function entry(
       criticRating: null,
       platforms: ["Windows"],
       genres: [genre],
+      series: [],
       developers: [],
       publishers: [],
       themes: [],

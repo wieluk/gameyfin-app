@@ -20,6 +20,12 @@ describe("matchesFacets", () => {
     expect(matchesFacets(platformer, { ...NO_FACETS, theme: "Horror" })).toBe(false);
   });
 
+  it("narrows on a series, which servers before 2.8 never send", () => {
+    const hades = game({ series: ["Hades"] });
+    expect(matchesFacets(hades, { ...NO_FACETS, series: "Hades" })).toBe(true);
+    expect(matchesFacets(game({}), { ...NO_FACETS, series: "Hades" })).toBe(false);
+  });
+
   it("requires every chosen filter, not just one", () => {
     const both = game({ themes: ["Comedy"], keywords: ["pixel art"] });
     expect(

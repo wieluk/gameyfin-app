@@ -89,6 +89,8 @@ export function GameDetail({
           )}
           {stopError && <Alert className="mb-5">{stopError}</Alert>}
 
+          {game.comment?.trim() && <Note text={game.comment} />}
+
           {/* Side by side where there is room, as on the web interface; stacked when narrow. */}
           <div className="mb-5 flex flex-col gap-5 lg:flex-row lg:gap-8">
             {game.summary && (
@@ -227,13 +229,14 @@ function StopButton({
 }
 
 /**
- * Genres, themes and features, each a filter: pressing one narrows the library to it, the
- * way the same tags do on the web interface.
+ * Series, genres, themes and features, each a filter: pressing one narrows the library to it,
+ * the way the same tags do on the web interface.
  */
 function Tags({ game, onFilter }: { game: LibraryEntry["game"]; onFilter: () => void }) {
   const { setFacet, setAdvanced } = useLibraryView();
 
   const groups: [FacetKey, string[]][] = [
+    ["series", game.series],
     ["genre", game.genres],
     ["theme", game.themes],
     ["feature", game.features],
@@ -249,7 +252,9 @@ function Tags({ game, onFilter }: { game: LibraryEntry["game"]; onFilter: () => 
         <button
           key={`${key}:${value}`}
           type="button"
-          title={`Show every game with this ${key}`}
+          title={
+            key === "series" ? "Show every game in this series" : `Show every game with this ${key}`
+          }
           onClick={() => {
             setFacet(key, value);
             // The row the filter lands in, so the user can see and undo what just happened.
@@ -262,6 +267,22 @@ function Tags({ game, onFilter }: { game: LibraryEntry["game"]; onFilter: () => 
         </button>
       ))}
     </div>
+  );
+}
+
+/** The admin's note on the game, often how to install it, shown above the summary as on the web. */
+function Note({ text }: { text: string }) {
+  return (
+    <section
+      aria-label="Information"
+      className="mb-5 rounded-xl border border-default-200 bg-default-100/60 px-4 py-3"
+    >
+      <h3 className="mb-1.5 flex items-center gap-1.5 text-xs font-semibold text-foreground/80">
+        <Icon name="info" className="h-3.5 w-3.5" />
+        Information
+      </h3>
+      <Summary text={text} className="text-sm leading-relaxed text-foreground/75" />
+    </section>
   );
 }
 

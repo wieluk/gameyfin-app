@@ -20,6 +20,7 @@ export const CARD_SIZES: CardSize[] = ["small", "medium", "large"];
 /** A filter on one of the game's list-valued fields. Null means "any". */
 export interface FacetFilters {
   genre: string | null;
+  series: string | null;
   developer: string | null;
   publisher: string | null;
   theme: string | null;
@@ -33,6 +34,7 @@ export type FacetKey = keyof FacetFilters;
 
 export const NO_FACETS: FacetFilters = {
   genre: null,
+  series: null,
   developer: null,
   publisher: null,
   theme: null,

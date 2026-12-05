@@ -16,6 +16,7 @@ export function testGame(overrides: Partial<Game> = {}): Game {
     criticRating: null,
     platforms: [],
     genres: [],
+    series: [],
     developers: [],
     publishers: [],
     themes: [],

@@ -28,7 +28,12 @@ pub struct CachedCatalog {
     pub libraries: Vec<Library>,
     /// Where the next delta sync starts, on a server that has one.
     pub games_synced_at: Option<String>,
+    /// [`CATALOG_FORMAT`] when written. Older games lack fields a delta would never fill in.
+    pub format: u32,
 }
+
+/// Raised when [`Game`] gains a field, so cached games are read again once. 1: series.
+pub const CATALOG_FORMAT: u32 = 1;
 
 /// A one-way flag that tasks can wait on, for "startup has read the settings file".
 #[derive(Debug)]
@@ -729,8 +734,13 @@ impl AppState {
             )));
         self.library.load(config_dir.clone()).await;
 
-        let catalog: CachedCatalog =
+        let mut catalog: CachedCatalog =
             crate::persist::read_json_or_default(&config_dir.join(CATALOG_FILE)).await;
+        if catalog.format < CATALOG_FORMAT {
+            // Kept for the offline view; dropping the sync point makes the next refresh read all.
+            catalog.games_synced_at = None;
+            catalog.format = CATALOG_FORMAT;
+        }
         *write(&self.offline_catalog) = catalog;
 
         let settings =
@@ -1167,6 +1177,34 @@ mod tests {
         reloaded.restore(dir.clone()).await;
         assert_eq!(reloaded.games().await.unwrap()[0].title, "Hades");
         assert_eq!(reloaded.libraries().await.unwrap()[0].name, "Main");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_catalogue_cached_before_a_new_field_is_read_whole_once() {
+        let dir = scratch("catalog-format");
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = serde_json::json!({ "games": [a_game(4, "Hades")], "gamesSyncedAt": "2026-11-01T10:00:00Z" });
+        std::fs::write(dir.join(CATALOG_FILE), old.to_string()).unwrap();
+
+        let state = AppState::default();
+        state.restore(dir.clone()).await;
+        let cached = read(&state.offline_catalog).clone();
+        assert_eq!(
+            cached.games[0].title, "Hades",
+            "still there for the offline view"
+        );
+        assert_eq!(cached.games_synced_at, None);
+        assert_eq!(cached.format, CATALOG_FORMAT);
+
+        let current = serde_json::json!({ "games": [a_game(4, "Hades")], "gamesSyncedAt": "2026-11-01T10:00:00Z", "format": CATALOG_FORMAT });
+        std::fs::write(dir.join(CATALOG_FILE), current.to_string()).unwrap();
+        let state = AppState::default();
+        state.restore(dir.clone()).await;
+        assert_eq!(
+            read(&state.offline_catalog).games_synced_at.as_deref(),
+            Some("2026-11-01T10:00:00Z")
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

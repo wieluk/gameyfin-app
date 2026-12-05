@@ -5,13 +5,15 @@
 The **Library** page shows every game on your server.
 
 - **Search** by title, and pick a single library if your server has several.
-- **Filters**: genre, developer, publisher, theme, feature, perspective, keyword, platform
-  and rating. Tags on a game's page are clickable and filter by that value.
+- **Filters**: genre, series, developer, publisher, theme, feature, perspective, keyword,
+  platform and rating. Series needs Gameyfin 2.8 or newer. Tags on a game's page are
+  clickable and filter by that value.
 - **Sort** by title, last played, playtime or size.
 - **Cover size**: small, medium or large.
 
 Click a game for its details: description, playtime, release, developer, photos and
-trailers.
+trailers. A note your server's admin added to the game, often how to install it, shows above
+the description.
 
 ## Downloads
 
