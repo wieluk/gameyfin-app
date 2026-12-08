@@ -10,7 +10,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import type { AxisEvent } from "@/bindings/AxisEvent";
 import type { ButtonEvent } from "@/bindings/ButtonEvent";
 import type { ConnectionEvent } from "@/bindings/ConnectionEvent";
-import { isMockBackend } from "@/lib/backend";
+import { backend, isMockBackend } from "@/lib/backend";
 import {
   activateFocused,
   clearPadFocus,
@@ -58,12 +58,7 @@ export function useGamepad() {
         scrollByStick(event.payload);
       });
       const connection = await listen<ConnectionEvent>("gamepad-connection", (event) => {
-        const { connected, name } = event.payload;
-        const arriving = connected && !useCouch.getState().connected;
-        setConnected(connected, name);
-        // The large layout follows a pad arriving, not a switch to another, which would undo
-        // the user turning it off.
-        if (arriving && context.current.couchAuto) setCouch(true);
+        applyConnection(event.payload);
       });
 
       if (cancelled) {
@@ -73,7 +68,19 @@ export function useGamepad() {
         return;
       }
       unlisteners.push(button, axis, connection);
+
+      // A pad found at startup is announced before these listeners exist: ask for it.
+      const current = await backend.gamepadConnection().catch(() => null);
+      if (current && !cancelled) applyConnection(current);
     })();
+
+    function applyConnection({ connected, name }: ConnectionEvent) {
+      const arriving = connected && !useCouch.getState().connected;
+      setConnected(connected, name);
+      // The large layout follows a pad arriving, not a switch to another, which would undo
+      // the user turning it off.
+      if (arriving && context.current.couchAuto) setCouch(true);
+    }
 
     function handleButton({ button, repeat }: ButtonEvent) {
       switch (button) {

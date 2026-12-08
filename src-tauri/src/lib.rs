@@ -303,6 +303,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             ipc::session::connection_status,
+            ipc::session::gamepad_connection,
             ipc::session::server_version,
             ipc::session::probe_server,
             ipc::session::set_server_url,

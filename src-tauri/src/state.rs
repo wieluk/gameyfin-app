@@ -623,6 +623,13 @@ impl AppState {
         self.gamepad.get().is_some_and(|handle| handle.connected())
     }
 
+    pub fn gamepad_connection(&self) -> crate::gamepad::ConnectionEvent {
+        self.gamepad
+            .get()
+            .map(|handle| handle.connection())
+            .unwrap_or_default()
+    }
+
     pub fn apply_gamepad_settings(&self) {
         let settings = self.settings();
         if let Some(handle) = self.gamepad.get() {

@@ -87,10 +87,10 @@ struct AxisEvent {
 }
 
 /// Whether a controller is attached at all.
-#[derive(Debug, Clone, Serialize, ts_rs::TS)]
+#[derive(Default, Debug, Clone, Serialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
-struct ConnectionEvent {
+pub struct ConnectionEvent {
     connected: bool,
     /// The pad's name, for showing which one is in use.
     name: Option<String>,
@@ -102,6 +102,7 @@ pub struct Handle {
     enabled: Arc<AtomicBool>,
     focused: Arc<AtomicBool>,
     connected: Arc<AtomicBool>,
+    name: Arc<std::sync::RwLock<Option<String>>>,
     deadzone: Arc<std::sync::RwLock<f32>>,
 }
 
@@ -111,6 +112,7 @@ impl Handle {
             enabled: Arc::new(AtomicBool::new(enabled)),
             focused: Arc::new(AtomicBool::new(true)),
             connected: Arc::new(AtomicBool::new(false)),
+            name: Arc::default(),
             deadzone: Arc::new(std::sync::RwLock::new(deadzone as f32)),
         }
     }
@@ -140,8 +142,19 @@ impl Handle {
         self.connected.load(Ordering::Relaxed)
     }
 
-    fn set_connected(&self, connected: bool) {
-        self.connected.store(connected, Ordering::Relaxed);
+    /// The pad in use and its name, for a window that missed the `gamepad-connection` event.
+    pub fn connection(&self) -> ConnectionEvent {
+        ConnectionEvent {
+            connected: self.connected(),
+            name: self.name.read().ok().and_then(|name| name.clone()),
+        }
+    }
+
+    fn set_connection(&self, name: Option<&str>) {
+        if let Ok(mut slot) = self.name.write() {
+            *slot = name.map(str::to_string);
+        }
+        self.connected.store(name.is_some(), Ordering::Relaxed);
     }
 
     fn focused(&self) -> bool {
@@ -404,7 +417,7 @@ fn run(app: AppHandle, handle: Handle) {
             if connected {
                 connected = false;
                 announced = None;
-                handle.set_connected(false);
+                handle.set_connection(None);
                 let _ = app.emit(
                     "gamepad-connection",
                     ConnectionEvent {
@@ -433,7 +446,7 @@ fn run(app: AppHandle, handle: Handle) {
             if connected {
                 connected = false;
                 announced = None;
-                handle.set_connected(false);
+                handle.set_connection(None);
                 tracing::info!("controller disconnected");
                 let _ = app.emit(
                     "gamepad-connection",
@@ -458,7 +471,7 @@ fn run(app: AppHandle, handle: Handle) {
             repeater = Repeater::new();
             left_trigger = TriggerState::default();
             right_trigger = TriggerState::default();
-            handle.set_connected(true);
+            handle.set_connection(Some(pad.name()));
             let _ = app.emit(
                 "gamepad-connection",
                 ConnectionEvent {

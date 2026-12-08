@@ -5,6 +5,7 @@
 
 import type { AppNotification } from "@/bindings/AppNotification";
 import type { ConflictChoice } from "@/bindings/ConflictChoice";
+import type { ConnectionEvent } from "@/bindings/ConnectionEvent";
 import type { ConnectionStatus } from "@/bindings/ConnectionStatus";
 import type { FixMatch } from "@/bindings/FixMatch";
 import type { GameOptions } from "@/bindings/GameOptions";
@@ -144,6 +145,7 @@ export const backend = {
   openUrl: (url: string) => invoke<void>("open_url", { url }),
 
   connectionStatus: () => invoke<ConnectionStatus>("connection_status"),
+  gamepadConnection: () => invoke<ConnectionEvent>("gamepad_connection"),
   serverVersion: () => invoke<string | null>("server_version"),
   probeServer: (url: string) => invoke<ServerProbe>("probe_server", { url }),
   setServerUrl: (url: string) => invoke<string>("set_server_url", { url }),

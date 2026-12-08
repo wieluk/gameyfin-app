@@ -232,6 +232,14 @@ pub async fn quit_app(app: AppHandle) -> CommandResult<()> {
     Ok(())
 }
 
+/// The controller in use now, for a window that started listening after it was announced.
+#[tauri::command]
+pub async fn gamepad_connection(
+    state: State<'_, AppState>,
+) -> CommandResult<crate::gamepad::ConnectionEvent> {
+    Ok(state.gamepad_connection())
+}
+
 #[tauri::command]
 pub async fn get_settings(state: State<'_, AppState>) -> CommandResult<PublicSettings> {
     // Same reason as `connection_status`: defaults are not this user's settings.
