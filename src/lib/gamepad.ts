@@ -44,7 +44,7 @@ function boxOf(element: HTMLElement): Box {
 }
 
 /** Move focus one step in a direction. Returns whether anything moved. */
-export function moveFocus(direction: Direction): boolean {
+export function moveFocus(direction: Direction, repeat = false): boolean {
   const elements = navigableElements();
   if (elements.length === 0) return false;
 
@@ -56,23 +56,28 @@ export function moveFocus(direction: Direction): boolean {
     // Nothing focused yet, so a direction press means "start here".
     const first = pickFirst(elements.map(boxOf));
     if (first === null) return false;
-    focus(elements[first]);
+    focus(elements[first], repeat);
     return true;
   }
 
   const boxes = elements.map(boxOf);
   const index = pickInDirection(boxOf(current), boxes, direction);
   if (index === null) return false;
-  focus(elements[index]);
+  focus(elements[index], repeat);
   return true;
 }
 
 /** Focus an element and bring it into view. Nearest, not centred: centring makes a grid
- * lurch under the user even when the target was already on screen. */
-function focus(element: HTMLElement) {
+ * lurch under the user even when the target was already on screen. A held direction scrolls
+ * at once, since each repeat would cut the previous smooth scroll short and stutter. */
+function focus(element: HTMLElement, repeat = false) {
   document.documentElement.dataset.padFocus = "true";
   element.focus({ preventScroll: true });
-  element.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "smooth" });
+  element.scrollIntoView({
+    block: "nearest",
+    inline: "nearest",
+    behavior: repeat ? "auto" : "smooth",
+  });
 }
 
 /** Drop the controller focus ring once a pointer is in use again. See `styles.css`. */
@@ -129,14 +134,19 @@ function scrollBy(amount: number) {
   container.scrollBy({ top: amount, behavior: "auto" });
 }
 
-/** How fast the right stick scrolls, in pixels per poll at full deflection. */
-const SCROLL_SPEED = 22;
+/** How fast the right stick scrolls, in pixels per poll at full push. */
+const SCROLL_SPEED = 30;
+
+/** Sub-pixel scrolling left over, so a gentle push still moves instead of rounding to nothing. */
+let scrollCarry = 0;
 
 export function scrollByStick(event: AxisEvent) {
   // The stick reports up as positive; scrolling down is a positive offset.
-  const amount = -event.rightY * SCROLL_SPEED;
-  if (Math.abs(amount) < 1) return;
-  scrollBy(amount);
+  scrollCarry += -event.rightY * SCROLL_SPEED;
+  const whole = Math.trunc(scrollCarry);
+  if (whole === 0) return;
+  scrollCarry -= whole;
+  scrollBy(whole);
 }
 
 /** One page, near enough, for the triggers. */

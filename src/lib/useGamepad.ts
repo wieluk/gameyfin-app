@@ -88,7 +88,7 @@ export function useGamepad() {
         case "down":
         case "left":
         case "right":
-          moveFocus(button);
+          moveFocus(button, repeat);
           return;
 
         case "south":

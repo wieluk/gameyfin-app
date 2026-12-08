@@ -22,6 +22,22 @@ const REPEAT_DELAY: Duration = Duration::from_millis(400);
 /// The cadence once repeating has started.
 const REPEAT_INTERVAL: Duration = Duration::from_millis(140);
 
+/// Held this long past the first repeat, a direction speeds up for long lists.
+const REPEAT_SPEEDUP_AFTER: Duration = Duration::from_millis(1000);
+
+/// The cadence after speeding up.
+const REPEAT_FAST_INTERVAL: Duration = Duration::from_millis(80);
+
+/// How far the left stick must be pushed to count as a direction. Well past the dead zone, so
+/// a stick resting near it, or springing back through the centre, does not move the focus.
+const STICK_PRESS: f32 = 0.5;
+
+/// How far a held direction may ease off before it counts as released.
+const STICK_RELEASE: f32 = 0.35;
+
+/// Bends the right stick's response: a gentle push scrolls slowly, a full one fast.
+const SCROLL_CURVE: f32 = 1.8;
+
 /// Past this, a trigger counts as pressed.
 const TRIGGER_PRESS: f32 = 0.65;
 
@@ -77,7 +93,7 @@ struct ButtonEvent {
     repeat: bool,
 }
 
-/// Stick position, for continuous scrolling.
+/// Right stick position for continuous scrolling: 0 at the dead zone, 1 at full push, curved.
 #[derive(Debug, Clone, Copy, Serialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -188,18 +204,43 @@ fn map_button(button: gilrs::Button) -> Option<Button> {
     })
 }
 
-/// The direction a stick position means. The larger axis wins, so a diagonal push moves
-/// focus once rather than twice.
-fn stick_direction(x: f32, y: f32, deadzone: f32) -> Option<Button> {
-    if x.abs() < deadzone && y.abs() < deadzone {
-        return None;
+/// The direction a stick position means, given the one it meant last poll. The larger axis
+/// wins, so a diagonal push moves focus once rather than twice.
+fn stick_direction(x: f32, y: f32, deadzone: f32, held: Option<Button>) -> Option<Button> {
+    let press = STICK_PRESS.max(deadzone);
+    if x.abs().max(y.abs()) >= press {
+        return Some(if x.abs() > y.abs() {
+            if x > 0.0 {
+                Button::Right
+            } else {
+                Button::Left
+            }
+        } else {
+            // gilrs reports the stick's Y as positive when pushed up.
+            if y > 0.0 {
+                Button::Up
+            } else {
+                Button::Down
+            }
+        });
     }
-    if x.abs() > y.abs() {
-        Some(if x > 0.0 { Button::Right } else { Button::Left })
-    } else {
-        // gilrs reports the stick's Y as positive when pushed up.
-        Some(if y > 0.0 { Button::Up } else { Button::Down })
-    }
+    let release = STICK_RELEASE.max(deadzone).min(press);
+    held.filter(|direction| {
+        let along = match direction {
+            Button::Up => y,
+            Button::Down => -y,
+            Button::Right => x,
+            Button::Left => -x,
+            _ => 0.0,
+        };
+        along >= release
+    })
+}
+
+/// A right stick axis for scrolling: see `AxisEvent`.
+fn scroll_amount(value: f32, deadzone: f32) -> f32 {
+    let past = ((value.abs() - deadzone) / (1.0 - deadzone)).clamp(0.0, 1.0);
+    past.powf(SCROLL_CURVE).copysign(value)
 }
 
 /// Tracks how long a direction has been held, and when it should fire again.
@@ -237,7 +278,13 @@ impl Repeater {
                 if now.duration_since(self.since) < REPEAT_DELAY {
                     return None;
                 }
-                if now.duration_since(self.last_fired) < REPEAT_INTERVAL {
+                let interval =
+                    if now.duration_since(self.since) >= REPEAT_DELAY + REPEAT_SPEEDUP_AFTER {
+                        REPEAT_FAST_INTERVAL
+                    } else {
+                        REPEAT_INTERVAL
+                    };
+                if now.duration_since(self.last_fired) < interval {
                     return None;
                 }
                 self.last_fired = now;
@@ -354,6 +401,7 @@ fn run(app: AppHandle, handle: Handle) {
 
     tracing::info!("gamepad polling started");
     let mut repeater = Repeater::new();
+    let mut stick_held: Option<Button> = None;
     let mut left_trigger = TriggerState::default();
     let mut right_trigger = TriggerState::default();
     let mut connected = false;
@@ -469,6 +517,7 @@ fn run(app: AppHandle, handle: Handle) {
             announced = Some(id);
             // Held directions and triggers belong to the pad they were read from.
             repeater = Repeater::new();
+            stick_held = None;
             left_trigger = TriggerState::default();
             right_trigger = TriggerState::default();
             handle.set_connection(Some(pad.name()));
@@ -510,11 +559,13 @@ fn run(app: AppHandle, handle: Handle) {
 
         // The d-pad and the left stick are one input as far as navigation is concerned.
         let dpad = held_direction(&pad);
-        let stick = stick_direction(
+        stick_held = stick_direction(
             axis(&pad, gilrs::Axis::LeftStickX),
             axis(&pad, gilrs::Axis::LeftStickY),
             deadzone,
+            stick_held,
         );
+        let stick = stick_held;
         let direction = dpad.or(stick);
         if let Some((button, repeat)) = repeater.update(direction) {
             send(button, repeat);
@@ -525,7 +576,13 @@ fn run(app: AppHandle, handle: Handle) {
         let right_y = axis(&pad, gilrs::Axis::RightStickY);
         let scrolling = right_x.abs() >= deadzone || right_y.abs() >= deadzone;
         if deliver && scrolling {
-            let _ = app.emit("gamepad-axis", AxisEvent { right_x, right_y });
+            let _ = app.emit(
+                "gamepad-axis",
+                AxisEvent {
+                    right_x: scroll_amount(right_x, deadzone),
+                    right_y: scroll_amount(right_y, deadzone),
+                },
+            );
         }
 
         if direction.is_some() || scrolling || left_trigger.pressed || right_trigger.pressed {
@@ -636,23 +693,56 @@ mod tests {
     fn a_stick_inside_the_dead_zone_is_not_a_direction() {
         // A worn stick rests off centre; without this it reads as a held direction
         // forever and the focus never stops moving.
-        assert_eq!(stick_direction(0.1, 0.1, 0.25), None);
-        assert_eq!(stick_direction(0.0, 0.0, 0.25), None);
+        assert_eq!(stick_direction(0.1, 0.1, 0.25, None), None);
+        assert_eq!(stick_direction(0.0, 0.0, 0.25, None), None);
     }
 
     #[test]
     fn a_diagonal_push_resolves_to_one_direction() {
         // Firing both would move the focus two places from one gesture.
-        assert_eq!(stick_direction(0.9, 0.4, 0.25), Some(Button::Right));
-        assert_eq!(stick_direction(0.4, 0.9, 0.25), Some(Button::Up));
-        assert_eq!(stick_direction(-0.9, 0.4, 0.25), Some(Button::Left));
-        assert_eq!(stick_direction(0.4, -0.9, 0.25), Some(Button::Down));
+        assert_eq!(stick_direction(0.9, 0.4, 0.25, None), Some(Button::Right));
+        assert_eq!(stick_direction(0.4, 0.9, 0.25, None), Some(Button::Up));
+        assert_eq!(stick_direction(-0.9, 0.4, 0.25, None), Some(Button::Left));
+        assert_eq!(stick_direction(0.4, -0.9, 0.25, None), Some(Button::Down));
     }
 
     #[test]
     fn a_larger_dead_zone_takes_more_push() {
-        assert_eq!(stick_direction(0.3, 0.0, 0.25), Some(Button::Right));
-        assert_eq!(stick_direction(0.3, 0.0, 0.5), None);
+        assert_eq!(stick_direction(0.6, 0.0, 0.25, None), Some(Button::Right));
+        assert_eq!(stick_direction(0.6, 0.0, 0.7, None), None);
+    }
+
+    #[test]
+    fn a_stick_resting_near_the_threshold_does_not_flicker() {
+        assert_eq!(
+            stick_direction(0.0, -0.3, 0.25, None),
+            None,
+            "not pushed far enough yet"
+        );
+        let held = stick_direction(0.0, -0.55, 0.25, None);
+        assert_eq!(held, Some(Button::Down));
+        // Easing off a little keeps the direction instead of releasing and pressing again.
+        assert_eq!(stick_direction(0.0, -0.45, 0.25, held), Some(Button::Down));
+        assert_eq!(stick_direction(0.0, -0.2, 0.25, held), None);
+    }
+
+    #[test]
+    fn a_stick_springing_back_through_the_centre_moves_nothing() {
+        // Let go after holding down, the stick overshoots upwards for a moment.
+        assert_eq!(stick_direction(0.0, 0.3, 0.25, Some(Button::Down)), None);
+    }
+
+    #[test]
+    fn scrolling_starts_gently_past_the_dead_zone() {
+        assert_eq!(scroll_amount(0.2, 0.25), 0.0);
+        assert_eq!(scroll_amount(1.0, 0.25), 1.0);
+        assert_eq!(scroll_amount(-1.0, 0.25), -1.0);
+        let half = scroll_amount(0.625, 0.25);
+        assert!(
+            half > 0.0 && half < 0.5,
+            "halfway through the travel is slower than linear"
+        );
+        assert_eq!(scroll_amount(-0.625, 0.25), -half);
     }
 
     #[test]
@@ -705,6 +795,18 @@ mod tests {
         );
         // And not again until the interval has passed once more.
         assert_eq!(repeater.update(Some(Button::Down)), None);
+    }
+
+    #[test]
+    fn a_long_hold_repeats_faster() {
+        let mut repeater = Repeater::new();
+        repeater.update(Some(Button::Down));
+        repeater.since -= REPEAT_DELAY + REPEAT_SPEEDUP_AFTER + Duration::from_millis(10);
+        repeater.last_fired -= REPEAT_FAST_INTERVAL + Duration::from_millis(10);
+        assert_eq!(
+            repeater.update(Some(Button::Down)),
+            Some((Button::Down, true))
+        );
     }
 
     #[test]
