@@ -121,6 +121,26 @@ html[data-couch="true"] {
   font-size: 20px;
 }
 
+/* Room around what a controller focuses, so the next row shows before it is reached. */
+html[data-pad-focus="true"] :focus {
+  scroll-margin-block: 2.5rem;
+}
+
+/* Holding X fills the focused tile's button. The time mirrors HOLD_TIME in gamepad.rs. */
+[data-pad-holding] [data-pad-hold-action]::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: rgb(255 255 255 / 0.3);
+  transform-origin: left;
+  animation: pad-hold 700ms linear forwards;
+}
+
+@keyframes pad-hold {
+  from { transform: scaleX(0); }
+  to { transform: scaleX(1); }
+}
+
 html[data-couch="true"] :focus-visible,
 html[data-couch="true"][data-pad-focus="true"] :focus {
   outline-width: 3px;

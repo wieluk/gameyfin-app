@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 
 import { Icon } from "@/components/Icon";
@@ -6,6 +6,7 @@ import { Button } from "@/components/ui";
 import { backend, type LibraryRoot } from "@/lib/backend";
 import { readStored, writeStored } from "@/lib/storage";
 import { useDismissOnEscape } from "@/lib/useDismiss";
+import { usePadScope } from "@/lib/usePadScope";
 import { formatBytes } from "@/lib/format";
 
 /** The configured games folders. Invalidated as `["library-roots"]`. */
@@ -44,6 +45,8 @@ export function RootChooser({
 
   // Through the shared stack, so only the topmost dialog closes.
   useDismissOnEscape(onCancel);
+  const scope = useRef<HTMLDivElement>(null);
+  usePadScope(scope);
 
   function confirm() {
     if (!selected) return;
@@ -58,6 +61,7 @@ export function RootChooser({
       onClick={onCancel}
     >
       <div
+        ref={scope}
         data-nav-scope
         role="dialog"
         aria-label="Choose where to download"
@@ -87,7 +91,7 @@ export function RootChooser({
           <Button variant="ghost" onClick={onCancel}>
             Cancel
           </Button>
-          <Button variant="primary" onClick={confirm} disabled={!selected}>
+          <Button variant="primary" data-nav-entry onClick={confirm} disabled={!selected}>
             Download here
           </Button>
         </div>

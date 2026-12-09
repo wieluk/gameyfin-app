@@ -41,7 +41,8 @@ export const GameCard = memo(function GameCard({
   return (
     // `content-visibility` skips offscreen cards; keeps scrolling smooth in the CPU-composited Flatpak webview.
     // So hover is not animated and adds no shadow: each frame of either is a full repaint there.
-    <article className="group relative flex flex-col gap-2 [contain-intrinsic-size:auto_320px] [content-visibility:auto]">
+    // `data-pad-hold`: holding X on the focused tile presses its action button.
+    <article data-pad-hold className="group relative flex flex-col gap-2 [contain-intrinsic-size:auto_320px] [content-visibility:auto]">
       <div
         role="button"
         tabIndex={0}
@@ -81,13 +82,14 @@ export const GameCard = memo(function GameCard({
         <div className="absolute inset-0 flex items-end justify-center bg-linear-to-t from-black/80 via-black/10 to-transparent p-3 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100">
           <button
             type="button"
+            data-pad-hold-action
             disabled={action.disabled}
             onClick={(e) => {
               // The tile opens the detail view; this button must not trigger it too.
               e.stopPropagation();
               onPrimaryAction(entry);
             }}
-            className="flex w-full items-center justify-center gap-2 rounded-lg bg-primary px-3 py-2 text-sm font-medium text-white transition-colors hover:bg-primary-600 disabled:cursor-not-allowed disabled:opacity-60"
+            className="relative flex w-full items-center justify-center gap-2 overflow-hidden rounded-lg bg-primary px-3 py-2 text-sm font-medium text-white transition-colors hover:bg-primary-600 disabled:cursor-not-allowed disabled:opacity-60"
           >
             <Icon name={action.icon} className="h-4 w-4" filled={action.icon === "play"} />
             {action.label}

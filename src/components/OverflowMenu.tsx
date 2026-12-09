@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 
 import { IconButton } from "@/components/ui";
 import { useDismissOnEscape } from "@/lib/useDismiss";
+import { usePadScope } from "@/lib/usePadScope";
 
 type MenuItem = {
   label: string;
@@ -39,6 +40,7 @@ function MenuPanel({
   onClose: () => void;
 }) {
   const panel = useRef<HTMLDivElement>(null);
+  usePadScope(panel);
   useDismissOnEscape(onClose);
 
   useEffect(() => {

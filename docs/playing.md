@@ -92,6 +92,14 @@ still apply.
 Connected controllers can drive the whole app. Press **Start** for the button map. The pad
 is only read while the Gameyfin window is in front, so it stays with the game you are playing.
 
+- **A** on a game opens it with its main button (Download, Install or Play) already chosen.
+- **Hold X** on a game in the library starts that button straight away. Let go early and
+  nothing happens.
+- **A** on a dropdown, such as the sort order, opens its choices as a list.
+- **Left** from the library reaches the sidebar at the current tab; **Right** returns to the
+  game you left. After scrolling with the right stick, the next direction starts from what is
+  on screen.
+
 **Settings, Interface, Controller**:
 
 - **Read connected controllers**: turn controller input on or off.

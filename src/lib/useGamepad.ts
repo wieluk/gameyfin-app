@@ -13,12 +13,16 @@ import type { ConnectionEvent } from "@/bindings/ConnectionEvent";
 import { backend, isMockBackend } from "@/lib/backend";
 import {
   activateFocused,
+  cancelHold,
   clearPadFocus,
+  completeHold,
   goBack,
   moveFocus,
   nextTab,
   scrollByStick,
   scrollPage,
+  settleAfterNavigation,
+  startHold,
 } from "@/lib/gamepad";
 import { useAppSettings } from "@/lib/queries";
 import { useCouch } from "@/state/couch";
@@ -28,7 +32,7 @@ export function useGamepad() {
   const location = useLocation();
   const queryClient = useQueryClient();
   const settings = useAppSettings();
-  const { setConnected, setCouch, toggleHelp, closeHelp } = useCouch();
+  const { setConnected, setCouch, toggleHelp, closeHelp, setPicking } = useCouch();
 
   const couchAuto = settings.data?.couchModeAuto ?? true;
 
@@ -82,22 +86,41 @@ export function useGamepad() {
       if (arriving && context.current.couchAuto) setCouch(true);
     }
 
-    function handleButton({ button, repeat }: ButtonEvent) {
+    /** Switch tabs, then put the focus somewhere on the new one once it has drawn. */
+    function switchTab(step: 1 | -1) {
+      cancelHold();
+      navigate(nextTab(context.current.pathname, step));
+      requestAnimationFrame(() => requestAnimationFrame(settleAfterNavigation));
+    }
+
+    function handleButton({ button, phase }: ButtonEvent) {
+      // Only X reports holding and letting go; everything else acts on the press alone.
+      if (button === "west") {
+        if (phase === "press") startHold();
+        else if (phase === "hold") completeHold();
+        else cancelHold();
+        return;
+      }
+      const fresh = phase === "press";
+
       switch (button) {
         case "up":
         case "down":
         case "left":
         case "right":
-          moveFocus(button, repeat);
+          if (fresh || phase === "repeat") moveFocus(button, phase === "repeat");
           return;
 
-        case "south":
+        case "south": {
           // A held A must not repeat: one press should not start a download or game twice.
-          if (!repeat) activateFocused();
+          if (!fresh) return;
+          const result = activateFocused();
+          if (result instanceof HTMLSelectElement) setPicking(result);
           return;
+        }
 
         case "east":
-          if (!repeat) {
+          if (fresh) {
             // The overlay is the topmost thing when it is open, so B closes that first.
             if (useCouch.getState().helpOpen) closeHelp();
             else goBack();
@@ -105,14 +128,14 @@ export function useGamepad() {
           return;
 
         case "north":
-          if (!repeat) void queryClient.invalidateQueries();
+          if (fresh) void queryClient.invalidateQueries();
           return;
 
         case "left-bumper":
-          navigate(nextTab(context.current.pathname, -1));
+          if (fresh) switchTab(-1);
           return;
         case "right-bumper":
-          navigate(nextTab(context.current.pathname, 1));
+          if (fresh) switchTab(1);
           return;
 
         case "left-trigger":
@@ -123,12 +146,11 @@ export function useGamepad() {
           return;
 
         case "start":
-          if (!repeat) toggleHelp();
+          if (fresh) toggleHelp();
           return;
 
         // Select is deliberately unbound: nothing here it obviously means.
         case "select":
-        case "west":
           return;
       }
     }

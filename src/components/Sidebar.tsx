@@ -38,6 +38,7 @@ export function Sidebar({
 
   return (
     <nav
+      data-nav-region="sidebar"
       className={`flex h-full shrink-0 flex-col gap-1 border-r-2 border-default-200 bg-content1 p-3 dark:border-default-200/60 transition-[width] duration-150 ${
         collapsed ? "w-15" : "w-52"
       }`}

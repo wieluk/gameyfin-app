@@ -315,7 +315,7 @@ export function LibraryView() {
         ) : visible.length === 0 ? (
           <EmptyState search={search} hiddenOffline={hiddenOffline} />
         ) : (
-          <div data-library-grid data-card-size={cardSize} className="grid gap-5">
+          <div data-library-grid data-nav-entry data-card-size={cardSize} className="grid gap-5">
             {visible.map((entry) => (
               <GameCard
                 key={entry.game.id}

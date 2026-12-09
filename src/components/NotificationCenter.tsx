@@ -9,6 +9,7 @@ import { backend } from "@/lib/backend";
 import { formatRelative } from "@/lib/format";
 import { keys } from "@/lib/queries";
 import { useDismissOnEscape } from "@/lib/useDismiss";
+import { usePadScope } from "@/lib/usePadScope";
 import { useTauriEvent } from "@/lib/useTauriEvent";
 
 const TONE: Record<AppNotification["category"], string> = {
@@ -78,6 +79,7 @@ function NotificationPanel({
 }) {
   const navigate = useNavigate();
   const panel = useRef<HTMLDivElement>(null);
+  usePadScope(panel);
   useDismissOnEscape(onClose);
 
   // A click anywhere else closes it, as a menu would. The bell toggles it itself.

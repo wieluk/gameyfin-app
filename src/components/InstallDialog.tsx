@@ -374,6 +374,7 @@ function MethodCard({
         </div>
         <Button
           variant={primary ? "primary" : "secondary"}
+          data-nav-entry={primary || undefined}
           icon={actionIcon}
           className="shrink-0"
           disabled={disabled}

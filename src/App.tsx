@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Route, Routes, useNavigate } from "react-router-dom";
 import { GamepadOverlay } from "@/components/GamepadOverlay";
+import { PadSelect } from "@/components/PadSelect";
 import { Icon } from "@/components/Icon";
 import { NotificationBell } from "@/components/NotificationCenter";
 import { ResizeHandles } from "@/components/ResizeHandles";
@@ -154,8 +155,9 @@ function Shell({ onSignedOut }: { onSignedOut: () => void }) {
       <SaveConflictPrompt />
       <SaveSyncStatus />
       <Sidebar downloadCount={pending} conflictCount={conflicts} />
-      <main className="flex min-h-0 min-w-0 flex-1 flex-col">
+      <main data-nav-region="content" className="flex min-h-0 min-w-0 flex-1 flex-col">
         <GamepadOverlay />
+        <PadSelect />
         <Routes>
           <Route path="/" element={<LibraryView />} />
           <Route path="/downloads" element={<DownloadsView />} />

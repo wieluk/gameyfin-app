@@ -16,6 +16,7 @@ import type { LibraryEntry } from "@/types";
 import { PANEL_BODY, titleGradient } from "@/lib/ui";
 import { Button } from "@/components/ui";
 import { useDismissOnEscape } from "@/lib/useDismiss";
+import { usePadScope } from "@/lib/usePadScope";
 import { Summary } from "@/components/Summary";
 import { blurhashBackground } from "@/lib/blurhash";
 
@@ -34,6 +35,8 @@ export function GameDetail({
 
   // Through the shared stack, so Escape closes this dialog rather than every open one.
   useDismissOnEscape(onClose);
+  const scope = useRef<HTMLDivElement>(null);
+  usePadScope(scope);
 
   const facts: [string, string][] = [
     ["Size", formatBytes(game.metadata.fileSize)],
@@ -61,6 +64,7 @@ export function GameDetail({
 
   return (
     <div
+      ref={scope}
       data-nav-scope
       className="fixed inset-0 z-40 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
       role="dialog"
@@ -183,6 +187,8 @@ function PrimaryButton({
       size="lg"
       icon={action.icon}
       iconFilled={action.icon === "play"}
+      // Where a controller lands on opening the game: what the user came here to do.
+      data-nav-entry
       onClick={onClick}
       disabled={action.disabled}
     >
@@ -220,6 +226,7 @@ function StopButton({
       variant="destructive"
       size="lg"
       icon="close"
+      data-nav-entry
       disabled={stopping}
       onClick={() => void stop()}
     >
@@ -361,18 +368,29 @@ function Photos({ urls, title }: { urls: string[]; title: string }) {
         ))}
       </div>
 
-      {lightbox && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 p-8"
-          role="dialog"
-          aria-modal="true"
-          aria-label="Photo"
-          onClick={() => setLightbox(null)}
-        >
-          <img src={lightbox} alt="" className="max-h-full max-w-full rounded-lg object-contain" />
-        </div>
-      )}
+      {lightbox && <Lightbox url={lightbox} onClose={() => setLightbox(null)} />}
     </section>
+  );
+}
+
+/** One photo filling the window. On the dismiss stack, so B closes the photo and not the game. */
+function Lightbox({ url, onClose }: { url: string; onClose: () => void }) {
+  useDismissOnEscape(onClose);
+  const scope = useRef<HTMLDivElement>(null);
+  usePadScope(scope);
+
+  return (
+    <div
+      ref={scope}
+      data-nav-scope
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 p-8"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Photo"
+      onClick={onClose}
+    >
+      <img src={url} alt="" className="max-h-full max-w-full rounded-lg object-contain" />
+    </div>
   );
 }
 

@@ -3,7 +3,10 @@
  * dismissal, and the focus scope the controller navigator reads.
  */
 
+import { useRef } from "react";
+
 import { useDismissOnEscape } from "@/lib/useDismiss";
+import { usePadScope } from "@/lib/usePadScope";
 
 /** Tailwind needs literal class names, so the variants are spelled out rather than built. */
 const LAYER = {
@@ -47,9 +50,12 @@ export function Modal({
   children: React.ReactNode;
 }) {
   useDismissOnEscape(onDismiss);
+  const scope = useRef<HTMLDivElement>(null);
+  usePadScope(scope);
 
   return (
     <div
+      ref={scope}
       data-nav-scope
       // Scrolls itself, so a dialog taller than the window can still be read top to bottom.
       className={`fixed inset-0 ${LAYER[layer]} flex overflow-y-auto bg-black/60 ${PAD[pad]} backdrop-blur-xs`}

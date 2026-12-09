@@ -2,7 +2,10 @@ import { Icon } from "@/components/Icon";
 import { Button, IconButton } from "@/components/ui";
 import { BUTTON_HELP } from "@/lib/gamepad";
 import { useCouch } from "@/state/couch";
+import { useRef } from "react";
+
 import { useDismissOnEscape } from "@/lib/useDismiss";
+import { usePadScope } from "@/lib/usePadScope";
 
 /** The button map, shown by Start, since controller bindings are otherwise invisible. */
 export function GamepadOverlay() {
@@ -17,6 +20,8 @@ function Overlay() {
   const { closeHelp, name, couch, setCouch } = useCouch();
   // Through the shared stack, so only the topmost dialog closes.
   useDismissOnEscape(closeHelp);
+  const scope = useRef<HTMLDivElement>(null);
+  usePadScope(scope);
 
   return (
     <div
@@ -25,6 +30,7 @@ function Overlay() {
       role="presentation"
     >
       <div
+        ref={scope}
         // Scoped so directional presses stay inside the overlay, not the library behind it.
         data-nav-scope
         role="dialog"

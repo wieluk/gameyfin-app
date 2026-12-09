@@ -51,6 +51,9 @@ const SWITCH_IDLE: Duration = Duration::from_millis(1000);
 /// How far another pad's stick must go to take over, so drift or a nudge on the shelf cannot.
 const SWITCH_AXIS: f32 = 0.5;
 
+/// How long a hold button must stay down to count. Mirrored by the `pad-hold` animation in styles.css.
+const HOLD_TIME: Duration = Duration::from_millis(700);
+
 /// A logical button, named for what the frontend binds rather than for a device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ts_rs::TS)]
 #[serde(rename_all = "kebab-case")]
@@ -80,17 +83,56 @@ impl Button {
             Button::Up | Button::Down | Button::Left | Button::Right
         )
     }
+
+    /// Buttons whose action needs a deliberate hold, so they also report holding and letting go.
+    fn holds(self) -> bool {
+        matches!(self, Button::West)
+    }
 }
 
-/// One button going down, sent to the webview.
+/// Where a button is in its press.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ts_rs::TS)]
+#[serde(rename_all = "kebab-case")]
+#[ts(export)]
+pub enum Phase {
+    Press,
+    /// A held direction firing again, which activating a button must ignore.
+    Repeat,
+    /// A hold button kept down for [`HOLD_TIME`]. Sent once per press.
+    Hold,
+    /// A hold button let go, so the frontend can drop its countdown.
+    Release,
+}
+
+/// One button event, sent to the webview.
 #[derive(Debug, Clone, Serialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 struct ButtonEvent {
     button: Button,
-    /// True when this is an auto-repeat rather than a fresh press, so the frontend can
-    /// choose to ignore repeats where they make no sense, such as activating a button.
-    repeat: bool,
+    phase: Phase,
+}
+
+/// A hold button that is down: the raw button is read back each poll to see it let go.
+struct Holding {
+    raw: gilrs::Button,
+    button: Button,
+    since: Instant,
+    fired: bool,
+}
+
+impl Holding {
+    /// What to send this poll, given whether the button is still down.
+    fn update(&mut self, down: bool, now: Instant) -> Option<Phase> {
+        if !down {
+            return Some(Phase::Release);
+        }
+        if !self.fired && now.duration_since(self.since) >= HOLD_TIME {
+            self.fired = true;
+            return Some(Phase::Hold);
+        }
+        None
+    }
 }
 
 /// Right stick position for continuous scrolling: 0 at the dead zone, 1 at full push, curved.
@@ -401,6 +443,7 @@ fn run(app: AppHandle, handle: Handle) {
 
     tracing::info!("gamepad polling started");
     let mut repeater = Repeater::new();
+    let mut holding: Option<Holding> = None;
     let mut stick_held: Option<Button> = None;
     let mut left_trigger = TriggerState::default();
     let mut right_trigger = TriggerState::default();
@@ -441,6 +484,14 @@ fn run(app: AppHandle, handle: Handle) {
                         // the stick repeat identically; a raw press here would double them up.
                         if !mapped.repeats() {
                             pressed.push(mapped);
+                        }
+                        if mapped.holds() {
+                            holding = Some(Holding {
+                                raw: button,
+                                button: mapped,
+                                since: now,
+                                fired: false,
+                            });
                         }
                     }
                 }
@@ -517,6 +568,7 @@ fn run(app: AppHandle, handle: Handle) {
             announced = Some(id);
             // Held directions and triggers belong to the pad they were read from.
             repeater = Repeater::new();
+            holding = None;
             stick_held = None;
             left_trigger = TriggerState::default();
             right_trigger = TriggerState::default();
@@ -534,14 +586,23 @@ fn run(app: AppHandle, handle: Handle) {
         // while another program has focus. They are still tracked, only not delivered: a button
         // meant for the game in front must not also drive the library behind it.
         let deliver = handle.focused();
-        let send = |button, repeat| {
+        let send = |button, phase| {
             if deliver {
-                let _ = app.emit("gamepad-button", ButtonEvent { button, repeat });
+                let _ = app.emit("gamepad-button", ButtonEvent { button, phase });
             }
         };
 
         for button in pressed {
-            send(button, false);
+            send(button, Phase::Press);
+        }
+        if let Some(hold) = holding.as_mut() {
+            let phase = hold.update(pad.is_pressed(hold.raw), now);
+            if let Some(phase) = phase {
+                send(hold.button, phase);
+            }
+            if phase == Some(Phase::Release) {
+                holding = None;
+            }
         }
 
         // Triggers are axes on most pads and buttons on some, so both are read and the
@@ -551,10 +612,10 @@ fn run(app: AppHandle, handle: Handle) {
         let rt =
             axis(&pad, gilrs::Axis::RightZ).max(button_value(&pad, gilrs::Button::RightTrigger2));
         if left_trigger.update(lt) {
-            send(Button::LeftTrigger, false);
+            send(Button::LeftTrigger, Phase::Press);
         }
         if right_trigger.update(rt) {
-            send(Button::RightTrigger, false);
+            send(Button::RightTrigger, Phase::Press);
         }
 
         // The d-pad and the left stick are one input as far as navigation is concerned.
@@ -568,7 +629,7 @@ fn run(app: AppHandle, handle: Handle) {
         let stick = stick_held;
         let direction = dpad.or(stick);
         if let Some((button, repeat)) = repeater.update(direction) {
-            send(button, repeat);
+            send(button, if repeat { Phase::Repeat } else { Phase::Press });
         }
 
         // The right stick scrolls, and is sent as a position rather than as steps.
@@ -585,7 +646,12 @@ fn run(app: AppHandle, handle: Handle) {
             );
         }
 
-        if direction.is_some() || scrolling || left_trigger.pressed || right_trigger.pressed {
+        if direction.is_some()
+            || scrolling
+            || left_trigger.pressed
+            || right_trigger.pressed
+            || holding.is_some()
+        {
             choice.held(now);
         }
     }
@@ -678,6 +744,39 @@ mod tests {
         assert_eq!(choice.current, Some(1));
         choice.disconnected(1);
         assert!(choice.input(2, now));
+    }
+
+    #[test]
+    fn a_hold_fires_once_after_the_hold_time_and_then_releases() {
+        let start = Instant::now();
+        let mut hold = Holding {
+            raw: gilrs::Button::West,
+            button: Button::West,
+            since: start,
+            fired: false,
+        };
+        assert_eq!(hold.update(true, start + Duration::from_millis(100)), None);
+        assert_eq!(hold.update(true, start + HOLD_TIME), Some(Phase::Hold));
+        assert_eq!(hold.update(true, start + HOLD_TIME * 2), None, "only once");
+        assert_eq!(
+            hold.update(false, start + HOLD_TIME * 3),
+            Some(Phase::Release)
+        );
+    }
+
+    #[test]
+    fn a_quick_tap_releases_without_holding() {
+        let start = Instant::now();
+        let mut hold = Holding {
+            raw: gilrs::Button::West,
+            button: Button::West,
+            since: start,
+            fired: false,
+        };
+        assert_eq!(
+            hold.update(false, start + Duration::from_millis(80)),
+            Some(Phase::Release)
+        );
     }
 
     #[test]
