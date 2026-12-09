@@ -179,13 +179,22 @@ export function AutomationSection() {
         </FormField>
       </SwitchField>
 
-      <div className="pt-2">
+      <div className="flex flex-col gap-2 pt-2">
         <SwitchField
           label="Install automatically when a download finishes"
           hint="Install games when their download finishes, running Inno Setup and NSIS installers silently."
           checked={autoInstall}
           onChange={(next) => save({ autoInstall: next })}
         />
+        {/* Wine's sound is switched off for the installer alone; Windows has no such switch. */}
+        {!isWindows && (
+          <SwitchField
+            label="Mute installers"
+            hint="Run Windows installers without sound, so a repack's music stays quiet. The game keeps its sound."
+            checked={settings.data?.muteInstallers ?? false}
+            onChange={(next) => save({ muteInstallers: next })}
+          />
+        )}
       </div>
 
       {/* Not under the switch above: these apply to an install started by hand as well. */}
@@ -195,15 +204,6 @@ export function AutomationSection() {
         checked={settings.data?.deleteDownloadAfterInstall ?? false}
         onChange={(next) => save({ deleteDownloadAfterInstall: next })}
       />
-      {/* Wine's sound is switched off for the installer alone; Windows has no such switch. */}
-      {!isWindows && (
-        <SwitchField
-          label="Mute installers"
-          hint="Run Windows installers without sound, so a repack's music stays quiet. The game keeps its sound."
-          checked={settings.data?.muteInstallers ?? true}
-          onChange={(next) => save({ muteInstallers: next })}
-        />
-      )}
       <SetupSwitches
         id="inno-setup-arguments"
         label="Inno Setup options"

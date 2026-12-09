@@ -44,11 +44,11 @@ see the free space on each.
   silently. A game with patches or DLC installs the game, then the patches, then the DLC.
   It waits for you when no setup is clearly the game, or the game's setup has no silent mode.
   Setups without a silent mode are left for you in **Installed**.
+- **Mute installers** (Linux, off by default): Windows installers run without sound, so a
+  repack's music stays quiet. Only the installer is muted; the game keeps its sound. Also
+  applies to installs started by hand.
 - **Delete the download after installing**: the starting choice in the install dialog, off
   while a setup program is left out.
-- **Mute installers** (Linux, on by default): Windows installers run without sound, so a
-  repack's music stays quiet. Only the installer is muted; the game keeps its sound. Turn it
-  off if a setup program refuses to run without an audio device.
 - **Inno Setup options** (default `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART`) and
   **NSIS options** (default `/S`), used by automatic installs and by **Install silently**.
   Empty restores the default.
