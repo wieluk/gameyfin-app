@@ -46,6 +46,9 @@ see the free space on each.
   Setups without a silent mode are left for you in **Installed**.
 - **Delete the download after installing**: the starting choice in the install dialog, off
   while a setup program is left out.
+- **Mute installers** (Linux, on by default): Windows installers run without sound, so a
+  repack's music stays quiet. Only the installer is muted; the game keeps its sound. Turn it
+  off if a setup program refuses to run without an audio device.
 - **Inno Setup options** (default `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART`) and
   **NSIS options** (default `/S`), used by automatic installs and by **Install silently**.
   Empty restores the default.

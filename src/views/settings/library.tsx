@@ -5,6 +5,7 @@ import { useLibraryRoots } from "@/components/RootChooser";
 import { Button, FormField, SwitchField, TextArea, TextInput } from "@/components/ui";
 import { backend } from "@/lib/backend";
 import { formatBytes } from "@/lib/format";
+import { isWindows } from "@/lib/platform";
 import { keys, useAppSettings, useInvalidate } from "@/lib/queries";
 import { useAction } from "@/lib/useAction";
 import { HINT } from "@/lib/ui";
@@ -194,6 +195,15 @@ export function AutomationSection() {
         checked={settings.data?.deleteDownloadAfterInstall ?? false}
         onChange={(next) => save({ deleteDownloadAfterInstall: next })}
       />
+      {/* Wine's sound is switched off for the installer alone; Windows has no such switch. */}
+      {!isWindows && (
+        <SwitchField
+          label="Mute installers"
+          hint="Run Windows installers without sound, so a repack's music stays quiet. The game keeps its sound."
+          checked={settings.data?.muteInstallers ?? true}
+          onChange={(next) => save({ muteInstallers: next })}
+        />
+      )}
       <SetupSwitches
         id="inno-setup-arguments"
         label="Inno Setup options"

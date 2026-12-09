@@ -39,6 +39,19 @@ pub fn gamepad_ui(environment: &mut BTreeMap<String, String>) {
         .or_insert_with(|| "1".to_string());
 }
 
+/// Turns Wine's audio drivers off for one process tree, so an installer's music stays quiet
+/// while the prefix, and so the game, keeps its sound. Overrides already set win per DLL.
+pub fn without_audio(environment: &mut BTreeMap<String, String>) {
+    const SILENT: &str = "winepulse.drv=d;winealsa.drv=d;wineoss.drv=d";
+    let current = environment
+        .get("WINEDLLOVERRIDES")
+        .cloned()
+        .unwrap_or_default();
+    let merged =
+        crate::DllOverrides::parse(SILENT).merged_with(crate::DllOverrides::parse(&current));
+    environment.insert("WINEDLLOVERRIDES".to_string(), merged.to_env());
+}
+
 /// Read a typed block into variables, ignoring blank lines and `#` comments.
 pub fn parse(input: &str) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
@@ -72,6 +85,20 @@ pub fn format(vars: &BTreeMap<String, String>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_is_turned_off_without_losing_other_overrides() {
+        let mut env = BTreeMap::from([(
+            "WINEDLLOVERRIDES".to_string(),
+            "mscoree=;winealsa.drv=b".to_string(),
+        )]);
+        without_audio(&mut env);
+        let value = &env["WINEDLLOVERRIDES"];
+        assert!(value.contains("mscoree="), "{value}");
+        assert!(value.contains("winepulse.drv=d"), "{value}");
+        // Set by hand for this game, so it stays.
+        assert!(value.contains("winealsa.drv=b"), "{value}");
+    }
 
     #[test]
     fn switches_set_their_proton_variable_only_when_on() {

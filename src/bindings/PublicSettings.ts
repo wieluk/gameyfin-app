@@ -63,7 +63,11 @@ focusAfterGame: boolean, autoInstall: boolean,
 /**
  * Unpacks archives, while downloading where the format allows. Auto install implies it.
  */
-autoExtract: boolean, deleteArchiveAfterExtract: boolean, deleteDownloadAfterInstall: boolean, innoSetupArguments: string, nsisArguments: string, umuFixes: boolean, umuAutoUpdate: boolean, gamepadEnabled: boolean, 
+autoExtract: boolean, 
+/**
+ * Runs Windows installers without sound on Linux, where repacks often play music.
+ */
+muteInstallers: boolean, deleteArchiveAfterExtract: boolean, deleteDownloadAfterInstall: boolean, innoSetupArguments: string, nsisArguments: string, umuFixes: boolean, umuAutoUpdate: boolean, gamepadEnabled: boolean, 
 /**
  * 0.0 to 1.0; a worn stick rests off-centre.
  */
