@@ -27,6 +27,57 @@ static GAMES_RUNNING: AtomicUsize = AtomicUsize::new(0);
 /// Bumped on every hide and show, so a release timer can tell the window has moved on.
 static VISIBILITY: AtomicU64 = AtomicU64::new(0);
 
+/// How the window sat when it was let go, so the rebuilt one comes back fullscreen or
+/// maximised rather than at the configured default size.
+#[derive(Debug, Clone, Copy)]
+struct Placement {
+    fullscreen: bool,
+    maximized: bool,
+    size: Option<tauri::PhysicalSize<u32>>,
+    position: Option<tauri::PhysicalPosition<i32>>,
+}
+
+static PLACEMENT: std::sync::Mutex<Option<Placement>> = std::sync::Mutex::new(None);
+
+impl Placement {
+    fn of(window: &tauri::WebviewWindow) -> Self {
+        Self {
+            fullscreen: window.is_fullscreen().unwrap_or(false),
+            maximized: window.is_maximized().unwrap_or(false),
+            size: window.inner_size().ok(),
+            position: window.outer_position().ok(),
+        }
+    }
+
+    fn remember(window: &tauri::WebviewWindow) {
+        if let Ok(mut slot) = PLACEMENT.lock() {
+            *slot = Some(Self::of(window));
+        }
+    }
+
+    /// Applied while the window is still hidden, so it maps in place instead of jumping.
+    fn restore(window: &tauri::WebviewWindow) {
+        let Some(placement) = PLACEMENT.lock().ok().and_then(|slot| *slot) else {
+            return;
+        };
+        // A maximised or fullscreen size would become the size to return to, so only a plain one is kept.
+        if !placement.fullscreen && !placement.maximized {
+            if let Some(size) = placement.size {
+                let _ = window.set_size(tauri::Size::Physical(size));
+            }
+            if let Some(position) = placement.position {
+                let _ = window.set_position(tauri::Position::Physical(position));
+            }
+        }
+        if placement.maximized {
+            let _ = window.maximize();
+        }
+        if placement.fullscreen {
+            let _ = window.set_fullscreen(true);
+        }
+    }
+}
+
 /// Not a given on Linux, where the appindicator library is often missing. Anything that
 /// would strand the window behind a tray has to check this first.
 static TRAY_PRESENT: AtomicBool = AtomicBool::new(false);
@@ -159,6 +210,8 @@ pub fn hide(app: &AppHandle) {
     let Some(window) = app.get_webview_window("main") else {
         return;
     };
+    // Read while still shown: a hidden window may no longer report being fullscreen.
+    Placement::remember(&window);
     let _ = window.hide();
     let hidden = VISIBILITY.fetch_add(1, Ordering::SeqCst) + 1;
     let app = app.clone();
@@ -199,6 +252,7 @@ pub fn game_started(app: &AppHandle) {
                 tracing::info!("letting go of the window while a game runs");
                 VISIBILITY.fetch_add(1, Ordering::SeqCst);
                 if let Some(window) = window {
+                    Placement::remember(&window);
                     let _ = window.destroy();
                 }
                 behind_since = None;
@@ -235,6 +289,7 @@ fn rebuild(app: &AppHandle, route: Option<&str>) -> Option<tauri::WebviewWindow>
             return None;
         }
     };
+    Placement::restore(&window);
     tracing::info!("window rebuilt");
     guard_window(app);
     if let Some(pad) = app.state::<AppState>().gamepad() {
