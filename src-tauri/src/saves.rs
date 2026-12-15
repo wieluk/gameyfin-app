@@ -55,6 +55,7 @@ struct GameContext {
     install_dir: PathBuf,
     prefix_dir: PathBuf,
     record_saves: LocalSaveState,
+    installed_at: Option<String>,
     /// The user mapped the folders and takes saves from any system.
     any_platform: bool,
     redirects: Vec<Redirect>,
@@ -92,6 +93,23 @@ impl GameContext {
     /// Whether this game's saves live inside a Wine prefix rather than in the Linux home.
     fn saves_in_prefix(&self) -> bool {
         !cfg!(windows) && self.runs_as_windows == Some(true)
+    }
+
+    /// When the current install began. The prefix counts, since it is made before an installer
+    /// runs, and that installer may start the game and write saves before the install is recorded.
+    fn install_began(&self) -> Option<time::OffsetDateTime> {
+        let installed = self.installed_at.as_deref().and_then(|at| {
+            time::OffsetDateTime::parse(at, &time::format_description::well_known::Rfc3339).ok()
+        });
+        let prefix_made = self
+            .saves_in_prefix()
+            .then(|| gameyfin_core::prefix::wine_root(&self.prefix_dir).join("drive_c"))
+            .and_then(|drive| std::fs::metadata(drive).and_then(|m| m.created()).ok())
+            .map(time::OffsetDateTime::from);
+        match (installed, prefix_made) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 }
 
@@ -146,6 +164,7 @@ async fn context(state: &AppState, game_id: i64) -> CommandResult<GameContext> {
         install_dir,
         prefix_dir,
         record_saves: record.saves.clone(),
+        installed_at: record.installed_at.clone(),
         any_platform: record.save_restore_strategy == SaveRestoreStrategy::CrossOs,
         redirects: record
             .save_redirects
@@ -842,6 +861,10 @@ struct LocalFiles {
     /// Whether they differ from what the last sync left in staging.
     changed: bool,
     newest_at: Option<String>,
+    /// When the oldest of them was written, which tells a save born after an install.
+    oldest_at: Option<time::OffsetDateTime>,
+    files: u32,
+    bytes: u64,
 }
 
 async fn scan_local(
@@ -857,22 +880,29 @@ async fn scan_local(
         .context("could not look at this PC's saves")?;
     drop(ludusavi);
 
-    let newest_at = scan
+    let found: Vec<_> = scan
         .games
         .values()
         .flat_map(|game| game.files.iter())
         .filter(|(_, file)| !file.failed && !file.ignored)
+        .collect();
+    let written: Vec<_> = found
+        .iter()
         .filter_map(|(path, _)| std::fs::metadata(path).and_then(|m| m.modified()).ok())
-        .max()
-        .and_then(|written| {
-            time::OffsetDateTime::from(written)
-                .format(&time::format_description::well_known::Rfc3339)
-                .ok()
-        });
+        .map(time::OffsetDateTime::from)
+        .collect();
+    let newest_at = written.iter().max().and_then(|written| {
+        written
+            .format(&time::format_description::well_known::Rfc3339)
+            .ok()
+    });
     Ok(LocalFiles {
         present: scan.games.values().any(|game| game.produced_data()),
         changed: scan.games.values().any(|game| game.changed()),
         newest_at,
+        oldest_at: written.iter().min().copied(),
+        files: u32::try_from(found.len()).unwrap_or(u32::MAX),
+        bytes: found.iter().map(|(_, file)| file.bytes).sum(),
     })
 }
 
@@ -890,7 +920,7 @@ async fn state_at_launch(
     state: &AppState,
     game_id: i64,
 ) -> CommandResult<LaunchView> {
-    let (context, title, versions) = match standing(app, state, game_id).await? {
+    let (mut context, title, versions) = match standing(app, state, game_id).await? {
         Standing::Settled(settled) => {
             return Ok(LaunchView {
                 state: settled,
@@ -917,6 +947,18 @@ async fn state_at_launch(
             None
         }
     };
+    let oldest = local.as_ref().and_then(|local| local.oldest_at);
+    if save_sync::synced_before_install(&context.record_saves, context.install_began(), oldest) {
+        tracing::info!(
+            game_id,
+            "every save file here is newer than this install; treating it as a first start"
+        );
+        context.record_saves.forget_sync();
+        state
+            .library()
+            .update_record(game_id, |r| r.saves.forget_sync())
+            .await;
+    }
     let local_changed = match &local {
         Some(local) => local.changed,
         None => recorded_change(&context).await,
@@ -2440,6 +2482,10 @@ pub struct SavePullOffer {
     pub local_saves: bool,
     /// When those files last changed, shown beside the stored saves' dates.
     pub local_at: Option<String>,
+    /// How many files and bytes, so a fresh default save stands out against a real one.
+    pub local_files: u32,
+    #[ts(type = "number")]
+    pub local_bytes: u64,
 }
 
 /// Every stored version to offer, or None when not one of them restores on this PC.
@@ -2472,6 +2518,8 @@ async fn pull_offer(
         // An unreadable scan counts as saves present, so the prompt warns before replacing.
         local_saves: local.is_none_or(|local| local.present),
         local_at: local.and_then(|local| local.newest_at.clone()),
+        local_files: local.map_or(0, |local| local.files),
+        local_bytes: local.map_or(0, |local| local.bytes),
     }))
 }
 

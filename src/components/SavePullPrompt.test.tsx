@@ -52,6 +52,8 @@ function offer(localSaves: boolean): SavePullOffer {
     ],
     localSaves,
     localAt: null,
+    localFiles: localSaves ? 3 : 0,
+    localBytes: localSaves ? 4096 : 0,
   };
 }
 
@@ -82,6 +84,11 @@ describe("SavePullPrompt", () => {
     fireEvent.click(screen.getByRole("button", { name: "Restore and play" }));
     await waitFor(() => expect(answerSavePullOffer).toHaveBeenCalledWith(1, "a"));
     await waitFor(() => expect(launch).toHaveBeenCalledWith(1));
+  });
+
+  it("says how many files this PC has and how big, so a fresh default save stands out", () => {
+    show(offer(true));
+    expect(screen.getByText(/3 files, 4(\.0)? KB/)).toBeTruthy();
   });
 
   it("asks even when this PC has no save files, and can start without one", async () => {

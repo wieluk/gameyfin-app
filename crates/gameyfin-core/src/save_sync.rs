@@ -52,6 +52,41 @@ pub fn never_synced(local: &LocalSaveState) -> bool {
     local.last_synced_save_id.is_none() && local.last_backup_hash.is_none()
 }
 
+impl LocalSaveState {
+    /// Forgets what this PC last synced, so its next start is a first start again, while keeping
+    /// how the game's saves are found. A pending upload stays: its files may still be there, and
+    /// with no base the store stops it at a conflict instead of burying a newer save.
+    pub fn forget_sync(&mut self) {
+        self.last_synced_save_id = None;
+        self.last_backup_hash = None;
+        self.last_backup_at = None;
+        self.pull_offer_declined = None;
+    }
+}
+
+/// Whether this PC's record of its last sync is about save files that are gone: the game was
+/// installed again since, and every save file here was written after that install began, as
+/// when a fresh prefix fills the save folder with defaults. Judged by that record, such a save
+/// counts as played on top of the last sync and would be uploaded over the real one.
+pub fn synced_before_install(
+    local: &LocalSaveState,
+    install_began: Option<time::OffsetDateTime>,
+    oldest_save_file: Option<time::OffsetDateTime>,
+) -> bool {
+    if never_synced(local) {
+        return false;
+    }
+    let (Some(began), Some(oldest)) = (install_began, oldest_save_file) else {
+        return false;
+    };
+    let Some(synced) = local.last_backup_at.as_deref().and_then(|at| {
+        time::OffsetDateTime::parse(at, &time::format_description::well_known::Rfc3339).ok()
+    }) else {
+        return false;
+    };
+    synced < began && oldest >= began
+}
+
 /// What a first launch on this PC does with a save already in the store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FirstStart {
@@ -602,6 +637,72 @@ mod tests {
             last_backup_hash: Some("abc".into()),
             ..Default::default()
         }));
+    }
+
+    #[test]
+    fn forgetting_the_sync_makes_the_next_start_a_first_start() {
+        let mut local = synced_to(7);
+        local.pull_offer_declined = Some("7".into());
+        local.upload_pending = true;
+        local.forget_sync();
+        assert!(never_synced(&local));
+        assert_eq!(FirstStart::Ask, first_start(&local, "7"));
+        // How the saves are found, and a session still waiting to go up, survive.
+        assert_eq!(Some("Celeste"), local.ludusavi_title.as_deref());
+        assert_eq!(Some(SavePlatform::Windows), local.platform);
+        assert!(local.upload_pending);
+    }
+
+    fn at(rfc3339: &str) -> Option<time::OffsetDateTime> {
+        Some(
+            time::OffsetDateTime::parse(rfc3339, &time::format_description::well_known::Rfc3339)
+                .unwrap(),
+        )
+    }
+
+    #[test]
+    fn a_save_born_after_a_reinstall_is_not_judged_by_the_old_sync() {
+        // Synced 2026-01-01, reinstalled in March, defaults written at the first start.
+        assert!(synced_before_install(
+            &synced_to(7),
+            at("2026-03-01T10:00:00Z"),
+            at("2026-03-01T10:05:00Z"),
+        ));
+    }
+
+    #[test]
+    fn an_update_over_saves_played_before_it_keeps_the_sync() {
+        // Installed again, but the save files predate that install: the player's own.
+        assert!(!synced_before_install(
+            &synced_to(7),
+            at("2026-03-01T10:00:00Z"),
+            at("2026-02-01T10:00:00Z"),
+        ));
+    }
+
+    #[test]
+    fn an_install_before_the_last_sync_keeps_it() {
+        assert!(!synced_before_install(
+            &synced_to(7),
+            at("2025-12-01T10:00:00Z"),
+            at("2025-12-02T10:00:00Z"),
+        ));
+    }
+
+    #[test]
+    fn without_a_sync_or_the_times_nothing_is_forgotten() {
+        let began = at("2026-03-01T10:00:00Z");
+        let written = at("2026-03-01T10:05:00Z");
+        assert!(!synced_before_install(
+            &LocalSaveState::default(),
+            began,
+            written
+        ));
+        assert!(!synced_before_install(&synced_to(7), None, written));
+        assert!(!synced_before_install(&synced_to(7), began, None));
+        let mut undated = synced_to(7);
+        undated.last_backup_at = None;
+        assert!(!synced_before_install(&undated, began, written));
     }
 
     fn synced_to(id: i64) -> LocalSaveState {

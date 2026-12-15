@@ -12,4 +12,8 @@ localSaves: boolean,
 /**
  * When those files last changed, shown beside the stored saves' dates.
  */
-localAt: string | null, };
+localAt: string | null, 
+/**
+ * How many files and bytes, so a fresh default save stands out against a real one.
+ */
+localFiles: number, localBytes: number, };

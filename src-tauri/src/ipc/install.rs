@@ -1779,6 +1779,8 @@ pub async fn uninstall_game(
             r.elevation_program = None;
             r.launch_elevation = false;
             r.run_as_admin_cleared = false;
+            // A reinstall starts with fresh save files, which the old sync would upload as newer.
+            r.saves.forget_sync();
         })
         .await;
     // After the record, so a prefix that will not go leaves the game uninstalled regardless.

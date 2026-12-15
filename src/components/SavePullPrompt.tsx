@@ -63,9 +63,8 @@ export function SavePullPrompt() {
         description={
           offer.localSaves ? (
             <>
-              This PC already has save files for it
-              {offer.localAt ? `, last changed ${formatRelative(offer.localAt)}` : ""}. Restoring
-              a stored save replaces them.
+              This PC already has save files for it ({localSummary(offer)}). Restoring a stored
+              save replaces them.
             </>
           ) : (
             "First start here. Pick a stored save to play with, or start without one."
@@ -125,4 +124,11 @@ export function SavePullPrompt() {
       </ModalFooter>
     </Modal>
   );
+}
+
+/** What this PC has, sized so a fresh default save stands out beside the stored ones. */
+function localSummary(offer: SavePullOffer): string {
+  const files = `${offer.localFiles} ${offer.localFiles === 1 ? "file" : "files"}`;
+  const changed = offer.localAt ? `, last changed ${formatRelative(offer.localAt)}` : "";
+  return `${files}, ${formatBytes(offer.localBytes)}${changed}`;
 }
