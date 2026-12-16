@@ -296,6 +296,7 @@ pub async fn update_settings(
         let found = state.library().rescan(Path::new(root)).await;
         tracing::info!(root, found, "rescanned the new games folder");
         super::notify(&app);
+        super::library::adopt_in_background(app.clone());
     }
     Ok(())
 }

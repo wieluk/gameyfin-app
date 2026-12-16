@@ -435,6 +435,30 @@ impl LibraryState {
             .collect()
     }
 
+    /// Installs a rescan attached that were never installed or adopted here, so nothing has
+    /// looked in them for what to launch yet. Busy games are left to what they are doing.
+    pub fn unadopted_installs(&self) -> Vec<(i64, PathBuf)> {
+        let busy: Vec<i64> = read(&self.activity)
+            .iter()
+            .filter(|(_, slot)| slot.activity.is_busy())
+            .map(|(id, _)| *id)
+            .collect();
+        read(&self.records)
+            .iter()
+            .filter(|(id, record)| {
+                !busy.contains(id) && record.installed_at.is_none() && record.is_installed()
+            })
+            .filter_map(|(id, record)| {
+                let dir = record.install_dir.clone()?;
+                let launchable = record
+                    .executable
+                    .as_ref()
+                    .is_some_and(|exe| dir.join(exe).is_file());
+                (!launchable).then_some((*id, dir))
+            })
+            .collect()
+    }
+
     /// Games whose backup after playing is still waiting for the store.
     pub fn pending_uploads(&self) -> Vec<i64> {
         read(&self.records)
@@ -605,7 +629,13 @@ impl LibraryState {
             for (game_id, found) in found {
                 let record = records.entry(game_id).or_default();
                 match found {
-                    Found::Installed(dir) => record.install_dir = Some(dir),
+                    Found::Installed(dir) => {
+                        // An install recorded in another folder says nothing about this one.
+                        if record.install_dir.as_ref() != Some(&dir) {
+                            record.installed_at = None;
+                        }
+                        record.install_dir = Some(dir);
+                    }
                     Found::Download {
                         archive,
                         bytes,
@@ -1130,6 +1160,46 @@ mod tests {
         state.clear_activity(1);
         state.clear_activity(2);
         assert_eq!(state.overall_progress(), None);
+    }
+
+    #[tokio::test]
+    async fn installs_a_rescan_attaches_are_offered_for_adoption_once() {
+        let root = scratch("adopt");
+        let layout = gameyfin_core::InstallLayout::new(&root);
+        for (id, title) in [(1, "Found"), (2, "Launchable"), (3, "Adopted")] {
+            let dir = layout.install_dir(id, title);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("game.exe"), b"x").unwrap();
+        }
+
+        let state = LibraryState::default();
+        // Installed elsewhere before, the games folder now points here.
+        state
+            .update_record(1, |r| r.installed_at = Some("2026-01-01T00:00:00Z".into()))
+            .await;
+        state
+            .update_record(2, |r| r.executable = Some("game.exe".into()))
+            .await;
+        state.rescan(&root).await;
+        let dir3 = layout.install_dir(3, "Adopted");
+        state
+            .update_record(3, |r| r.installed_at = Some("2026-01-01T00:00:00Z".into()))
+            .await;
+        state.set_activity(3, Activity::installing());
+        state.rescan(&root).await;
+
+        let found: Vec<i64> = state
+            .unadopted_installs()
+            .iter()
+            .map(|(id, _)| *id)
+            .collect();
+        assert_eq!(
+            vec![1],
+            found,
+            "only the one with nothing to launch and no install here"
+        );
+        assert_eq!(Some(dir3), state.record(3).install_dir);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[tokio::test]

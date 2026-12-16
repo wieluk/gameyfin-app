@@ -592,7 +592,18 @@ pub async fn rescan_library(app: AppHandle, state: State<'_, AppState>) -> Comma
         found += state.library().rescan(Path::new(root)).await;
     }
     notify(&app);
+    adopt_in_background(app);
     Ok(found)
+}
+
+/// Finds what to launch in the games a rescan attached, off the caller: a new games folder can
+/// hold many, and each is a walk of its files.
+pub(crate) fn adopt_in_background(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let state = app.state::<AppState>();
+        super::install::adopt_found_installs(&state).await;
+        notify(&app);
+    });
 }
 
 /// Deletes the unpacked files left in Downloads after installing.

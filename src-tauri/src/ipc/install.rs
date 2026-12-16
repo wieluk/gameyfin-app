@@ -602,6 +602,23 @@ pub async fn finish_install(state: &AppState, game_id: i64, install_dir: &Path) 
     state.library().clear_activity(game_id);
 }
 
+/// Looks for what to launch in installs a rescan attached, as an install would have. Once
+/// each: adopting records the install. Waits for the game's title, which ranks the candidates.
+pub async fn adopt_found_installs(state: &AppState) {
+    for (game_id, dir) in state.library().unadopted_installs() {
+        if state.game(game_id).await.is_err() {
+            continue;
+        }
+        let Some(_claim) = state
+            .library()
+            .claim(game_id, Activity::preparing("Finding the game"))
+        else {
+            continue;
+        };
+        adopt_install(state, game_id, &dir).await;
+    }
+}
+
 /// Records what is in the folder, leaving the busy state to a run that has more to do.
 /// A chosen executable that still exists is kept.
 async fn adopt_install(state: &AppState, game_id: i64, install_dir: &Path) {
