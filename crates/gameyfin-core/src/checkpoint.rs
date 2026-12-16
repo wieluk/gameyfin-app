@@ -72,18 +72,13 @@ impl Checkpoint {
         }
     }
 
-    /// Whether a stored checkpoint can continue against the current response; a changed or
-    /// mismatched `ETag` blocks the resume to avoid splicing two different files.
+    /// Whether a stored checkpoint can continue against the current response. Only bytes the
+    /// server vouched for with an `ETag` are continued: without one, a server that has since
+    /// started honouring `Range` (a plugin updated or reconfigured) would send the rest of a different
+    /// file, and the two would be spliced.
     pub fn is_resumable_against(&self, current_etag: Option<&str>) -> bool {
-        if self.received_bytes == 0 {
-            return false;
-        }
-        match (&self.etag, current_etag) {
-            (Some(stored), Some(current)) => stored == current,
-            (None, None) => true,
-            // One side has a validator and the other does not: too weak to trust.
-            _ => false,
-        }
+        self.received_bytes > 0
+            && matches!((&self.etag, current_etag), (Some(stored), Some(current)) if stored == current)
     }
 
     /// Reconcile against the partial file. The sidecar is written after the bytes, so after a
@@ -134,8 +129,8 @@ mod tests {
             // The server's copy was replaced; splicing would corrupt the file.
             (40, Some("abc"), Some("xyz"), false, "etag changed"),
             (40, Some("abc"), None, false, "etag disappeared"),
-            // Gameyfin 2.4 sends no ETag, so this is the common path today.
-            (40, None, None, true, "no etag on either side"),
+            // Nothing vouches for the partial bytes, so they are fetched again.
+            (40, None, None, false, "no etag on either side"),
         ] {
             let mut cp = Checkpoint::new(Some(100), stored.map(Into::into), None);
             cp.received_bytes = received;

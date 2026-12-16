@@ -146,8 +146,8 @@ async fn resumes_from_a_checkpoint_when_the_server_honours_range() {
 
 #[tokio::test]
 async fn restarts_cleanly_when_the_server_ignores_range() {
-    // Gameyfin 2.4's behaviour: no Accept-Ranges, so a Range request gets 200 and the
-    // entire body. Appending that to the partial file would corrupt it.
+    // A server without Range support, or an If-Range that no longer matches, answers 200 with
+    // the entire body. Appending that to the partial file would corrupt it.
     let payload = body(4096);
     let already_have = 1024usize;
 
@@ -161,7 +161,7 @@ async fn restarts_cleanly_when_the_server_ignores_range() {
 
     let dest = scratch("ignored-range");
     std::fs::write(&dest, &payload[..already_have]).unwrap();
-    let mut cp = Checkpoint::new(Some(payload.len() as u64), None, None);
+    let mut cp = Checkpoint::new(Some(payload.len() as u64), Some("\"v1\"".into()), None);
     cp.received_bytes = already_have as u64;
     cp.save(&dest).await.unwrap();
 
@@ -196,7 +196,7 @@ async fn a_206_for_the_wrong_offset_is_not_trusted() {
 
     let dest = scratch("wrong-offset");
     std::fs::write(&dest, &payload[..512]).unwrap();
-    let mut cp = Checkpoint::new(Some(payload.len() as u64), None, None);
+    let mut cp = Checkpoint::new(Some(payload.len() as u64), Some("\"v1\"".into()), None);
     cp.received_bytes = 512;
     cp.save(&dest).await.unwrap();
 
@@ -208,6 +208,49 @@ async fn a_206_for_the_wrong_offset_is_not_trusted() {
 
     mock.assert_async().await;
     assert_eq!(outcome.mode, StartMode::RestartedByServer);
+    assert_eq!(std::fs::read(&dest).unwrap(), payload);
+}
+
+#[tokio::test]
+async fn bytes_saved_without_an_etag_are_fetched_again_not_continued() {
+    // The partial file came from a server that offered no resume, such as a folder before the
+    // Direct Download plugin could resume folders. The server now honours Range, but its zip is
+    // laid out differently, so continuing would splice two different files.
+    let payload = body(4096);
+    let mut server = mockito::Server::new_async().await;
+    let ranged = server
+        .mock("GET", "/game")
+        .match_header("range", mockito::Matcher::Any)
+        .with_status(206)
+        .with_body(&payload[1024..])
+        .expect(0)
+        .create_async()
+        .await;
+    let whole = server
+        .mock("GET", "/game")
+        .match_header("range", mockito::Matcher::Missing)
+        .with_status(200)
+        .with_header("etag", "\"v1\"")
+        .with_header("accept-ranges", "bytes")
+        .with_body(&payload)
+        .create_async()
+        .await;
+
+    let dest = scratch("no-etag-partial");
+    std::fs::write(&dest, vec![0xAA; 1024]).unwrap();
+    let mut cp = Checkpoint::new(Some(payload.len() as u64), None, None);
+    cp.received_bytes = 1024;
+    cp.save(&dest).await.unwrap();
+
+    let downloader = Downloader::new(gameyfin_api::http_client().build().unwrap());
+    let outcome = downloader
+        .download(&format!("{}/game", server.url()), &dest, |r| r, |_| {})
+        .await
+        .unwrap();
+
+    ranged.assert_async().await;
+    whole.assert_async().await;
+    assert_eq!(outcome.mode, StartMode::Fresh);
     assert_eq!(std::fs::read(&dest).unwrap(), payload);
 }
 

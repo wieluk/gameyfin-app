@@ -240,7 +240,7 @@ function DownloadRow({
                 : state.kind === "paused"
                   ? state.resumable
                     ? "Paused"
-                    : "Paused. This server cannot resume, so it starts over."
+                    : "Paused. What arrived cannot be continued, so Resume starts over."
                   : state.kind === "extracting"
                   ? `${Math.round(state.percent)}%`
                   : [state.step, formatInstallProgress(state.progress)].filter(Boolean).join(", ")}

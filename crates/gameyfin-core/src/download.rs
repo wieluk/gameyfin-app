@@ -1,6 +1,7 @@
-//! Resumable HTTP downloads. Gameyfin 2.4 ignores `Range`, so only a `206` with a matching
-//! `Content-Range` is trusted as a resume; a `200` restarts rather than corrupting. A server
-//! that sends an `ETag` and `Accept-Ranges` can also resume a zip being unpacked as it arrives.
+//! Resumable HTTP downloads. Only a partial file saved with a strong `ETag` is continued, and
+//! only a `206` with a matching `Content-Range` is trusted as a resume; a `200` restarts rather
+//! than corrupting. A server that sends an `ETag` and `Accept-Ranges` can also resume a zip being
+//! unpacked as it arrives.
 
 use std::path::{Path, PathBuf};
 
