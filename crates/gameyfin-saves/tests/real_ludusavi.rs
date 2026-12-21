@@ -255,3 +255,63 @@ async fn a_redirect_only_applies_to_the_path_a_file_really_has() {
     }
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+/// A save made on a PC with hand-set folders, downloaded to one without them: Ludusavi panics
+/// on the missing entry, and the driver must call that an unknown game.
+#[tokio::test]
+async fn a_staged_backup_of_a_game_unknown_here_is_no_match() {
+    let (Some(binary), Some(shared)) = (binary(), shared_config_dir()) else {
+        eprintln!("skipping: bundled ludusavi not present");
+        return;
+    };
+    let _guard = exclusive().await;
+
+    let root = std::env::temp_dir().join(format!("gameyfin-carried-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let saves = root.join("saves");
+    std::fs::create_dir_all(&saves).unwrap();
+    std::fs::write(saves.join("slot1.sav"), b"tower").unwrap();
+    let config = root.join("config");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::copy(shared.join("manifest.yaml"), config.join("manifest.yaml")).unwrap();
+    let staging = Staging::new("carried");
+    let title = "Zzzz Hand Set Only Game Qqq 12345";
+    let lud = Ludusavi::with_runner(
+        &binary,
+        &config,
+        Box::new(ProcessRunner::with_timeout(std::time::Duration::from_secs(
+            60,
+        ))),
+    )
+    .auto_update_manifest(false);
+
+    // The other PC: the hand-set folder makes the game known, and the backup lands in staging.
+    gameyfin_saves::ConfigBuilder::new(staging.path())
+        .custom_save_paths(title, [saves.to_string_lossy().into_owned()])
+        .write(&config)
+        .await
+        .unwrap();
+    lud.backup(title, staging.path(), gameyfin_saves::BackupFormat::Zip)
+        .await
+        .unwrap();
+
+    // This PC: same staged backup, no hand-set folder.
+    gameyfin_saves::ConfigBuilder::new(staging.path())
+        .write(&config)
+        .await
+        .unwrap();
+    let err = lud
+        .backup(title, staging.path(), gameyfin_saves::BackupFormat::Zip)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, gameyfin_saves::SaveError::NoMatch { .. }),
+        "got {err:?}"
+    );
+    let err = lud.preview(title, staging.path()).await.unwrap_err();
+    assert!(
+        matches!(err, gameyfin_saves::SaveError::NoMatch { .. }),
+        "got {err:?}"
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+}

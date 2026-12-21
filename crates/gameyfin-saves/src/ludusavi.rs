@@ -221,7 +221,8 @@ impl Ludusavi {
             args.insert(args.len() - 1, "zstd".into());
         }
 
-        let out: ApiOutput<ScanGame> = self.run_api("backup", args).await?;
+        let out: ApiOutput<ScanGame> =
+            unknown_game_panic(title, self.run_api("backup", args).await)?;
         reject_unknown_game("backup", title, &out)?;
         Ok(out)
     }
@@ -240,7 +241,8 @@ impl Ludusavi {
             staging.to_string_lossy().into_owned(),
             title.to_string(),
         ]);
-        let out: ApiOutput<ScanGame> = self.run_api("preview", args).await?;
+        let out: ApiOutput<ScanGame> =
+            unknown_game_panic(title, self.run_api("preview", args).await)?;
         reject_unknown_game("preview", title, &out)?;
         Ok(out)
     }
@@ -340,6 +342,28 @@ impl Ludusavi {
         ]);
 
         self.run_api("backups", args).await
+    }
+}
+
+/// Ludusavi accepts a title it holds a backup of but has no entry for, then panics looking it up.
+/// That happens with a save from another PC's hand-set folders, and means the game is unknown here.
+fn unknown_game_panic<T>(title: &str, result: SaveResult<T>) -> SaveResult<T> {
+    match result {
+        Err(SaveError::CommandFailed {
+            status: 101,
+            ref stderr,
+            ..
+        }) if stderr.contains("no entry found for key") => {
+            tracing::warn!(
+                title,
+                stderr,
+                "ludusavi has no entry for this game and panicked"
+            );
+            Err(SaveError::NoMatch {
+                title: title.to_string(),
+            })
+        }
+        other => other,
     }
 }
 
@@ -518,6 +542,40 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, SaveError::NoMatch { ref title } if title == "Nope"));
+    }
+
+    #[tokio::test]
+    async fn the_missing_entry_panic_is_an_unknown_game() {
+        let panic = "thread 'main' (16568) panicked at src\\cli.rs:287:39:\nno entry found for key\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace";
+        let runner = Arc::new(FakeRunner::new(vec![
+            FakeRunner::failure(101, panic),
+            FakeRunner::failure(101, panic),
+        ]));
+        let lud = ludusavi(runner);
+        let err = lud
+            .backup("Towers of Babble", Path::new("/s"), BackupFormat::Zip)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SaveError::NoMatch { ref title } if title == "Towers of Babble"));
+        let err = lud
+            .preview("Towers of Babble", Path::new("/s"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SaveError::NoMatch { .. }));
+    }
+
+    #[tokio::test]
+    async fn another_panic_stays_a_failure() {
+        let runner = Arc::new(FakeRunner::new(vec![FakeRunner::failure(
+            101,
+            "thread 'main' panicked at src/path.rs:1:1:\nsomething else",
+        )]));
+        let lud = ludusavi(runner);
+        let err = lud
+            .backup("Celeste", Path::new("/s"), BackupFormat::Zip)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SaveError::CommandFailed { status: 101, .. }));
     }
 
     #[tokio::test]
