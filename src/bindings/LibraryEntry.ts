@@ -2,7 +2,7 @@
 import type { Game } from "./Game";
 import type { GameState } from "./GameState";
 
-export type LibraryEntry = { game: Game, state: GameState, minutesPlayed: number, lastPlayedAt: string | null, archivePresent: boolean, 
+export type LibraryEntry = { game: Game, localOnly?: boolean, state: GameState, minutesPlayed: number, lastPlayedAt: string | null, archivePresent: boolean, 
 /**
  * On the `gfimg://` scheme, since an `<img>` cannot present our session.
  */

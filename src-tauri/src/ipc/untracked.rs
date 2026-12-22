@@ -101,7 +101,11 @@ fn resolve(path: &Path) -> PathBuf {
 
 /// The resolved folder, which subfolder it is in, and its games folder. Anything but a stray
 /// directly inside Installations or Downloads is refused, since it is renamed or deleted.
-fn stray(state: &AppState, path: &str) -> CommandResult<(PathBuf, LibraryFolder, String)> {
+fn stray(
+    state: &AppState,
+    path: &str,
+    relink: Option<i64>,
+) -> CommandResult<(PathBuf, LibraryFolder, String)> {
     let refused = || CommandError::msg(format!("{path} is not a folder Gameyfin can change."));
     let resolved = Path::new(path).canonicalize().map_err(|_| refused())?;
     let parent = resolved.parent().ok_or_else(refused)?;
@@ -112,7 +116,10 @@ fn stray(state: &AppState, path: &str) -> CommandResult<(PathBuf, LibraryFolder,
                 continue;
             }
             let tracked = state.library().tracked_dirs();
-            if tracked.iter().any(|t| resolve(t) == resolved) {
+            let previous = relink.and_then(|id| state.library().record(id).install_dir);
+            let held = matches!(folder, LibraryFolder::Installations)
+                && previous.as_deref().is_some_and(|p| resolve(p) == resolved);
+            if !held && tracked.iter().any(|t| resolve(t) == resolved) {
                 return Err(CommandError::msg(
                     "That folder belongs to a game in your library.",
                 ));
@@ -129,7 +136,8 @@ pub async fn delete_untracked_folder(
     state: State<'_, AppState>,
     path: String,
 ) -> CommandResult<()> {
-    let (dir, _, _) = stray(&state, &path)?;
+    let _account = state.account.read().await;
+    let (dir, _, _) = stray(&state, &path, None)?;
     tracing::info!(?dir, "deleting an untracked folder");
     tokio::fs::remove_dir_all(&dir)
         .await
@@ -146,7 +154,33 @@ pub async fn assign_untracked_folder(
     path: String,
     game_id: i64,
 ) -> CommandResult<()> {
-    let (dir, folder, root) = stray(&state, &path)?;
+    let _account = state.account.read().await;
+    let library = state.library();
+    let old = InstallLayout::game_id_from_dir(Path::new(&path))
+        .filter(|id| library.record(*id).install_dir.as_deref() == Some(Path::new(&path)));
+    let _previous = if let Some(id) = old {
+        if id == game_id
+            || state.games().await?.iter().any(|game| game.id == id)
+            || state.is_unreachable()
+        {
+            return Err(CommandError::msg(
+                "Reconnect and check that the old game is no longer on the server.",
+            ));
+        }
+        let claim = library
+            .claim(id, Activity::preparing("Linking installation"))
+            .ok_or_else(|| CommandError::msg("Wait for the game to finish."))?;
+        let record = library.record(id);
+        if record.saves.unpublished || record.saves.upload_pending {
+            return Err(CommandError::msg(
+                "Resolve pending saves before linking the installation.",
+            ));
+        }
+        Some(claim)
+    } else {
+        None
+    };
+    let (dir, folder, root) = stray(&state, &path, old)?;
     let game = state.game(game_id).await?;
     let layout = InstallLayout::new(&root);
     let record = state.library().record(game_id);
@@ -167,6 +201,15 @@ pub async fn assign_untracked_folder(
                 .ok_or_else(|| CommandError::msg("Wait for what this game is doing to finish."))?;
             let target = layout.install_dir(game_id, &game.title);
             rename(&dir, &target).await?;
+            if let Some(id) = old {
+                library
+                    .update_record(id, |r| {
+                        r.install_dir = None;
+                        r.executable = None;
+                        r.installed_at = None;
+                    })
+                    .await;
+            }
             super::install::finish_install(&state, game_id, &target).await;
         }
         LibraryFolder::Downloads => {

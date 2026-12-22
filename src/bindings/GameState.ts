@@ -6,7 +6,7 @@ import type { TransferProgress } from "./TransferProgress";
 /**
  * What the UI renders for a game.
  */
-export type GameState = { "kind": "not-installed" } | { "kind": "downloading", receivedBytes: number, totalBytes: number, bytesPerSecond: number, 
+export type GameState = { "kind": "not-installed" } | { "kind": "queued", position: number, } | { "kind": "downloading", receivedBytes: number, totalBytes: number, bytesPerSecond: number, 
 /**
  * A pause keeps what arrived; without it a resume starts over.
  */

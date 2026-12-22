@@ -8,14 +8,14 @@ import { InstallDialog } from "@/components/InstallDialog";
 import { SpeedLimit } from "@/components/SpeedLimit";
 import { TransferProgress } from "@/components/TransferProgress";
 import { UntrackedFolders } from "@/components/UntrackedFolders";
-import { Button, ViewHeader } from "@/components/ui";
+import { Button, Select, ViewHeader } from "@/components/ui";
 import { isInDownloads, needsChooser, primaryAction } from "@/lib/actions";
 import { backend } from "@/lib/backend";
 import { formatBytes, formatEta, formatInstallProgress, formatSpeed } from "@/lib/format";
 import { messageOf } from "@/lib/errors";
 import type { LibraryEntry } from "@/types";
 import { Empty } from "@/components/Empty";
-import { keys, useEntries } from "@/lib/queries";
+import { keys, useEntries, useAppSettings } from "@/lib/queries";
 import { useRescanOnOpen } from "@/lib/rescan";
 import { usePreloaded } from "@/lib/usePreloaded";
 import { PANEL_BODY } from "@/lib/ui";
@@ -23,6 +23,11 @@ import { PANEL_BODY } from "@/lib/ui";
 /** Transfers in progress, and finished downloads awaiting the separate decision to install. */
 export function DownloadsView() {
   const entries = useEntries();
+  const settings = useAppSettings();
+  const queue = (action: string, id?: number, limit?: number) => run(async () => {
+    await backend.changeQueue(action, id, limit);
+    await Promise.all([settings.refetch(), entries.refetch()]);
+  });
   // Inspecting the download first, so the dialog opens complete.
   const install = usePreloaded((entry: LibraryEntry) => backend.installOptions(entry.game.id));
   const [deleting, setDeleting] = useState<LibraryEntry | null>(null);
@@ -49,6 +54,9 @@ export function DownloadsView() {
     [entries.data],
   );
 
+  const waiting = rows.filter(e => e.state.kind === "queued").sort((a,b) =>
+    (a.state.kind === "queued" ? a.state.position : 0) - (b.state.kind === "queued" ? b.state.position : 0));
+  const paused = settings.data?.queuePaused;
   const header = (
     <ViewHeader
       title="Downloads"
@@ -56,6 +64,7 @@ export function DownloadsView() {
       error={error}
       actions={
         <>
+          {paused && <Button variant="primary" onClick={() => void queue("resume")}>Resume all</Button>}
           <DownloadProvider onError={setError} />
           <SpeedLimit />
           <FolderActions folder="downloads" onError={setError} />
@@ -120,8 +129,20 @@ export function DownloadsView() {
     <>
     {header}
     <div className={PANEL_BODY}>
+      <div className="mb-4 flex flex-wrap items-center gap-3 text-xs text-foreground/70">
+        <h3 className="font-semibold text-foreground">{paused ? "Queue paused" : "Download queue"}</h3>
+        <span>{rows.filter(e => e.state.kind === "downloading").length} active · {waiting.length} waiting</span>
+        <label className="ml-auto flex items-center gap-2">Simultaneous
+          <Select aria-label="Simultaneous downloads" value={settings.data?.parallelDownloads ?? 1}
+            onChange={(e) => void queue("limit", undefined, Number(e.target.value))}>
+            {[1,2,3,4].map(n => <option key={n}>{n}</option>)}
+          </Select>
+        </label>
+        {!paused && <Button onClick={() => void queue("pause")}>Pause all</Button>}
+        {!paused && rows.some(e => e.state.kind === "paused") && <Button onClick={() => void queue("resume")}>Resume all</Button>}
+      </div>
       <div className="flex flex-col gap-3">
-        {rows.map((entry) => (
+        {rows.filter(e => e.state.kind !== "queued").map((entry) => (
           <DownloadRow
             key={entry.game.id}
             entry={entry}
@@ -136,6 +157,16 @@ export function DownloadsView() {
             onElevate={runAsAdministrator}
             onRun={(work) => void run(work)}
           />
+        ))}
+        {waiting.map(({ game }, index) => (
+          <article key={game.id} className="flex items-center gap-3 rounded-xl border border-default-200 bg-content1 px-4 py-3">
+            <span className="text-xs tabular-nums text-foreground/60">#{index + 1}</span>
+            <h3 className="min-w-0 flex-1 truncate text-sm font-medium">{game.title}</h3>
+            <span className="text-xs text-foreground/60">{formatBytes(game.metadata.fileSize)}</span>
+            <Button size="sm" disabled={!index} aria-label={`Move ${game.title} up`} onClick={() => void queue("up", game.id)}>Up</Button>
+            <Button size="sm" disabled={index === waiting.length-1} aria-label={`Move ${game.title} down`} onClick={() => void queue("down", game.id)}>Down</Button>
+            <Button size="sm" variant="destructive" onClick={() => void queue("remove", game.id)}>Remove</Button>
+          </article>
         ))}
       </div>
       <UntrackedFolders folder="downloads" />
@@ -213,7 +244,7 @@ function DownloadRow({
     <article className="rounded-xl border border-default-200 bg-content1 p-4">
       <div className="mb-2 flex items-baseline justify-between gap-4">
         <h3 className="truncate text-sm font-medium text-foreground">{game.title}</h3>
-        <span className="shrink-0 text-xs text-foreground/50">{statusText(entry)}</span>
+        <span className="shrink-0 text-xs text-foreground/65">{statusText(entry)}</span>
       </div>
 
       {(state.kind === "downloading" ||
@@ -233,7 +264,7 @@ function DownloadRow({
               style={{ width: `${progressPercent(entry) ?? 100}%` }}
             />
           </div>
-          <div className="mt-2 flex items-center justify-between gap-3 text-[0.6875rem] text-foreground/45">
+          <div className="mt-2 flex items-center justify-between gap-3 text-[0.6875rem] text-foreground/65">
             <span className="min-w-0 truncate">
               {state.kind === "downloading"
                 ? formatSpeed(state.bytesPerSecond)

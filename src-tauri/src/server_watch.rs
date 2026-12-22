@@ -100,6 +100,7 @@ pub async fn run(app: AppHandle) {
 
 async fn check_catalog(app: &AppHandle, seen: &mut Seen, account: &str) {
     let state = app.state::<AppState>();
+    let _account = state.account.read().await;
     let games = match state.games().await {
         Ok(games) => games,
         Err(e) => return tracing::debug!("could not check the library for changes: {e}"),

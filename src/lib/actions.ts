@@ -45,6 +45,8 @@ export function primaryAction(state: GameState): PrimaryAction {
       return { label: "Install", icon: "installed", disabled: false, run: noop };
     case "downloading":
       return { label: "Downloading…", icon: "download", disabled: true, run: async () => {} };
+    case "queued":
+      return { label: "Queued", icon: "download", disabled: true, run: noop };
     case "paused":
       return { label: "Resume", icon: "download", disabled: false, run: backend.startDownload };
     case "extracting":
@@ -141,6 +143,7 @@ export function isInDownloads(entry: LibraryEntry): boolean {
   // A launch failure is the exception: getting there means the install finished.
   if (entry.state.kind === "failed") return entry.state.stage !== "launch";
   return [
+    "queued",
     "downloading",
     "paused",
     "downloaded",

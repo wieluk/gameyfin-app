@@ -1,3 +1,4 @@
+import { MoveGame } from "@/components/MoveGame";
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -9,7 +10,7 @@ import { LaunchAtEndHint, SetupPicker } from "@/components/SetupList";
 import { ShortcutOptions } from "@/components/ShortcutOptions";
 import { TransferProgress } from "@/components/TransferProgress";
 import { UninstallDialog, type UninstallOptions } from "@/components/UninstallDialog";
-import { UntrackedFolders } from "@/components/UntrackedFolders";
+import { AssignDialog, UntrackedFolders } from "@/components/UntrackedFolders";
 import { Button, FormField, IconButton, Select, Switch, ViewHeader } from "@/components/ui";
 import { installedFiles, isInstalled } from "@/lib/actions";
 import { backend } from "@/lib/backend";
@@ -90,6 +91,7 @@ export function InstalledView() {
 
 // Memoized so a progress update to one game redraws only its row.
 const InstalledRow = memo(function InstalledRow({ entry, focused }: { entry: LibraryEntry; focused: boolean }) {
+  const [linking, setLinking] = useState(false);
   const [expanded, setExpanded] = useState(focused);
   const row = useRef<HTMLElement>(null);
   useEffect(() => {
@@ -172,6 +174,7 @@ const InstalledRow = memo(function InstalledRow({ entry, focused }: { entry: Lib
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2">
             <h3 className="truncate text-sm font-medium text-foreground">{entry.game.title}</h3>
+            {entry.localOnly && <span className="text-xs text-warning-600">No longer on server</span>}
             {running && (
               <span className="flex shrink-0 items-center gap-1 rounded-sm bg-success/15 px-1.5 py-0.5 text-[0.625rem] font-medium text-success">
                 <span className="h-1 w-1 animate-pulse rounded-full bg-success" />
@@ -180,14 +183,14 @@ const InstalledRow = memo(function InstalledRow({ entry, focused }: { entry: Lib
             )}
             {nowRunning?.runtime && (
               <span
-                className="truncate text-[0.625rem] text-foreground/45"
+                className="truncate text-[0.625rem] text-foreground/65"
                 title={nowRunning.runtime}
               >
                 {nowRunning.runtime}
               </span>
             )}
           </div>
-          <p className="truncate text-xs text-foreground/45" title={path ?? undefined}>
+          <p className="truncate text-xs text-foreground/65" title={path ?? undefined}>
             {nowRunning?.executable ?? executable ?? path ?? ""}
           </p>
         </div>
@@ -326,6 +329,12 @@ const InstalledRow = memo(function InstalledRow({ entry, focused }: { entry: Lib
         </p>
       )}
 
+      {expanded && entry.localOnly && path && <div className="px-3 pb-3">
+        <Button size="sm" disabled={!!busy || running} onClick={() => setLinking(true)}>Link to a server game</Button>
+        {linking && <AssignDialog relink folder={{ path, name: entry.game.title, folder: "installations", bytes: 0, gameId: entry.game.id }}
+          onClose={() => setLinking(false)}
+          onAssigned={() => { void queryClient.invalidateQueries({queryKey: keys.entries}); }} />}
+      </div>}
       {expanded && (
         <Options
           entry={entry}
@@ -452,7 +461,7 @@ function Options({
         ) : (
           !executables.isLoading &&
           listed.length === 0 && (
-            <p className="text-[0.6875rem] text-foreground/40">
+            <p className="text-[0.6875rem] text-foreground/65">
               Nothing launchable was found here. Browse to point at the file yourself.
             </p>
           )
@@ -461,6 +470,7 @@ function Options({
 
       {installDir && (
         <div>
+          <div className="float-right"><MoveGame entry={entry} /></div>
           <p className="mb-1 text-xs text-foreground/55">Installed at</p>
           <code className="block break-all text-[0.6875rem] text-foreground/60">{installDir}</code>
         </div>
@@ -538,11 +548,11 @@ function InstalledSetups({ gameId }: { gameId: number }) {
 
   return (
     <details className="rounded-lg border border-default-200/60 px-2.5 py-1.5">
-      <summary className="cursor-pointer text-[0.6875rem] text-foreground/45">
+      <summary className="cursor-pointer text-[0.6875rem] text-foreground/65">
         Setup programs{recognised.length > 0 ? ` (${recognised.length})` : ""}
         {left > 0 ? `, ${left} not installed` : ""}
       </summary>
-      <p className="mt-2 text-[0.6875rem] leading-relaxed text-foreground/45">
+      <p className="mt-2 text-[0.6875rem] leading-relaxed text-foreground/65">
         Installers that came with this game, usually DLC or patches. They install into the same
         folder, in the order shown.
       </p>

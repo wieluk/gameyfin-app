@@ -7,7 +7,7 @@ import type { Theme } from "./Theme";
 /**
  * What the webview may see: no cookies, and passwords reduced to whether one is set.
  */
-export type PublicSettings = { hasExtractionPassword: boolean, hasWebdavPassword: boolean, 
+export type PublicSettings = { hasExtractionPassword: boolean, hasWebdavPassword: boolean, queuePaused: boolean, parallelDownloads: number, 
 /**
  * Without a trailing slash.
  */

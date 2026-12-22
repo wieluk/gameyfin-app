@@ -1,6 +1,8 @@
 /** Inline SVG icons, no icon-font dependency, and they inherit `currentColor`. */
 
 const PATHS = {
+  drive: "M3 14l3-9h12l3 9 M3 14h18v5H3z M6 16.5h.2 M9 16.5h.2",
+  heart: "M12 21L3.7 12.6C-2 6.7 6.3-1 12 5.5C17.7-1 26 6.7 20.3 12.6Z",
   library: "M4 4h5v16H4zM11 4h5v16h-5zM18 6l3 14",
   download: "M12 3v12m0 0l-4-4m4 4l4-4M4 21h16",
   installed: "M4 7l8-4 8 4v10l-8 4-8-4z M4 7l8 4 8-4 M12 11v10",

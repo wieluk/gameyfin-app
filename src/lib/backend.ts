@@ -68,6 +68,14 @@ async function invoke<T>(command: string, args?: Record<string, unknown>): Promi
 }
 
 export const backend = {
+  diskUsage: () => invoke<import("@/bindings/DiskItem").DiskItem[]>("disk_usage"),
+  moveGame: (gameId: number, root: string) => invoke<void>("move_game", { gameId, root }),
+  collections: () => invoke<import("@/bindings/Collection").Collection[]>("collections"),
+  collectionGames: (id: number) => invoke<number[]>("collection_games", { id }),
+  editCollection: (action: "create" | "membership" | "favorite", gameId: number, present: boolean, id?: number, name?: string) =>
+    invoke<void>("edit_collection", { action, gameId, present, id: id ?? null, name: name ?? null }),
+  changeQueue: (action: string, gameId?: number, limit?: number) =>
+    invoke<void>("change_queue", { action, gameId: gameId ?? null, limit: limit ?? null }),
   listLibraries: () => invoke<Library[]>("list_libraries"),
   listEntries: () => invoke<LibraryEntry[]>("list_entries"),
   /** `root` must be one of the configured games folders; omitted means the default. */
@@ -100,7 +108,7 @@ export const backend = {
     }),
   findUninstaller: (gameId: number) => invoke<string | null>("find_game_uninstaller", { gameId }),
   deleteStaging: (gameId: number) => invoke<void>("delete_staging", { gameId }),
-  deleteDownload: (gameId: number) => invoke<void>("delete_download", { gameId }),
+  deleteDownload: (gameId: number, expectedFolder?: string) => invoke<void>("delete_download", { gameId, expectedFolder: expectedFolder ?? null }),
   listSetups: (gameId: number) => invoke<SetupProgram[]>("list_setups", { gameId }),
   listUntrackedFolders: () => invoke<UntrackedFolder[]>("list_untracked_folders"),
   /** Renames the folder after the game and adopts it. */

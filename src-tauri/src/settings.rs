@@ -114,13 +114,14 @@ impl SettingsPatch {
             sync_saves_on_exit,
             save_backend,
         );
-        set_text!(
-            library_root,
-            device_name,
-            save_folder,
-            webdav_url,
-            webdav_username,
-        );
+        if let Some(root) = &self.library_root {
+            let roots = non_blank(root)
+                .into_iter()
+                .chain(s.extra_library_roots.clone())
+                .collect();
+            s.set_library_roots(roots);
+        }
+        set_text!(device_name, save_folder, webdav_url, webdav_username,);
         // Passwords are not trimmed: spaces can be part of one.
         if let Some(password) = &self.extraction_password {
             s.extraction_password = Some(password.clone()).filter(|p| !p.is_empty());
@@ -163,9 +164,38 @@ fn non_blank(value: &str) -> Option<String> {
     Some(value.trim().to_string()).filter(|v| !v.is_empty())
 }
 
+/// Each login owns its paths and save destination. Credentials stay in private settings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct Profile {
+    server: String,
+    username: String,
+    roots: Vec<String>,
+    #[serde(default)]
+    reserved: Vec<String>,
+    backend: SaveBackend,
+    folder: Option<String>,
+    webdav: Option<String>,
+    user: Option<String>,
+    password: Option<String>,
+    provider: Option<String>,
+    sync: bool,
+    #[serde(default)]
+    queue: Vec<crate::ipc::queue::Job>,
+    #[serde(default)]
+    paused: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
+    #[ts(skip)]
+    pub profiles: Vec<Profile>,
+    #[ts(skip)]
+    pub active_profile: usize,
+    #[ts(skip)]
+    pub queue: Vec<crate::ipc::queue::Job>,
+    pub queue_paused: bool,
+    pub parallel_downloads: usize,
     /// Without a trailing slash.
     pub server_url: Option<String>,
     /// The default games folder, first of [`Self::library_roots`].
@@ -249,6 +279,11 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            profiles: Vec::new(),
+            active_profile: 0,
+            queue: Vec::new(),
+            queue_paused: false,
+            parallel_downloads: 1,
             server_url: None,
             library_root: None,
             extra_library_roots: Vec::new(),
@@ -336,6 +371,8 @@ pub struct PublicSettings {
 
 impl From<Settings> for PublicSettings {
     fn from(mut settings: Settings) -> Self {
+        settings.profiles.clear();
+        settings.queue.clear();
         settings.cookies.clear();
         settings.device_token = None;
         let has_extraction_password = settings.extraction_password.take().is_some();
@@ -489,7 +526,104 @@ impl Settings {
         self.is_configured() && (self.device_token.is_some() || !self.cookies.is_empty())
     }
 
+    pub fn profile_dir(&self, base: &std::path::Path) -> std::path::PathBuf {
+        if self.active_profile == 0 {
+            base.to_owned()
+        } else {
+            base.join(format!("profile-{}", self.active_profile))
+        }
+    }
+
+    pub fn remember_owner(&mut self) {
+        if self.profiles.is_empty() {
+            if let (Some(server), Some(username)) = (&self.server_url, &self.username) {
+                self.profiles.push(Profile {
+                    server: server.clone(),
+                    username: username.clone(),
+                    ..Default::default()
+                });
+            }
+        }
+    }
+
+    pub fn select_profile(&mut self, server: &str, username: &str) -> bool {
+        self.remember_owner();
+        if self.profiles.is_empty() {
+            self.profiles.push(Profile {
+                server: server.to_owned(),
+                username: username.to_owned(),
+                ..Default::default()
+            });
+            return false;
+        }
+        let roots = self.library_roots();
+        let old = &mut self.profiles[self.active_profile];
+        if old.server == server && old.username == username {
+            return false;
+        }
+        old.roots = roots;
+        old.backend = self.save_backend;
+        old.folder = self.save_folder.take();
+        old.webdav = self.webdav_url.take();
+        old.user = self.webdav_username.take();
+        old.password = self.webdav_password.take();
+        old.provider = self.download_provider.take();
+        old.sync = self.save_sync_enabled;
+        old.queue = std::mem::take(&mut self.queue);
+        old.paused = self.queue_paused;
+        self.active_profile = self
+            .profiles
+            .iter()
+            .position(|p| p.server == server && p.username == username)
+            .unwrap_or_else(|| {
+                self.profiles.push(Profile {
+                    server: server.to_owned(),
+                    username: username.to_owned(),
+                    sync: true,
+                    ..Default::default()
+                });
+                self.profiles.len() - 1
+            });
+        let next = self.profiles[self.active_profile].clone();
+        self.library_root = None;
+        self.extra_library_roots.clear();
+        self.set_library_roots(next.roots);
+        self.save_backend = next.backend;
+        self.save_folder = next.folder;
+        self.webdav_url = next.webdav;
+        self.webdav_username = next.user;
+        self.webdav_password = next.password;
+        self.download_provider = next.provider;
+        self.save_sync_enabled = next.sync;
+        self.queue = next.queue;
+        self.queue_paused = next.paused;
+        true
+    }
+
+    pub fn check_root_owner(&self, root: &str) -> Result<(), String> {
+        let resolve = |s: &str| {
+            std::path::Path::new(s)
+                .canonicalize()
+                .unwrap_or_else(|_| s.into())
+        };
+        let target = resolve(root);
+        if self.profiles.iter().enumerate().any(|(i, p)| {
+            i != self.active_profile
+                && p.roots
+                    .iter()
+                    .chain(&p.reserved)
+                    .any(|s| resolve(s) == target)
+        }) {
+            return Err(
+                "That folder belongs to a different Gameyfin account. Choose a separate folder."
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
     pub fn clear_session(&mut self) {
+        self.remember_owner();
         self.cookies.clear();
         self.device_token = None;
         self.username = None;
@@ -500,6 +634,10 @@ impl Settings {
     pub fn reset_preferences(&mut self) {
         let kept = std::mem::take(self);
         *self = Settings {
+            queue: kept.queue,
+            queue_paused: kept.queue_paused,
+            profiles: kept.profiles,
+            active_profile: kept.active_profile,
             server_url: kept.server_url,
             library_root: kept.library_root,
             extra_library_roots: kept.extra_library_roots,
@@ -556,6 +694,14 @@ impl Settings {
     }
 
     pub fn set_library_roots(&mut self, roots: Vec<String>) {
+        let prior = self.library_roots();
+        if let Some(p) = self.profiles.get_mut(self.active_profile) {
+            for root in prior {
+                if !p.reserved.contains(&root) {
+                    p.reserved.push(root);
+                }
+            }
+        }
         let mut roots = roots.into_iter();
         self.library_root = roots.next();
         self.extra_library_roots = roots.collect();
@@ -592,6 +738,41 @@ impl Settings {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn same_id_on_different_logins_has_separate_paths_and_stores() {
+        let mut s = Settings {
+            server_url: Some("a".into()),
+            username: Some("sam".into()),
+            library_root: Some("/one".into()),
+            webdav_password: Some("old".into()),
+            ..Settings::default()
+        };
+        s.queue.push(crate::ipc::queue::Job {
+            id: 5,
+            title: "Test".into(),
+            root: Some("/one".into()),
+        });
+        s.queue_paused = true;
+        s.clear_session();
+        assert!(s.select_profile("b", "sam"));
+        assert!(s.queue.is_empty() && !s.queue_paused);
+        let public = serde_json::to_string(&PublicSettings::from(s.clone())).unwrap();
+        assert!(!public.contains("\"old\""));
+        let mut s: Settings = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+        assert_eq!(s.webdav_password, None);
+        assert!(s.library_roots().is_empty());
+        assert!(s.check_root_owner("/one").is_err());
+        let b = s.active_profile;
+        assert!(s.select_profile("b", "alex"));
+        assert_ne!(b, s.active_profile);
+        assert!(s.select_profile("a", "sam"));
+        assert_eq!(s.active_profile, 0);
+        assert_eq!(s.library_root.as_deref(), Some("/one"));
+        assert_eq!(s.webdav_password.as_deref(), Some("old"));
+        assert!(s.queue_paused);
+        assert_eq!(s.queue[0].root.as_deref(), Some("/one"));
+    }
+
     use super::*;
 
     #[test]

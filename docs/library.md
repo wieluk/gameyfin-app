@@ -15,10 +15,28 @@ Click a game for its details: description, playtime, release, developer, photos 
 trailers. A note your server's admin added to the game, often how to install it, shows above
 the description.
 
+### Favorites, collections and recent games
+
+**Continue playing** starts one of the last four games played on this PC that are ready
+to launch. To see the full history, sort the library by **Last played**.
+
+Select the heart on a cover to mark a favorite. Open the game and choose **Collections**
+to add it to a list or create one. Use **Favorites** or the collection menu to filter
+the library. Deleting a local collection keeps its games.
+
+Local lists belong to the current account on this PC. With a compatible server session,
+favorites sync and you can create private collections on the server. With an API key,
+server lists are read-only and favorites stay on this PC.
+
 ## Downloads
 
 Press **Download** on a game. With more than one games folder, you choose where it goes and
 see the free space on each.
+
+The queue remembers waiting games and their destinations after you quit. Use **Up**,
+**Down** and **Remove** to change the queue. **Simultaneous** allows one to four active
+downloads. **Pause all** pauses transfers and holds the queue. **Resume all** also resumes
+individually paused downloads. The speed limit applies to each transfer.
 
 - Zip and tar downloads are unpacked while they arrive, so a game needs only its own size in
   free space. 7z, rar, disc images and other archives are unpacked as soon as the download
@@ -113,10 +131,30 @@ setup options. See
 [Playing games](playing.md).
 
 **Uninstall** looks for the game's own uninstaller and runs it, or lets you choose one.
-Without one, only the game's files are removed. Uninstalling does not delete your stored saves.
+If it fails or leaves the game program in place, Gameyfin stops. Choose **Delete files only**
+to remove the remaining game folder yourself. Without an uninstaller, only the game's files
+are removed. Uninstalling does not delete your stored saves.
 
 On Linux, a Windows game's [prefix](playing.md#prefixes) is kept unless you tick **Also delete
 the compatibility prefix**. Saves the game kept inside it go too, unless they were backed up.
+
+If a game disappears from the server, its installation stays in **Installed**. Expand its
+options and choose **Link to a server game** to assign its files to a replacement listing.
+This renames only the installation folder. Save backups, prefixes and play history stay
+with the original game ID.
+
+## Storage
+
+**Storage** shows free space and the size of games, downloads, prefixes and local save
+backups in each games folder. Select a category under the bar to see its largest folders.
+**Delete** on a finished download asks for confirmation before removing the archive and
+unpacked files. **Refresh** measures the folders again.
+
+Choose **Move** here or in the game's options under **Installed**. Select a second games
+folder with room for a full copy. Gameyfin copies the installation, compatibility prefix
+and local save backups, records the new location and then removes the originals. Downloads
+and saves outside those folders stay where they are. Third-party launchers and installers
+may need their paths updated. Only installations in managed games folders can move.
 
 ## Games folders
 
@@ -127,7 +165,11 @@ unplugged drive, is flagged and its games return once it is back.
 **Rescan folders** finds games already in a games folder, for example after reinstalling
 Gameyfin.
 
-Folders Gameyfin does not manage, such as a game copied in by hand or one the server no longer
-has, are listed at the bottom of **Installed** and **Downloads** under **Not linked to a game**.
+Each server and account has separate games folders, downloads and save settings. The
+first account keeps the existing library. When switching accounts, choose a separate
+games folder and wait for active games and transfers to finish before signing out.
+
+Folders Gameyfin does not manage, such as a game copied in by hand, are listed
+at the bottom of **Installed** and **Downloads** under **Not linked to a game**.
 When there are any, a button next to **Open folder** says how many and jumps to the list.
 **Assign to a game** renames the folder after a game and adopts it. **Delete** removes it.

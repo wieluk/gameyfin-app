@@ -871,6 +871,8 @@ async fn record_sync(
                 record.saves.last_backup_at = Some(now);
             }
             record.saves.platform = Some(platform);
+            record.saves.unpublished = false;
+            record.saves.upload_pending = false;
         })
         .await;
 }
@@ -1578,6 +1580,8 @@ async fn do_backup(
     force: bool,
     watch: Option<&SyncWatch>,
 ) -> CommandResult<SaveSyncState> {
+    let _profile = state.account.read().await;
+    let _files = state.file_moves.read().await;
     ensure_installation_id(state).await?;
     let settings = state.settings();
     let context = context(state, game_id).await?;
@@ -1607,6 +1611,11 @@ async fn do_backup(
         return Ok(next);
     }
 
+    // The preview now compares against this backup, including when its upload fails.
+    state
+        .library()
+        .update_record(game_id, |r| r.saves.unpublished = true)
+        .await;
     if watch.is_some_and(SyncWatch::skipped) {
         tracing::info!(
             game_id,
@@ -1733,6 +1742,8 @@ async fn do_restore(
     save_id: Option<String>,
     watch: Option<&SyncWatch>,
 ) -> CommandResult<RestoreReport> {
+    let _profile = state.account.read().await;
+    let _files = state.file_moves.read().await;
     let settings = state.settings();
     let context = context(state, game_id).await?;
     let title = match resolve_saves(app, state, &context).await?.require_title() {
@@ -2769,7 +2780,8 @@ pub async fn before_launch(app: &AppHandle, state: &AppState, game_id: i64) -> L
     };
 
     // A first start with no save files here has nothing to lose, so it restores unasked.
-    let empty_here = view.local.as_ref().is_some_and(|local| !local.present);
+    let empty_here = matches!(view.state, SaveSyncState::RemoteNewer { .. })
+        && view.local.as_ref().is_some_and(|local| !local.present);
     match (view.first_start, view.newest.as_ref()) {
         (Some(save_sync::FirstStart::Ask), Some(_)) if empty_here => {}
         (Some(save_sync::FirstStart::KeepLocal), _) => {
@@ -3079,11 +3091,18 @@ pub async fn retry_pending_uploads(app: AppHandle) {
     tokio::time::sleep(RETRY_FIRST).await;
     loop {
         let state = app.state::<AppState>();
+        let account = state.account.read().await;
         let settings = state.settings();
-        if settings.save_sync_enabled && settings.sync_saves_on_exit {
+        if settings.has_session() && settings.save_sync_enabled && settings.sync_saves_on_exit {
             for game_id in state.library().pending_uploads() {
                 // Mid-session saves are not finished; the exit uploads them anyway.
-                if state.processes.get(game_id).is_some() {
+                let Some(_claim) = state.library().claim(
+                    game_id,
+                    crate::library_state::Activity::preparing("Retrying save upload"),
+                ) else {
+                    continue;
+                };
+                if !state.library().record(game_id).saves.upload_pending {
                     continue;
                 }
                 match do_backup(&app, &state, game_id, false, None).await {
@@ -3104,7 +3123,10 @@ pub async fn retry_pending_uploads(app: AppHandle) {
                             .await;
                         state
                             .library()
-                            .update_record(game_id, |r| r.saves.upload_pending = false)
+                            .update_record(game_id, |r| {
+                                r.saves.unpublished = true;
+                                r.saves.upload_pending = false;
+                            })
                             .await;
                         emit_state(
                             &app,
@@ -3117,6 +3139,7 @@ pub async fn retry_pending_uploads(app: AppHandle) {
                 }
             }
         }
+        drop(account);
         tokio::time::sleep(RETRY_EVERY).await;
     }
 }

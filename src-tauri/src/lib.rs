@@ -185,6 +185,7 @@ async fn start_up(app: tauri::AppHandle, launched_hidden: bool) {
     tauri::async_runtime::spawn(keep_umu_database_fresh(app.clone()));
     tauri::async_runtime::spawn(proton::watch_for_updates(app.clone()));
     tauri::async_runtime::spawn(server_watch::run(app.clone()));
+    tauri::async_runtime::spawn(ipc::queue::run(app.clone()));
     if let Some(cache) = state.image_cache() {
         tokio::task::spawn_blocking(move || cache.prune());
     }
@@ -228,8 +229,9 @@ async fn start_up(app: tauri::AppHandle, launched_hidden: bool) {
 
     // Last, once the library is readable. A shortcut that reached a running copy goes
     // through the single-instance hook instead.
-    if let Some(game_id) = cli::launch_target(&std::env::args().collect::<Vec<_>>()) {
-        cli::handle_launch(&app, game_id, None).await;
+    let args = std::env::args().collect::<Vec<_>>();
+    if let Some(game_id) = cli::launch_target(&args) {
+        cli::handle_launch(&app, game_id, None, &args).await;
     }
 }
 
@@ -259,7 +261,7 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 let token = cli::activation_token(&argv);
                 match cli::launch_target(&argv) {
-                    Some(game_id) => cli::handle_launch(&app, game_id, token).await,
+                    Some(game_id) => cli::handle_launch(&app, game_id, token, &argv).await,
                     // An autostart launch must not reveal a window the user hid.
                     None if argv.iter().any(|arg| arg == "--hidden") => {}
                     // Starting it again is how people ask for the window back.
@@ -333,7 +335,13 @@ pub fn run() {
             ipc::session::set_default_library_root,
             ipc::session::list_libraries,
             ipc::library::list_entries,
-            ipc::library::start_download,
+            ipc::queue::start_download,
+            ipc::queue::change_queue,
+            ipc::collections::collections,
+            ipc::collections::collection_games,
+            ipc::collections::edit_collection,
+            ipc::storage::disk_usage,
+            ipc::storage::move_game,
             ipc::library::cancel_download,
             ipc::library::pause_download,
             ipc::library::rescan_library,

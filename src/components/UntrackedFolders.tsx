@@ -153,7 +153,7 @@ function candidates(entries: LibraryEntry[], folder: UntrackedFolder, query: str
   const free = (e: LibraryEntry) =>
     folder.folder === "installations" ? !isInstalled(e) : !isInDownloads(e);
   return entries
-    .filter(free)
+    .filter(e => !e.localOnly && free(e))
     .filter((e) => {
       const title = normalize(e.game.title);
       // Either way round: a folder named `Celeste.v1.4-GOG` still finds Celeste.
@@ -163,11 +163,13 @@ function candidates(entries: LibraryEntry[], folder: UntrackedFolder, query: str
     .slice(0, 50);
 }
 
-function AssignDialog({
+export function AssignDialog({
+  relink = false,
   folder,
   onClose,
   onAssigned,
 }: {
+  relink?: boolean;
   folder: UntrackedFolder;
   onClose: () => void;
   onAssigned: () => void;
@@ -197,6 +199,7 @@ function AssignDialog({
       <ModalHeader
         title={`Which game is ${folder.name}?`}
         description={
+          relink ? "Only the installation folder is renamed. Saves, compatibility prefixes and play history stay with the original game." :
           folder.folder === "installations"
             ? "The folder is renamed after the game and becomes its install."
             : "The folder is renamed after the game and waits in Downloads to be installed."

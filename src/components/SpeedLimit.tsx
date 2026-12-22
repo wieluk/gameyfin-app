@@ -73,7 +73,7 @@ export function SpeedLimit() {
 
   return (
     <div className="flex items-center gap-2">
-      <label className="text-xs text-foreground/45" htmlFor="speed-limit">
+      <label className="text-xs text-foreground/65" title="Speed limit per download" htmlFor="speed-limit">
         Speed
       </label>
 

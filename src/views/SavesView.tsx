@@ -507,19 +507,19 @@ function SaveRow({
           iconClassName={`h-4 w-4 transition-transform ${expanded ? "rotate-90" : ""}`}
           onClick={onToggle}
         />
-        <Icon name="cloud" className="h-4 w-4 shrink-0 text-foreground/40" />
+        <Icon name="cloud" className="h-4 w-4 shrink-0 text-foreground/65" />
         <div className="min-w-0 flex-1">
           <p className="flex items-baseline gap-2 truncate text-sm font-medium">
             {row.title}
             {!row.installed && (
-              <span className="shrink-0 text-[0.6875rem] font-normal text-foreground/40">
+              <span className="shrink-0 text-[0.6875rem] font-normal text-foreground/65">
                 not installed here
               </span>
             )}
           </p>
           <p className={`truncate text-xs ${summary.tone}`}>{summary.text}</p>
           {row.versions > 0 && (
-            <p className="truncate text-[0.6875rem] text-foreground/40">
+            <p className="truncate text-[0.6875rem] text-foreground/65">
               {row.versions} {row.versions === 1 ? "version" : "versions"}
               {row.newestAt ? `, newest ${formatRelative(row.newestAt)}` : ""}
               {row.newestDevice ? ` from ${row.newestDevice}` : ""}
@@ -576,7 +576,7 @@ function SaveRow({
           )}
           {!row.installed && row.versions > 0 && (
             <span
-              className="self-center text-[0.6875rem] text-foreground/40"
+              className="self-center text-[0.6875rem] text-foreground/65"
               title="A save is restored into the game's own folders, which only exist once it is installed."
             >
               Install to restore

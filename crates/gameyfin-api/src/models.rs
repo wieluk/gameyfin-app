@@ -78,7 +78,7 @@ pub struct GameMetadata {
 }
 
 /// A `GameDto` (the `GameUserDto` variant).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ts_rs::TS)]
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct Game {

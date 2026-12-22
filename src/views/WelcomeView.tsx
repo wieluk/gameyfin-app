@@ -35,10 +35,10 @@ export function WelcomeView({
   const [serverUrl, setServerUrl] = useState(knownServer ?? "");
   const settings = useAppSettings();
 
-  function signedIn() {
+  async function signedIn() {
     onStarted();
     // A returning user already chose a folder; asking again would look like a reset.
-    if (resuming && settings.data?.libraryRoot) onComplete();
+    if (resuming && (await settings.refetch()).data?.libraryRoot) onComplete();
     else setStep("library");
   }
 

@@ -70,11 +70,36 @@ pub fn run_vulkan_probe() -> ! {
     std::process::exit(0);
 }
 
+/// Shortcuts predating profiles belong to the original library.
+fn matches_profile(args: &[String], active: usize) -> bool {
+    match args
+        .iter()
+        .skip(1)
+        .find_map(|arg| arg.strip_prefix("--profile="))
+    {
+        Some(id) => id.parse::<usize>() == Ok(active),
+        None => active == 0,
+    }
+}
+
 /// Reveals the window either way, so a failure has somewhere to be explained.
-pub async fn handle_launch(app: &AppHandle, game_id: i64, token: Option<String>) {
+pub async fn handle_launch(app: &AppHandle, game_id: i64, token: Option<String>, args: &[String]) {
     tracing::info!(game_id, "launching from a shortcut");
     crate::tray::reveal_activated(app, Some("/installed"), token);
 
+    let state = app.state::<crate::state::AppState>();
+    let _account = state.account.read().await;
+    if !matches_profile(args, state.settings().active_profile) {
+        crate::notify::failed(
+            app,
+            game_id,
+            "Launch",
+            "Shortcut",
+            "Sign in to the Gameyfin account that created this shortcut.",
+        )
+        .await;
+        return;
+    }
     if let Err(e) =
         crate::ipc::launch::launch_game(app.clone(), app.state::<crate::state::AppState>(), game_id)
             .await
@@ -92,6 +117,16 @@ mod tests {
         std::iter::once("gameyfin-app".to_string())
             .chain(rest.iter().map(|s| s.to_string()))
             .collect()
+    }
+
+    #[test]
+    fn shortcut_cannot_run_a_different_accounts_game() {
+        let old = args(&["--launch", "42"]);
+        assert!(matches_profile(&old, 0));
+        assert!(!matches_profile(&old, 1));
+        let new = args(&["--launch", "42", "--profile=1"]);
+        assert!(matches_profile(&new, 1));
+        assert!(!matches_profile(&new, 0));
     }
 
     #[test]

@@ -60,7 +60,7 @@ export function NotificationBell() {
       >
         <Icon name="bell" className="h-3.5 w-3.5" />
         {unread > 0 && (
-          <span className="absolute right-0.5 top-0 h-3.5 min-w-3.5 rounded-full bg-primary px-1 text-center text-[0.5625rem] font-semibold leading-3.5 text-white">
+          <span className="absolute right-0.5 top-0 h-3.5 min-w-3.5 rounded-full bg-primary px-1 text-center text-[0.5625rem] font-semibold leading-3.5 text-primary-foreground">
             {unread > 9 ? "9+" : unread}
           </span>
         )}

@@ -7,7 +7,7 @@ const BASE =
   "inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg transition-colors disabled:cursor-not-allowed disabled:opacity-50";
 
 const VARIANT = {
-  primary: "bg-primary font-medium text-white hover:bg-primary-600",
+  primary: "bg-primary font-medium text-primary-foreground hover:bg-primary-600",
   secondary: "border border-default-200 text-foreground/70 hover:bg-default-100",
   danger: "bg-danger font-medium text-white hover:bg-danger-600",
   /** Quiet until hovered, for removals that sit beside ordinary actions. */

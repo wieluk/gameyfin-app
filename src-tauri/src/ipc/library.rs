@@ -20,6 +20,9 @@ use crate::state::AppState;
 #[ts(export)]
 pub struct LibraryEntry {
     pub game: Game,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub local_only: Option<bool>,
     pub state: GameState,
     pub minutes_played: u32,
     pub last_played_at: Option<String>,
@@ -34,14 +37,44 @@ pub struct LibraryEntry {
 
 #[tauri::command]
 pub async fn list_entries(state: State<'_, AppState>) -> CommandResult<Vec<LibraryEntry>> {
-    // A cached catalogue renders without a client; otherwise the UI returns to the wizard.
-    if state.client().is_none() && !state.has_cached_catalog() {
+    let _account = state.account.read().await;
+    let settings = state.settings();
+    if !settings.has_session() {
         return Err(CommandError::NotConnected);
     }
-    let games = state.games().await?;
-    let library = state.library().clone();
+    let mut games = match state.games().await {
+        Ok(games) => games,
+        Err(_) if state.client().is_none() || state.is_unreachable() => Vec::new(),
+        Err(e) => return Err(e.into()),
+    };
+    let library = state.library();
+    let queued = settings
+        .queue
+        .into_iter()
+        .filter(|job| !library.is_busy(job.id))
+        .collect::<Vec<_>>();
     blocking("could not read the library", move || {
-        let image = |i: &gameyfin_api::Image| crate::images::url_for(&i.path());
+        let catalog = games
+            .iter()
+            .map(|g| g.id)
+            .collect::<std::collections::HashSet<_>>();
+        games.extend(library.local_games(&catalog));
+        for job in &queued {
+            if !games.iter().any(|g| g.id == job.id) {
+                games.push(Game {
+                    id: job.id,
+                    title: job.title.clone(),
+                    ..Default::default()
+                });
+            }
+        }
+        let image = |i: &gameyfin_api::Image| {
+            format!(
+                "{}?profile={}",
+                crate::images::url_for(&i.path()),
+                settings.active_profile
+            )
+        };
         Ok::<_, std::convert::Infallible>(
             games
                 .into_iter()
@@ -55,7 +88,13 @@ pub async fn list_entries(state: State<'_, AppState>) -> CommandResult<Vec<Libra
                         minutes_played: record.minutes_played,
                         last_played_at: record.last_played_at.clone(),
                         archive_present: record.existing_archive().is_some(),
-                        state: library.state_from(game.id, record),
+                        local_only: (!catalog.contains(&game.id)).then_some(true),
+                        state: match queued.iter().position(|job| job.id == game.id) {
+                            Some(i) if !library.is_busy(game.id) => {
+                                GameState::Queued { position: i + 1 }
+                            }
+                            _ => library.state_from(game.id, record),
+                        },
                         game,
                     }
                 })
@@ -65,15 +104,13 @@ pub async fn list_entries(state: State<'_, AppState>) -> CommandResult<Vec<Libra
     .await
 }
 
-/// Returns once the transfer is under way; progress arrives as events.
-#[tauri::command]
-pub async fn start_download(
+pub(super) async fn begin_download(
     app: AppHandle,
     state: State<'_, AppState>,
     game_id: i64,
     root: Option<String>,
 ) -> CommandResult<()> {
-    let library = state.library().clone();
+    let library = state.library();
     // Without a named folder, a paused or failed download resumes beside its partial file.
     let previous = library
         .record(game_id)
@@ -88,6 +125,7 @@ pub async fn start_download(
     let Some(claim) = library.claim(game_id, idle) else {
         return Ok(());
     };
+    let cancel = state.downloads.register(game_id);
     notify(&app);
 
     let client = state.require_client()?;
@@ -149,7 +187,10 @@ pub async fn start_download(
 
     // Recorded before any bytes move, so quitting part way leaves a paused download.
     library
-        .update_record(game_id, |r| r.partial_download = Some(partial.clone()))
+        .update_record(game_id, |r| {
+            r.title = Some(game.title.clone());
+            r.partial_download = Some(partial.clone());
+        })
         .await;
 
     let mut url = client.download_url(&game, &provider.key);
@@ -165,7 +206,7 @@ pub async fn start_download(
     rate_limit.set(u64::from(settings.download_limit_kib) * 1024);
     let downloader = gameyfin_core::Downloader::new(state.transfer_http())
         .with_shared_rate_limit(rate_limit)
-        .with_cancel(state.downloads.register(game_id));
+        .with_cancel(cancel);
 
     tauri::async_runtime::spawn(async move {
         let _claim = claim;
@@ -222,6 +263,7 @@ pub async fn start_download(
             }
         };
         app.state::<AppState>().downloads.finish(game_id);
+        app.state::<AppState>().queue_wake.notify_one();
 
         use gameyfin_core::download::Outcome;
         match result {
@@ -577,6 +619,7 @@ async fn is_archive(path: &Path) -> bool {
 /// Adopts games restored from a backup or copied from another machine, in every games folder.
 #[tauri::command]
 pub async fn rescan_library(app: AppHandle, state: State<'_, AppState>) -> CommandResult<usize> {
+    let _account = state.account.read().await;
     let roots = state.settings().library_roots();
     if roots.is_empty() {
         return Err(CommandError::msg(
@@ -639,9 +682,28 @@ pub async fn delete_download(
     app: AppHandle,
     state: State<'_, AppState>,
     game_id: i64,
+    expected_folder: Option<String>,
 ) -> CommandResult<()> {
+    let _account = state.account.read().await;
     let claim = claim(&state, game_id, "Deleting the download")?;
-    remove_download(&state, game_id, None).await?;
+    let record = state.library().record(game_id);
+    let mut targets = download_targets(
+        &record,
+        super::downloads_dir_for(&state, game_id).await.ok(),
+    );
+    if let Some(expected) = expected_folder {
+        let path = Path::new(&expected);
+        targets.retain(|target| target.try_exists().unwrap_or(true));
+        if !matches_download(&targets, path, game_id, &state.settings().library_roots())
+            || record.partial_download.is_some()
+            || state.settings().queue.iter().any(|job| job.id == game_id)
+        {
+            return Err(CommandError::msg(
+                "This download changed. Refresh Storage and try again.",
+            ));
+        }
+    }
+    remove_targets(&state, game_id, record.install_dir.as_deref(), targets).await?;
     drop(claim);
     state.library().clear_activity(game_id);
     notify(&app);
@@ -694,6 +756,28 @@ fn download_targets(
 async fn remove_download(state: &AppState, game_id: i64, keep: Option<&Path>) -> CommandResult<()> {
     let record = state.library().record(game_id);
     let targets = download_targets(&record, super::downloads_dir_for(state, game_id).await.ok());
+    remove_targets(state, game_id, keep, targets).await
+}
+
+fn matches_download(targets: &[PathBuf], path: &Path, id: i64, roots: &[String]) -> bool {
+    path.is_dir()
+        && !path.is_symlink()
+        && gameyfin_core::InstallLayout::game_id_from_dir(path) == Some(id)
+        && roots.iter().any(|root| {
+            path.parent() == Some(&gameyfin_core::InstallLayout::new(root).downloads_root())
+        })
+        && targets.iter().any(|t| t == path)
+        && targets
+            .iter()
+            .all(|t| t == path || !t.try_exists().unwrap_or(true))
+}
+
+async fn remove_targets(
+    state: &AppState,
+    game_id: i64,
+    keep: Option<&Path>,
+    targets: Vec<PathBuf>,
+) -> CommandResult<()> {
     if keep.is_some_and(|keep| targets.iter().any(|t| keep.starts_with(t))) {
         tracing::warn!(
             game_id,
@@ -1033,6 +1117,28 @@ pub async fn list_executables(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn storage_only_cleans_the_download_that_was_confirmed() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let roots = vec![root.display().to_string()];
+        let layout = gameyfin_core::InstallLayout::new(&root);
+        let download = layout.downloads_dir(1, "Game");
+        let game = layout.install_dir(1, "Game");
+        std::fs::create_dir_all(&download).unwrap();
+        std::fs::create_dir_all(&game).unwrap();
+        let wanted = std::slice::from_ref(&download);
+        assert!(matches_download(wanted, &download, 1, &roots));
+        assert!(!matches_download(wanted, &download, 2, &roots));
+        assert!(!matches_download(wanted, &game, 1, &roots));
+        assert!(!matches_download(
+            &[download.clone(), game],
+            &download,
+            1,
+            &roots
+        ));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn setups_still_to_run_keep_the_download_unless_the_user_says_otherwise() {

@@ -25,7 +25,9 @@ export function GameDetail({
   entry,
   onClose,
   onPrimaryAction,
+  children,
 }: {
+  children?: React.ReactNode;
   entry: LibraryEntry;
   onClose: () => void;
   onPrimaryAction: (entry: LibraryEntry) => void;
@@ -85,6 +87,7 @@ export function GameDetail({
             ) : (
               <PrimaryButton entry={entry} onClick={() => onPrimaryAction(entry)} />
             )}
+            {children}
             {isInstalled(entry) && <ShortcutOptions gameId={game.id} inline />}
           </div>
 

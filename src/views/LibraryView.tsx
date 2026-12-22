@@ -1,5 +1,9 @@
 import { useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
+import { ContinuePlaying } from "@/components/ContinuePlaying";
+import { CollectionActions } from "@/components/CollectionActions";
+import { ConfirmDialog } from "@/components/ConfirmDialog";
+import { useCollections } from "@/lib/collections";
 import { GameCard } from "@/components/GameCard";
 import { GameDetail } from "@/components/GameDetail";
 import { InstallDialog } from "@/components/InstallDialog";
@@ -78,6 +82,10 @@ export function LibraryView() {
   const coverSizes = `${2 * CARD_MIN_WIDTH[couch ? "couch" : "desk"][cardSize]}px`;
 
   const entries = useEntries();
+  const collections = useCollections();
+  const { ids, filter, setFilter } = collections;
+  const [removing, setRemoving] = useState(false);
+  const favorite = useStableCallback((entry: LibraryEntry) => void collections.toggle(entry));
   const offline = Boolean(useStatus().data?.offline);
   const libraries = useQuery({ queryKey: ["libraries"], queryFn: () => backend.listLibraries() });
 
@@ -127,6 +135,7 @@ export function LibraryView() {
     const filtered = all.filter((e) => {
       // The catalogue is served from the offline mirror while the server is unreachable,
       // so without this the list offers games that cannot be downloaded right now.
+      if (ids && !ids.has(e.game.id)) return false;
       if (offline && !isLocal(e)) return false;
       if (libraryId !== null && e.game.libraryId !== libraryId) return false;
       if (installedOnly && !isInstalled(e)) return false;
@@ -141,6 +150,7 @@ export function LibraryView() {
     return sortEntries(filtered, sort, direction);
   }, [
     entries.data,
+    ids,
     search,
     sort,
     direction,
@@ -237,8 +247,8 @@ export function LibraryView() {
           icon="reset"
           label="Reset filters"
           bordered
-          onClick={resetFilters}
-          disabled={!filtered}
+          onClick={() => {resetFilters(); setFilter("");}}
+          disabled={!filtered && !filter}
         />
 
         <CardSizes value={cardSize} onChange={setCardSize} />
@@ -310,8 +320,29 @@ export function LibraryView() {
       )}
 
       <div className={PANEL_BODY}>
-        {entries.isLoading ? (
+        {!filtered && !filter && <ContinuePlaying entries={visible} onPlay={onPrimaryAction} />}
+        <div className="mb-4 flex flex-wrap items-center gap-2">
+          <Button pressed={!filter} onClick={() => setFilter("")}>All games</Button>
+          <Button icon="heart" iconFilled={filter === "favorites"} pressed={filter === "favorites"}
+            onClick={() => setFilter(filter === "favorites" ? "" : "favorites")}>Favorites</Button>
+          <Select aria-label="Collection" className="max-w-56" active={!!collections.selected}
+            value={collections.selected?.id ?? ""} onChange={e => setFilter(e.target.value)}>
+            <option value="">Collections</option>
+            {collections.lists.map(c => <option key={c.id} value={c.id}>{c.name}{c.kind === "LOCAL" ? " (this PC)" : ""}</option>)}
+          </Select>
+          {collections.selected?.kind === "LOCAL" && <Button variant="ghost" onClick={() => setRemoving(true)}>Delete collection</Button>}
+          <span className="ml-auto text-xs text-foreground/65">{visible.length} {visible.length === 1 ? "game" : "games"}</span>
+        </div>
+        {removing && collections.selected && <ConfirmDialog title={`Delete ${collections.selected.name}?`}
+          body="The games stay in your library." confirmLabel="Delete collection" onCancel={() => setRemoving(false)}
+          onConfirm={() => { if (collections.selected) collections.removeLocal(collections.selected); setRemoving(false); }} />}
+        {collections.action.error && !selected && <p role="alert" className="mb-3 text-xs text-danger">{collections.action.error}</p>}
+        {entries.isLoading || (!!filter && collections.loading) ? (
           <SkeletonGrid />
+        ) : collections.unavailable ? (
+          <p className="py-8 text-center text-sm text-foreground/70">Reconnect to load this collection.</p>
+        ) : filter && !visible.length ? (
+          <p className="py-8 text-center text-sm text-foreground/70">{filter === "favorites" ? "Use the heart on a game to add it to Favorites." : "No matching games. Open a game and choose Collections to add it."}</p>
         ) : visible.length === 0 ? (
           <EmptyState search={search} hiddenOffline={hiddenOffline} />
         ) : (
@@ -321,6 +352,8 @@ export function LibraryView() {
                 key={entry.game.id}
                 entry={entry}
                 coverSizes={coverSizes}
+                favorite={collections.favorites.has(entry.game.id)}
+                onFavorite={favorite}
                 onPrimaryAction={onPrimaryAction}
                 onOpen={setSelected}
               />
@@ -365,7 +398,9 @@ export function LibraryView() {
           entry={(entries.data ?? []).find((e) => e.game.id === selected.game.id) ?? selected}
           onClose={() => setSelected(null)}
           onPrimaryAction={handlePrimaryAction}
-        />
+        >
+          <CollectionActions entry={selected} library={collections} />
+        </GameDetail>
       )}
     </div>
   );

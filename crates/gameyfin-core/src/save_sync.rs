@@ -44,6 +44,9 @@ pub struct LocalSaveState {
     /// A backup after playing that could not reach the store, retried until it does.
     #[serde(default)]
     pub upload_pending: bool,
+    /// Staging may be newer than the last successful upload, even after a conflict stops retries.
+    #[serde(default)]
+    pub unpublished: bool,
 }
 
 /// Whether this machine has never synced this game, so save files on disk may predate sync
@@ -273,6 +276,7 @@ pub fn decide(
     local_changed: bool,
     here: &ThisPc,
 ) -> SaveSyncState {
+    let local_changed = local_changed || local.upload_pending || local.unpublished;
     let has_own = local.last_backup_hash.is_some() || local_changed;
     let Some(remote) = newest_usable(versions, here) else {
         return match versions.first() {
@@ -718,6 +722,7 @@ mod tests {
             platform: Some(SavePlatform::Windows),
             pull_offer_declined: None,
             upload_pending: false,
+            unpublished: false,
         }
     }
 
@@ -744,6 +749,20 @@ mod tests {
     fn a_local_backup_with_no_remote_is_ready_to_upload() {
         let state = decide(&synced_to(1), &[], false, &on(SavePlatform::Windows));
         assert!(matches!(state, SaveSyncState::LocalNewer { .. }));
+    }
+
+    #[test]
+    fn pending_or_conflicted_backup_is_never_overwritten_by_a_newer_remote() {
+        let mut local = synced_to(7);
+        let versions = [on_top_of(remote(8, "windows"), 7)];
+        for pending in [true, false] {
+            local.upload_pending = pending;
+            local.unpublished = !pending;
+            assert!(matches!(
+                decide(&local, &versions, false, &on(SavePlatform::Windows)),
+                SaveSyncState::Conflict { .. }
+            ));
+        }
     }
 
     #[test]

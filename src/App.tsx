@@ -21,6 +21,7 @@ import { useCouch } from "@/state/couch";
 import type { LibraryEntry } from "@/types";
 import { DownloadsView } from "@/views/DownloadsView";
 import { InstalledView } from "@/views/InstalledView";
+import { StorageView } from "@/views/StorageView";
 import { LibraryView } from "@/views/LibraryView";
 import { SavesView, countNeedingAttention, useSaveOverview } from "@/views/SavesView";
 import { SettingsView } from "@/views/SettingsView";
@@ -61,8 +62,9 @@ export function App() {
   const setup = useSetupGate(needsSetup);
 
   const onConnected = useCallback(async () => {
-    setup.close();
+    queryClient.removeQueries({ type: "inactive" });
     await queryClient.invalidateQueries();
+    setup.close();
     navigate("/");
   }, [setup, queryClient, navigate]);
 
@@ -91,7 +93,7 @@ export function App() {
           onComplete={onConnected}
         />
       ) : (
-        <Shell onSignedOut={() => void queryClient.invalidateQueries({ queryKey: keys.status })} />
+        <Shell key={JSON.stringify([status.data?.serverUrl, status.data?.username])} onSignedOut={() => void queryClient.invalidateQueries({ queryKey: keys.status })} />
       )}
     </div>
   );
@@ -117,7 +119,7 @@ function Shell({ onSignedOut }: { onSignedOut: () => void }) {
 
   // Anything mid-pipeline or awaiting a decision counts towards the Downloads badge.
   const pending = (entries.data ?? []).filter((e) =>
-    ["downloading", "paused", "extracting", "extracted", "installing"].includes(e.state.kind),
+    ["queued", "downloading", "paused", "extracting", "extracted", "installing"].includes(e.state.kind),
   ).length;
 
   // Saves needing a decision badge their tab too. One request covers the whole library.
@@ -162,6 +164,7 @@ function Shell({ onSignedOut }: { onSignedOut: () => void }) {
           <Route path="/" element={<LibraryView />} />
           <Route path="/downloads" element={<DownloadsView />} />
           <Route path="/installed" element={<InstalledView />} />
+          <Route path="/storage" element={<StorageView />} />
           <Route path="/saves" element={<SavesView />} />
           <Route path="/settings" element={<SettingsView onSignedOut={onSignedOut} />} />
         </Routes>

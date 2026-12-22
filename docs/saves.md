@@ -1,5 +1,8 @@
 # Save sync
 
+If a backup cannot reach the server after you play, Gameyfin keeps the upload pending.
+If another PC also saves progress, choose which copy to keep before restoring.
+
 Gameyfin backs up your saves after you play and restores the newest one before you start,
 on every PC that syncs to the same place. You can also restore older versions and move
 saves to a new location.

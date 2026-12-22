@@ -314,6 +314,26 @@ impl GameyfinClient {
             .collect())
     }
 
+    pub async fn collection_list(&self) -> ApiResult<Vec<Library>> {
+        let collections: Vec<LibraryV1> = self.v1_pages("/v1/collections", "id", |_| true).await?.0;
+        Ok(collections
+            .into_iter()
+            .map(|c| Library {
+                id: c.id,
+                name: c.name,
+                game_ids: vec![],
+            })
+            .collect())
+    }
+
+    pub async fn collection_games(&self, id: i64) -> ApiResult<Vec<i64>> {
+        let games: Vec<GameIndexEntryV1> = self
+            .v1_pages(&format!("/v1/collections/{id}/games"), "id", |_| true)
+            .await?
+            .0;
+        Ok(games.into_iter().map(|g| g.id).collect())
+    }
+
     /// Pages through `path` while `more` accepts the last page. Also returns the total.
     async fn v1_pages<T: DeserializeOwned>(
         &self,
@@ -464,6 +484,30 @@ mod tests {
 
     fn page(items: Vec<serde_json::Value>, total: u64) -> String {
         json!({ "items": items, "page": 0, "size": 200, "totalElements": total }).to_string()
+    }
+
+    #[tokio::test]
+    async fn collections_and_members_accept_the_servers_string_ids() {
+        let mut server = mockito::Server::new_async().await;
+        let lists = server
+            .mock("GET", "/v1/collections?page=0&size=200&sort=id")
+            .with_body(page(vec![json!({"id":"72","name":"Adventure"})], 1))
+            .create_async()
+            .await;
+        let members = server
+            .mock("GET", "/v1/collections/72/games?page=0&size=200&sort=id")
+            .with_body(page(vec![json!({"id":"15"}), json!({"id":"20"})], 2))
+            .create_async()
+            .await;
+        let client = client(&server);
+        let collection = client.collection_list().await.unwrap().remove(0);
+        assert_eq!(collection.name, "Adventure");
+        assert_eq!(
+            client.collection_games(collection.id).await.unwrap(),
+            vec![15, 20]
+        );
+        lists.assert_async().await;
+        members.assert_async().await;
     }
 
     #[test]

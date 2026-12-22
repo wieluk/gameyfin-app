@@ -19,6 +19,7 @@ pub const EXTRACT_DIR: &str = "extracted";
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct GameRecord {
+    pub title: Option<String>,
     pub archive_path: Option<PathBuf>,
     pub archive_bytes: u64,
     /// Unpacked files, still in Downloads until the user decides how to install them.
@@ -281,6 +282,9 @@ pub enum InstalledBusy {
 #[ts(export)]
 pub enum GameState {
     NotInstalled,
+    Queued {
+        position: usize,
+    },
     Downloading {
         received_bytes: u64,
         total_bytes: u64,
@@ -407,6 +411,52 @@ impl LibraryState {
         }
     }
 
+    pub fn local_games(&self, catalog: &std::collections::HashSet<i64>) -> Vec<gameyfin_api::Game> {
+        let records = read(&self.records)
+            .iter()
+            .filter(|(id, _)| !catalog.contains(id))
+            .map(|(id, r)| (*id, r.clone()))
+            .collect::<Vec<_>>();
+        records
+            .into_iter()
+            .filter_map(|(id, r)| {
+                let path = r
+                    .install_dir
+                    .as_ref()
+                    .filter(|p| has_content(p))
+                    .cloned()
+                    .or_else(|| {
+                        r.existing_archive()
+                            .or_else(|| r.existing_staging())
+                            .or_else(|| r.partial_download.as_ref().map(|p| p.destination.clone()))
+                            .and_then(|p| p.parent().map(Path::to_owned))
+                    })?;
+                let title = r
+                    .title
+                    .or_else(|| {
+                        path.file_name()?
+                            .to_str()
+                            .map(|name| name.trim_start_matches(&format!("({id}) ")).to_owned())
+                    })
+                    .unwrap_or_else(|| format!("Game {id}"));
+                Some(gameyfin_api::Game {
+                    id,
+                    title,
+                    ..Default::default()
+                })
+            })
+            .collect()
+    }
+
+    pub fn paused_ids(&self) -> Vec<i64> {
+        let mut ids = read(&self.records)
+            .iter()
+            .filter_map(|(id, r)| r.partial_download.as_ref().map(|_| *id))
+            .collect::<Vec<_>>();
+        ids.sort_unstable();
+        ids
+    }
+
     pub fn record(&self, game_id: i64) -> GameRecord {
         read(&self.records)
             .get(&game_id)
@@ -459,6 +509,12 @@ impl LibraryState {
             .collect()
     }
 
+    pub fn any_busy(&self) -> bool {
+        read(&self.activity)
+            .values()
+            .any(|slot| slot.activity.is_busy())
+    }
+
     pub fn is_busy(&self, game_id: i64) -> bool {
         read(&self.activity)
             .get(&game_id)
@@ -480,6 +536,46 @@ impl LibraryState {
             record.saves.last_synced_save_id = None;
         }
         self.persist().await;
+    }
+
+    /// Commit the new paths before removing any originals.
+    pub async fn commit_move(&self, id: i64, paths: &[(PathBuf, PathBuf)]) -> std::io::Result<()> {
+        let _writer = self.writer.lock().await;
+        let dir = self
+            .config_dir
+            .get()
+            .ok_or_else(|| std::io::Error::other("Library unavailable"))?;
+        let mut records = read(&self.records).clone();
+        let relocate = |r: &mut GameRecord| {
+            let remap = |path: &mut PathBuf| {
+                for (from, to) in paths {
+                    if let Ok(tail) = path.strip_prefix(from) {
+                        *path = to.join(tail);
+                        break;
+                    }
+                }
+            };
+            let update = |s: &mut String| {
+                let mut path = PathBuf::from(&*s);
+                remap(&mut path);
+                *s = path.to_string_lossy().into_owned();
+            };
+            r.install_dir = Some(paths[0].1.clone());
+            if let Some(path) = &mut r.elevation_program {
+                remap(path);
+            }
+            for path in &mut r.saves.custom_paths {
+                update(path);
+            }
+            for (from, to) in &mut r.save_redirects {
+                update(from);
+                update(to);
+            }
+        };
+        relocate(records.entry(id).or_default());
+        crate::persist::write_json(&dir.join(RECORDS_FILE), &records, false).await?;
+        relocate(write(&self.records).entry(id).or_default());
+        Ok(())
     }
 
     /// Snapshots inside the writer lock, so the last write always carries every change.
@@ -633,9 +729,19 @@ impl LibraryState {
         {
             let mut records = write(&self.records);
             for (game_id, found) in found {
+                if self.is_busy(game_id) {
+                    continue;
+                }
                 let record = records.entry(game_id).or_default();
                 match found {
                     Found::Installed(dir) => {
+                        if record
+                            .install_dir
+                            .as_ref()
+                            .is_some_and(|existing| existing != &dir && has_content(existing))
+                        {
+                            continue;
+                        }
                         // An install recorded in another folder says nothing about this one.
                         if record.install_dir.as_ref() != Some(&dir) {
                             record.installed_at = None;

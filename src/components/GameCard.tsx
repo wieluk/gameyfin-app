@@ -27,11 +27,15 @@ export const GameCard = memo(function GameCard({
   coverSizes,
   onPrimaryAction,
   onOpen,
+  favorite,
+  onFavorite,
 }: {
   entry: LibraryEntry;
   /** The widest the card can be drawn, as an `<img sizes>` value. */
   coverSizes: string;
   onPrimaryAction: (entry: LibraryEntry) => void;
+  favorite?: boolean;
+  onFavorite?: (entry: LibraryEntry) => void;
   onOpen: (entry: LibraryEntry) => void;
 }) {
   const { game } = entry;
@@ -89,7 +93,7 @@ export const GameCard = memo(function GameCard({
               e.stopPropagation();
               onPrimaryAction(entry);
             }}
-            className="relative flex w-full items-center justify-center gap-2 overflow-hidden rounded-lg bg-primary px-3 py-2 text-sm font-medium text-white transition-colors hover:bg-primary-600 disabled:cursor-not-allowed disabled:opacity-60"
+            className="relative flex w-full items-center justify-center gap-2 overflow-hidden rounded-lg bg-primary px-3 py-2 text-sm font-medium text-primary-foreground transition-colors hover:bg-primary-600 disabled:cursor-not-allowed disabled:opacity-60"
           >
             <Icon name={action.icon} className="h-4 w-4" filled={action.icon === "play"} />
             {action.label}
@@ -97,6 +101,13 @@ export const GameCard = memo(function GameCard({
         </div>
       </div>
 
+      {onFavorite && (
+        <button type="button" onClick={() => onFavorite(entry)} aria-pressed={favorite}
+          aria-label={`${favorite ? "Remove from" : "Add to"} favorites, ${game.title}`}
+          className={`absolute top-2 right-2 flex h-8 w-8 items-center justify-center rounded-full bg-black/65 text-white hover:bg-black/85 focus-visible:opacity-100 group-hover:opacity-100 ${favorite ? "opacity-100" : "opacity-0"}`}>
+          <Icon name="heart" className={favorite ? "h-4 w-4 text-rose-400" : "h-4 w-4"} filled={favorite} />
+        </button>
+      )}
       <div className="min-w-0 cursor-pointer" onClick={() => onOpen(entry)}>
         <h3 className="truncate text-sm font-medium text-foreground" title={game.title}>
           {game.title}
@@ -112,7 +123,8 @@ export const GameCard = memo(function GameCard({
 const COVER_WIDTHS = [320, 480, 640, 960, 1280, 1920];
 
 function coverSrcSet(url: string): string {
-  return COVER_WIDTHS.map((width) => `${url}?w=${width} ${width}w`).join(", ");
+  const separator = url.includes("?") ? "&" : "?";
+  return COVER_WIDTHS.map((width) => `${url}${separator}w=${width} ${width}w`).join(", ");
 }
 
 function PlaceholderArt({ title }: { title: string }) {
@@ -166,6 +178,9 @@ function StateBadge({ entry }: { entry: LibraryEntry }) {
     );
   }
 
+  if (state.kind === "queued") {
+    return <span className="absolute left-2 top-2 rounded-md bg-black/75 px-2 py-1 text-xs text-white">Queued #{state.position}</span>;
+  }
   if (state.kind === "paused") {
     const percent = state.totalBytes > 0 ? (state.receivedBytes / state.totalBytes) * 100 : 0;
     return (

@@ -109,7 +109,8 @@ pub async fn set_shortcut(
         return Ok(());
     }
 
-    let (launcher, launcher_args) = launcher_invocation()?;
+    let (launcher, mut launcher_args) = launcher_invocation()?;
+    launcher_args.push(format!("--profile={}", state.settings().active_profile));
     let target = gameyfin_core::shortcuts::Target {
         game_id,
         title,
@@ -231,7 +232,10 @@ pub async fn set_steam_shortcut(
 ) -> CommandResult<String> {
     let home = home()?;
     let game = state.game(game_id).await?;
-    let shortcut = steam_shortcut_for(game_id, &game.title)?;
+    let mut shortcut = steam_shortcut_for(game_id, &game.title)?;
+    shortcut
+        .launch_options
+        .push_str(&format!(" --profile={}", state.settings().active_profile));
     let app_id = shortcut.app_id();
 
     let files = gameyfin_core::steam::shortcut_files(&home);

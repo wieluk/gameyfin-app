@@ -1,9 +1,12 @@
 //! Tauri commands. Thin on purpose: logic that can be tested without a GUI lives in the crates.
 
+pub mod collections;
 pub mod install;
 pub mod launch;
 pub mod library;
+pub mod queue;
 pub mod session;
+pub mod storage;
 pub mod untracked;
 
 use std::path::{Path, PathBuf};
@@ -43,8 +46,15 @@ pub fn root_for_game(state: &AppState, game_id: i64) -> CommandResult<String> {
     record
         .install_dir
         .iter()
+        .chain(record.extracted_dir.iter())
         .chain(record.archive_path.iter())
-        .find_map(|path| known.iter().find(|root| path.starts_with(root)).cloned())
+        .find_map(|path| {
+            known
+                .iter()
+                .filter(|root| path.starts_with(root))
+                .max_by_key(|root| root.len())
+                .cloned()
+        })
         .map_or_else(|| settings.require_root(None), Ok)
         .map_err(CommandError::Message)
 }
@@ -192,6 +202,22 @@ mod tests {
         assert!(contained(&base, "").is_err());
         assert!(contained(&base, "missing.exe").is_err());
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_extracted_game_keeps_its_drive_without_an_archive() {
+        let state = AppState::default();
+        crate::state::write_settings_for_test(&state, |s| {
+            s.set_library_roots(vec!["games".into(), "games/ssd".into()]);
+        });
+        state
+            .library()
+            .update_record(42, |r| {
+                r.extracted_dir = Some("games/ssd/Gameyfin/Downloads/(42) Test/extracted".into());
+            })
+            .await;
+        assert_eq!(root_for_game(&state, 42).unwrap(), "games/ssd");
+        assert_eq!(root_for_game(&state, 7).unwrap(), "games");
     }
 
     #[test]

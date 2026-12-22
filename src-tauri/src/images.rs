@@ -27,7 +27,17 @@ pub fn handle(
     tauri::async_runtime::spawn(async move {
         let path = request.uri().path().trim_start_matches('/').to_string();
         let width = thumbnail_width(request.uri().query());
-        responder.respond(fetch(&app, &path, width).await);
+        let profile = request
+            .uri()
+            .query()
+            .and_then(|query| query.split('&').find_map(|s| s.strip_prefix("profile=")))
+            .and_then(|id| id.parse::<usize>().ok());
+        let response = fetch(&app, &path, width).await;
+        if profile.is_some_and(|p| p != app.state::<AppState>().settings().active_profile) {
+            responder.respond(error(StatusCode::NOT_FOUND, "account changed"));
+        } else {
+            responder.respond(response);
+        }
     });
 }
 
@@ -69,18 +79,20 @@ pub async fn artwork(
     path: &str,
 ) -> Result<(Vec<u8>, String), (StatusCode, &'static str)> {
     let path = path.trim_start_matches('/');
+    let account = state.account.read().await;
+    let client = state.client();
+    let credentials = state.settings().credentials();
     // Cached artwork is on this disk whether or not the server answers, and a library that
     // renders offline should render with its covers.
     let cache = state
         .image_cache()
         .ok_or((StatusCode::SERVICE_UNAVAILABLE, "still starting"))?;
+    drop(account);
     if let Some(cached) = cache.get(path).await {
         return Ok(cached);
     }
 
-    let client = state
-        .client()
-        .ok_or((StatusCode::SERVICE_UNAVAILABLE, "not connected"))?;
+    let client = client.ok_or((StatusCode::SERVICE_UNAVAILABLE, "not connected"))?;
     // Checked after normalisation, so no escape through `..` or an encoded separator can
     // turn this scheme into a way to reach any authenticated endpoint on the server.
     let url = url::Url::parse(&client.url_for(&format!("/{path}")))
@@ -91,10 +103,7 @@ pub async fn artwork(
         return Err((StatusCode::FORBIDDEN, "only image paths are served here"));
     }
 
-    let request = state
-        .settings()
-        .credentials()
-        .apply(state.http().get(url.as_str()));
+    let request = credentials.apply(state.http().get(url.as_str()));
     match request.send().await {
         Ok(response) if response.status().is_success() => {
             let content_type = response
@@ -147,6 +156,12 @@ pub async fn thumbnail(
         return Ok(cached);
     }
     let (bytes, content_type) = artwork(state, path).await?;
+    if !state
+        .image_cache()
+        .is_some_and(|active| std::sync::Arc::ptr_eq(&cache, &active))
+    {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, "account changed"));
+    }
     let original = bytes.clone();
     // A few at a time: a first scroll asks for hundreds at once, and decoding them all side by
     // side leaves the allocator holding the peak long after.

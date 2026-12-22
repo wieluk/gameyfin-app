@@ -660,6 +660,7 @@ pub async fn finish_install(state: &AppState, game_id: i64, install_dir: &Path) 
 /// Looks for what to launch in installs a rescan attached, as an install would have. Once
 /// each: adopting records the install. Waits for the game's title, which ranks the candidates.
 pub async fn adopt_found_installs(state: &AppState) {
+    let _account = state.account.read().await;
     for (game_id, dir) in state.library().unadopted_installs() {
         if state.game(game_id).await.is_err() {
             continue;
@@ -680,6 +681,7 @@ async fn adopt_install(state: &AppState, game_id: i64, install_dir: &Path) {
     let dir = install_dir.to_path_buf();
     // The title picks `Binaries/Win64/Game.exe` over a launcher helper beside it.
     let title = state.title(game_id).await;
+    let recorded_title = title.clone();
     let (detected, setups) = tokio::task::spawn_blocking(move || {
         let detected = match gameyfin_core::executable::detect(&dir, &title) {
             Ok(gameyfin_core::Detection::Confident(path)) => relative_to(&path, &dir),
@@ -706,6 +708,7 @@ async fn adopt_install(state: &AppState, game_id: i64, install_dir: &Path) {
     state
         .library()
         .update_record(game_id, |r| {
+            r.title = Some(recorded_title);
             r.setup_candidates = setups;
             r.staging_setups = staging_setups;
         })
@@ -727,7 +730,7 @@ async fn size_of(dirs: Vec<PathBuf>) -> u64 {
 }
 
 /// Shows bytes written to `dirs` past `baseline` until aborted. Zero `total_bytes` is unknown.
-fn watch_written(
+pub(super) fn watch_written(
     app: &AppHandle,
     game_id: i64,
     dirs: Vec<PathBuf>,
@@ -1819,7 +1822,9 @@ pub async fn uninstall_game(
     uninstaller: Option<String>,
     delete_prefix: Option<bool>,
 ) -> CommandResult<()> {
-    let Some(dir) = state.library().record(game_id).install_dir else {
+    let _account = state.account.read().await;
+    let record = state.library().record(game_id);
+    let Some(dir) = record.install_dir else {
         return Ok(());
     };
     // Resolved now: the games folder is found through the install path cleared below.
@@ -1843,9 +1848,12 @@ pub async fn uninstall_game(
         if run_uninstaller.unwrap_or(true) {
             if let Some(program) = chosen.or_else(|| gameyfin_core::find_uninstaller(&dir)) {
                 tracing::info!(game_id, ?program, "running the game's uninstaller");
-                if let Err(e) = run_uninstaller_program(&state, game_id, &program).await {
-                    tracing::warn!(game_id, "{e}; removing the files directly instead");
-                }
+                let exe = record
+                    .executable
+                    .map(|exe| dir.join(exe))
+                    .filter(|exe| exe.is_file());
+                let result = run_uninstaller_program(&state, game_id, &program).await;
+                check_uninstall(result, exe.as_deref().unwrap_or(&program))?;
             }
         }
         remove_game_folder(&dir)
@@ -1881,6 +1889,22 @@ pub async fn uninstall_game(
     state.library().clear_activity(game_id);
     notify(&app);
     prefix_removed
+}
+
+/// Some uninstallers exit successfully even if the user pressed Cancel.
+fn check_uninstall(result: CommandResult<()>, program: &Path) -> CommandResult<()> {
+    result.map_err(|e| {
+        CommandError::msg(format!(
+            "Uninstall stopped ({e}). To remove the folder anyway, choose Delete files only."
+        ))
+    })?;
+    if program
+        .try_exists()
+        .context("Could not verify the uninstall")?
+    {
+        return Err(CommandError::msg("The program is still present. Gameyfin kept the remaining files. Choose Delete files only to remove them."));
+    }
+    Ok(())
 }
 
 /// Removes a folder its uninstaller may already have removed, or still hold a file open in.
@@ -2019,6 +2043,15 @@ mod tests {
         assert!(game.join("game.bin").is_file() && !game.join("save.dat").exists());
         assert!(!aside.exists() && !incoming.exists());
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_failed_or_cancelled_uninstall_stops_before_cleanup() {
+        let exe = std::env::current_exe().unwrap();
+        let missing = exe.with_extension("missing-test-exe");
+        assert!(check_uninstall(Err(CommandError::msg("cancelled")), &missing).is_err());
+        assert!(check_uninstall(Ok(()), &exe).is_err());
+        assert!(check_uninstall(Ok(()), &missing).is_ok());
     }
 
     #[tokio::test]

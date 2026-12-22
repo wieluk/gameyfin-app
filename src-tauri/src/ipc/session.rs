@@ -89,6 +89,7 @@ pub async fn set_server_url(state: State<'_, AppState>, url: String) -> CommandR
     let normalized = auth_flow::normalize_url(&url)
         .ok_or_else(|| CommandError::msg("That does not look like a valid address."))?;
     let switching = state.settings().server_url.as_deref() != Some(normalized.as_str());
+    let _account = state.changing_account()?;
     if switching {
         // The old session and catalogue belong to the other server.
         state.revoke_device_token().await;
@@ -148,11 +149,8 @@ pub async fn poll_login(app: AppHandle, state: State<'_, AppState>) -> CommandRe
         return Ok(waiting(None));
     }
 
-    state.connect_with_cookies(&url, cookies.clone()).await?;
-    let user = match state.client() {
-        Some(client) => client.user_info().await.ok().flatten(),
-        None => None,
-    };
+    let candidate = crate::state::cookie_client(&url, cookies.clone()).await?;
+    let user = candidate.user_info().await.ok().flatten();
     // Only report: navigating the window here restarts an SSO flow and breaks its callback.
     let Some(user) = user else {
         return Ok(waiting(Some(format!(
@@ -161,25 +159,43 @@ pub async fn poll_login(app: AppHandle, state: State<'_, AppState>) -> CommandRe
         ))));
     };
 
+    let _account = state.changing_account()?;
+    if state.settings().server_url.as_deref() != Some(&url) {
+        return Err(CommandError::msg("The server changed. Sign in again."));
+    }
     // An API key this sign-in replaces would otherwise stay listed on the server.
     let replaced = state
         .settings()
         .device_token
         .filter(|t| gameyfin_api::is_api_key(t));
-    if let (Some(old), Some(client)) = (replaced, state.client()) {
-        if let Err(e) = client.delete_api_token(&old).await {
+    if let Some(old) = replaced {
+        if let Err(e) = candidate.delete_api_token(&old).await {
             tracing::debug!("could not revoke the replaced API key: {e}");
         }
     }
-    state
-        .set_settings(|s| {
-            s.cookies = cookies;
+    let mut next = state.settings();
+    if next.select_profile(&url, &user.username) {
+        state.disconnect();
+        state.forget_catalog().await;
+    }
+    let changed = state
+        .update_settings(|s| {
+            let changed = s.select_profile(&url, &user.username);
+            s.cookies = cookies.clone();
             // A token that stopped working is what sent the user here.
             s.device_token = None;
             s.username = Some(user.username);
+            Ok(changed)
         })
         .await?;
+    if changed {
+        state.load_profile(&state.settings()).await;
+        crate::notify::dismiss_notification(app.clone(), app.state(), None);
+    }
+    state.connect_with_cookies(&url, cookies).await?;
     state.adopt_device_token(&url).await;
+    state.set_reachable(true);
+    state.queue_wake.notify_one();
     auth_flow::close_login_window(&app);
     Ok(LoginPoll {
         signed_in: true,
@@ -218,6 +234,7 @@ pub async fn sign_out(app: AppHandle, state: State<'_, AppState>) -> CommandResu
 
 /// Drops the session and everything fetched with it, keeping the server address.
 async fn forget_session(state: &AppState) -> CommandResult<()> {
+    let _account = state.changing_account()?;
     // Otherwise the server keeps listing a device that has signed out.
     state.revoke_device_token().await;
     state.disconnect();
@@ -254,6 +271,7 @@ pub async fn update_settings(
     state: State<'_, AppState>,
     patch: SettingsPatch,
 ) -> CommandResult<()> {
+    let _account = state.account.read().await;
     if let Some(root) = patch.library_root.as_deref().filter(|r| !r.is_empty()) {
         crate::sandbox::ensure_shared(Path::new(root))?;
     }
@@ -265,6 +283,9 @@ pub async fn update_settings(
         .update_settings(|s| {
             let before = s.save_store_identity();
             patch.apply(s);
+            if let Some(root) = &s.library_root {
+                s.check_root_owner(root)?;
+            }
             Ok((s.clone(), s.save_store_identity() != before))
         })
         .await?;
@@ -330,9 +351,12 @@ pub async fn suggest_library_root(
         .path()
         .home_dir()
         .context("could not find your home directory")?;
-    Ok(Settings::default_library_root(&home)
-        .to_string_lossy()
-        .into_owned())
+    let settings = state.settings();
+    let mut root = Settings::default_library_root(&home);
+    if settings.active_profile > 0 {
+        root.push(format!("Profile-{}", settings.active_profile + 1));
+    }
+    Ok(root.to_string_lossy().into_owned())
 }
 
 #[tauri::command]
@@ -493,6 +517,7 @@ pub async fn list_library_roots(state: State<'_, AppState>) -> CommandResult<Vec
 
 #[tauri::command]
 pub async fn add_library_root(state: State<'_, AppState>, path: String) -> CommandResult<()> {
+    let _account = state.account.read().await;
     let path = path.trim().to_string();
     let dir = PathBuf::from(&path);
     if path.is_empty() || !dir.is_absolute() {
@@ -501,6 +526,10 @@ pub async fn add_library_root(state: State<'_, AppState>, path: String) -> Comma
     if state.settings().is_library_root(&path) {
         return Ok(());
     }
+    state
+        .settings()
+        .check_root_owner(&path)
+        .map_err(CommandError::Message)?;
     crate::sandbox::ensure_shared(&dir)?;
     tokio::fs::create_dir_all(&dir)
         .await
@@ -517,8 +546,18 @@ pub async fn add_library_root(state: State<'_, AppState>, path: String) -> Comma
 /// Only forgets the folder; the games in it stay on disk.
 #[tauri::command]
 pub async fn remove_library_root(state: State<'_, AppState>, path: String) -> CommandResult<()> {
+    let _account = state.account.read().await;
+    let _files = state
+        .file_moves
+        .try_read()
+        .map_err(|_| CommandError::msg("Wait for the move to finish."))?;
     state
         .update_settings(|s| {
+            if s.queue.iter().any(|job| job.root.as_ref() == Some(&path)) {
+                return Err(
+                    "A queued download uses that folder. Remove it from the queue first.".into(),
+                );
+            }
             let remaining: Vec<String> = s
                 .library_roots()
                 .into_iter()

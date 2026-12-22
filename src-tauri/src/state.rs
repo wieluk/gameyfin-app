@@ -87,6 +87,10 @@ impl<T> Default for Registry<T> {
 }
 
 impl<T: Clone + Default> Registry<T> {
+    pub fn active(&self) -> Vec<T> {
+        lock(&self.0).values().cloned().collect()
+    }
+
     pub fn register(&self, game_id: i64) -> T {
         let handle = T::default();
         lock(&self.0).insert(game_id, handle.clone());
@@ -131,7 +135,8 @@ pub struct AppState {
     config_dir: OnceLock<PathBuf>,
     http: OnceLock<reqwest::Client>,
     transfer_http: OnceLock<reqwest::Client>,
-    library: crate::library_state::SharedLibraryState,
+    library: RwLock<crate::library_state::SharedLibraryState>,
+    pub account: tokio::sync::RwLock<()>,
     /// Every Ludusavi run shares one config dir (the manifest is 17 MB), so runs are serial.
     ludusavi_lock: Arc<tokio::sync::Mutex<()>>,
     /// A scan of the whole machine runs for minutes, in a config directory of its own, so
@@ -156,11 +161,13 @@ pub struct AppState {
     /// Held while the catalogue is fetched, so callers arriving together share one request.
     catalog_fetch: tokio::sync::Mutex<()>,
     unreachable: AtomicBool,
-    image_cache: OnceLock<Arc<crate::image_cache::ImageCache>>,
+    image_cache: RwLock<Option<Arc<crate::image_cache::ImageCache>>>,
     umu: RwLock<gameyfin_core::umu::Database>,
     gamepad: OnceLock<crate::gamepad::Handle>,
     /// Shared with every transfer so a change applies mid-download.
     download_limit: gameyfin_core::download::RateLimit,
+    pub file_moves: tokio::sync::RwLock<()>,
+    pub queue_wake: tokio::sync::Notify,
     pub downloads: Registry<gameyfin_core::download::Cancel>,
     pub processes: Registry<gameyfin_core::Stopper>,
     /// The Proton build each game last started on, which counts while the game is busy.
@@ -185,7 +192,7 @@ impl SessionAnswer {
 }
 
 /// A client on the web session, which Hilla and token management need.
-async fn cookie_client(
+pub(crate) async fn cookie_client(
     base_url: &str,
     cookies: HashMap<String, String>,
 ) -> gameyfin_api::ApiResult<GameyfinClient> {
@@ -363,13 +370,13 @@ impl AppState {
             }
         }
 
+        let _fetching = self.catalog_fetch.lock().await;
         let Some(client) = self.client() else {
             return self
                 .cached_games()
                 .ok_or_else(|| gameyfin_api::ApiError::Other("not connected".into()));
         };
 
-        let _fetching = self.catalog_fetch.lock().await;
         // Whoever held the lock may just have fetched it.
         if let Some((fetched, games)) = read(&self.catalog).as_ref() {
             if fetched.elapsed() < TTL {
@@ -421,6 +428,7 @@ impl AppState {
     }
 
     pub async fn libraries(&self) -> gameyfin_api::ApiResult<Vec<Library>> {
+        let _fetching = self.catalog_fetch.lock().await;
         let Some(client) = self.client() else {
             return Ok(read(&self.offline_catalog).libraries.clone());
         };
@@ -455,7 +463,12 @@ impl AppState {
         self.game(game_id)
             .await
             .map(|g| g.title)
-            .unwrap_or_else(|_| format!("Game {game_id}"))
+            .unwrap_or_else(|_| {
+                self.library()
+                    .record(game_id)
+                    .title
+                    .unwrap_or_else(|| format!("Game {game_id}"))
+            })
     }
 
     fn cached_games(&self) -> Option<Vec<Game>> {
@@ -463,6 +476,7 @@ impl AppState {
         (!games.is_empty()).then_some(games)
     }
 
+    #[cfg(test)]
     pub fn has_cached_catalog(&self) -> bool {
         !read(&self.offline_catalog).games.is_empty()
     }
@@ -487,6 +501,7 @@ impl AppState {
 
     /// Drops the catalogue in memory and on disk, so one account's titles never outlive it.
     pub async fn forget_catalog(&self) {
+        let _fetching = self.catalog_fetch.lock().await;
         let _writer = self.catalog_writer.lock().await;
         *write(&self.catalog) = None;
         *write(&self.offline_catalog) = CachedCatalog::default();
@@ -642,7 +657,7 @@ impl AppState {
 
     /// `None` until startup has restored, so nothing is cached relative to the working dir.
     pub fn image_cache(&self) -> Option<Arc<crate::image_cache::ImageCache>> {
-        self.image_cache.get().cloned()
+        read(&self.image_cache).clone()
     }
 
     pub fn ludusavi_lock(&self) -> Arc<tokio::sync::Mutex<()>> {
@@ -665,7 +680,7 @@ impl AppState {
     pub fn proton_in_use(&self) -> Vec<PathBuf> {
         lock(&self.proton_builds)
             .iter()
-            .filter(|(game_id, _)| self.library.is_busy(**game_id))
+            .filter(|(game_id, _)| self.library().is_busy(**game_id))
             .map(|(_, build)| build.clone())
             .collect()
     }
@@ -681,7 +696,7 @@ impl AppState {
             if lock(&self.unsynced_sessions).contains(&game_id) {
                 continue;
             }
-            self.library
+            self.library()
                 .update_record(game_id, |r| r.saves.upload_pending = true)
                 .await;
         }
@@ -699,8 +714,33 @@ impl AppState {
         self.runtime_lock.lock().await
     }
 
-    pub fn library(&self) -> &crate::library_state::SharedLibraryState {
-        &self.library
+    pub fn library(&self) -> crate::library_state::SharedLibraryState {
+        read(&self.library).clone()
+    }
+
+    pub async fn load_profile(&self, settings: &Settings) {
+        let next = crate::library_state::SharedLibraryState::default();
+        let dir = settings.profile_dir(&self.config_dir());
+        next.load(dir.clone()).await;
+        *write(&self.image_cache) = Some(Arc::new(crate::image_cache::ImageCache::new(
+            dir.join("image-cache"),
+        )));
+        *write(&self.library) = next;
+        lock(&self.unsynced_sessions).clear();
+        lock(&self.save_skips).clear();
+        lock(&self.answered_offers).clear();
+        lock(&self.proton_builds).clear();
+    }
+
+    pub fn changing_account(&self) -> CommandResult<tokio::sync::RwLockWriteGuard<'_, ()>> {
+        let busy = || {
+            CommandError::msg("Wait for active games, transfers and save operations to finish before changing accounts.")
+        };
+        let guard = self.account.try_write().map_err(|_| busy())?;
+        if self.library().any_busy() {
+            return Err(busy());
+        }
+        Ok(guard)
     }
 
     pub fn download_limit(&self) -> gameyfin_core::download::RateLimit {
@@ -766,12 +806,6 @@ impl AppState {
     /// Loads everything from disk and reconnects a stored session. True when it authenticated.
     pub async fn restore(&self, config_dir: PathBuf) -> bool {
         let _ = self.config_dir.set(config_dir.clone());
-        let _ = self
-            .image_cache
-            .set(Arc::new(crate::image_cache::ImageCache::new(
-                config_dir.join("image-cache"),
-            )));
-        self.library.load(config_dir.clone()).await;
 
         let mut catalog: CachedCatalog =
             crate::persist::read_json_or_default(&config_dir.join(CATALOG_FILE)).await;
@@ -793,6 +827,7 @@ impl AppState {
                     Settings::default()
                 }
             };
+        self.load_profile(&settings).await;
         *write(&self.settings) = settings.clone();
 
         let (Some(url), true) = (settings.server_url.clone(), settings.has_session()) else {
@@ -1062,6 +1097,52 @@ mod tests {
         assert_eq!(state.games().await.unwrap()[0].title, "Celeste");
         assert_eq!(state.title(1).await, "Celeste");
         assert_eq!(state.title(2).await, "Game 2");
+    }
+
+    #[tokio::test]
+    async fn switching_profiles_isolates_pending_uploads_and_local_only_installs() {
+        let state = AppState::default();
+        let base = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        state.set_config_dir(base.clone());
+        let mut settings = Settings::default();
+        settings.select_profile("one", "user");
+        state.load_profile(&settings).await;
+        let dir = gameyfin_core::InstallLayout::new(&base).install_dir(42, "Test");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("game.exe"), b"data").unwrap();
+        state
+            .library()
+            .update_record(42, |r| {
+                r.install_dir = Some(dir);
+                r.saves.upload_pending = true;
+            })
+            .await;
+        state
+            .image_cache()
+            .unwrap()
+            .put("images/42", b"picture", "image/jpeg")
+            .await;
+        assert!(settings.select_profile("two", "user"));
+        state.load_profile(&settings).await;
+        assert!(state.image_cache().unwrap().file_for("images/42").is_none());
+        assert!(state.library().pending_uploads().is_empty());
+        assert!(!state.library().record(42).is_installed());
+        state
+            .library()
+            .update_record(42, |r| r.minutes_played = 17)
+            .await;
+        assert!(settings.select_profile("one", "user"));
+        state.load_profile(&settings).await;
+        assert!(state.image_cache().unwrap().file_for("images/42").is_some());
+        assert_eq!(state.library().pending_uploads(), vec![42]);
+        assert_eq!(state.library().record(42).minutes_played, 0);
+        let local = state.library().local_games(&Default::default());
+        assert_eq!(local[0].title, "Test");
+        assert!(state.library().local_games(&[42].into()).is_empty());
+        assert!(settings.select_profile("two", "user"));
+        state.load_profile(&settings).await;
+        assert_eq!(state.library().record(42).minutes_played, 17);
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[tokio::test]

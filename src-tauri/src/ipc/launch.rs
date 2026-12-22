@@ -42,6 +42,12 @@ async fn start(
     game_id: i64,
     elevated: bool,
 ) -> CommandResult<()> {
+    let _account = state.account.read().await;
+    if !state.settings().has_session() {
+        return Err(CommandError::msg(
+            "Sign in to the account that owns this game first.",
+        ));
+    }
     tracing::info!(game_id, elevated, "launch requested");
     let Some(claim) = state
         .library()
@@ -199,10 +205,10 @@ async fn launch(
                         r.suggested_winetricks.clear();
                     })
                     .await;
-                library.clear_activity(game_id);
+                library.set_activity(game_id, Activity::preparing("Finishing save backup"));
                 notify(&app);
-                // A launch that died in seconds wrote no saves worth uploading.
                 crate::saves::after_exit(&app, &state, game_id).await;
+                library.clear_activity(game_id);
             }
             Ok(session) => {
                 let verbs = gameyfin_core::diagnose::winetricks_for(&session.error_output);
