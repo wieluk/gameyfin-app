@@ -161,7 +161,7 @@ export function DownloadsView() {
           />
         ))}
         {waiting.length > 0 && (
-          <WaitingQueue entries={waiting} onChange={(action, id, anchor) => void queue(action, id, undefined, anchor)} />
+          <WaitingQueue entries={waiting} onChange={(action, id, anchor) => queue(action, id, undefined, anchor)} />
         )}
       </div>
       <UntrackedFolders folder="downloads" />

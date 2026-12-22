@@ -5,7 +5,7 @@ import { WaitingQueue } from "./WaitingQueue";
 import { testEntry, testGame } from "@/lib/testing";
 
 const ROW = 50;
-const onChange = vi.fn();
+const onChange = vi.fn(() => Promise.resolve());
 
 function grips() {
   const { container } = render(
@@ -20,7 +20,10 @@ function grips() {
     () => ({ left: 0, right: 400, top, bottom: top + height, height, width: 400 }) as DOMRect;
   const list = screen.getByRole("group", { name: "Waiting downloads" });
   list.getBoundingClientRect = box(0, 3 * ROW);
-  Array.from(list.children).forEach((row, i) => { row.getBoundingClientRect = box(i * ROW, ROW); });
+  Array.from(list.children).forEach((row, i) => {
+    row.getBoundingClientRect = box(i * ROW, ROW);
+    Object.defineProperties(row, { offsetTop: { value: i * ROW }, offsetHeight: { value: ROW } });
+  });
   return Array.from(container.querySelectorAll<HTMLElement>("[data-queue-grip]"));
 }
 
@@ -53,6 +56,22 @@ describe("WaitingQueue", () => {
     drag(first, 30);
     drag(first, 2 * ROW, 900);
     expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it("carries the row along and shows where the others will end up", () => {
+    const [first] = grips();
+    const rows = Array.from(screen.getByRole("group", { name: "Waiting downloads" }).children) as HTMLElement[];
+    fireEvent.pointerDown(first, at(10));
+    fireEvent.pointerMove(first, at(ROW + 40));
+    expect(rows[0].style.transform).toBe("translateY(80px)");
+    expect(rows.map((row) => row.textContent!.slice(0, 3))).toEqual(["#2A", "#1B", "#3C"]);
+    fireEvent.pointerCancel(first, at(ROW + 40));
+    expect(rows.every((row) => !row.style.transform)).toBe(true);
+  });
+
+  it("puts a game last when dragged past the end", () => {
+    drag(grips()[0], 900);
+    expect(onChange).toHaveBeenCalledExactlyOnceWith("after", 1, 3);
   });
 
   it("lets Escape call the drag off", () => {

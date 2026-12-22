@@ -160,12 +160,12 @@ html[data-couch="true"][data-pad-focus="true"] :focus {
 }
 
 /* Fewer, larger tiles per row: across the room a readable tile is larger than a useful one at
-   a desk. */
+   a desk. Small enough that a whole row fits a 1280x800 handheld. */
 html[data-couch="true"] [data-library-grid] {
-  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
 }
 html[data-couch="true"] [data-library-grid][data-card-size="small"] {
-  grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
 }
 html[data-couch="true"] [data-library-grid][data-card-size="large"] {
   grid-template-columns: repeat(auto-fill, minmax(330px, 1fr));
@@ -188,6 +188,14 @@ html[data-couch="true"] [data-library-grid][data-card-size="large"] {
   }
   .library-panel .collection-bar, .recent-games { margin-bottom: .75rem; }
   .recent-games button > span:first-child { height: 3rem; width: 2.25rem; }
+  /* All four fit: narrower, with the play mark on the cover rather than beside the title. */
+  .recent-games .recent-card { position: relative; min-width: 7rem; gap: .5rem; padding-right: .5rem; }
+  .recent-games .recent-card > svg {
+    position: absolute;
+    left: .625rem;
+    color: white;
+    filter: drop-shadow(0 0 2px black) drop-shadow(0 0 2px black);
+  }
   [data-library-grid] { gap: .875rem; }
   [data-library-grid][data-card-size="medium"] {
     grid-template-columns: repeat(auto-fill, minmax(145px, 1fr));
@@ -196,13 +204,18 @@ html[data-couch="true"] [data-library-grid][data-card-size="large"] {
 
 /* Touch can be a secondary pointer on a handheld with a mouse connected. */
 @media (any-pointer: coarse) {
-  html { --hit-size: 44px; --hit-label: .875rem; }
+  html { --hit-size: 44px; --hit-tuck: -12px -8px; --hit-label: .875rem; }
   /* Without the words the search box keeps its width on a 1280 px handheld. */
   .library-toolbar .sort-caption { display: none; }
+  /* Taller controls take back their height here, so the covers do not start lower. */
+  .library-panel .collection-bar, .recent-games { margin-bottom: .75rem; }
+  .recent-games button > span:first-child { height: 3rem; width: 2.25rem; }
   /* The disc stays small over the cover, only the area to tap grows. */
   [data-favorite] { opacity: 1; margin: -6px; padding: 6px; background-clip: content-box; }
 }
-html[data-couch="true"] { --hit-size: 44px; --hit-label: .75rem; }
+html[data-couch="true"] { --hit-size: 44px; --hit-tuck: -12px -8px; --hit-label: .75rem; }
+/* The heading is tapped in the space around it rather than pushing the row down. */
+.recent-heading { margin-block: var(--hit-tuck, 0); }
 [data-titlebar] { min-height: var(--hit-size, revert-layer); }
 :where(main, [role="dialog"], [role="alertdialog"], nav, [data-titlebar]) :is(
   button:not([role="switch"]), select, input:not([type="checkbox"],[type="radio"],[type="range"]),

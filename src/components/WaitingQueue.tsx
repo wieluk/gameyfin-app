@@ -1,42 +1,55 @@
-import { useEffect, useRef, useState, type PointerEvent } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent } from "react";
 import { formatBytes } from "@/lib/format";
 import type { LibraryEntry } from "@/types";
 import { Icon } from "./Icon";
 import { Button } from "./ui";
 
 type Change = "up" | "down" | "remove" | "before" | "after";
-type Drag = { id: number; pointer: number; x: number; y: number };
+/** `grab` is how far below the row's top edge it was picked up. */
+type Drag = { id: number; pointer: number; x: number; y: number; grab: number };
 
 export function WaitingQueue({ entries, onChange }: {
   entries: LibraryEntry[];
-  onChange: (action: Change, id: number, anchor?: number) => void;
+  onChange: (action: Change, id: number, anchor?: number) => Promise<unknown>;
 }) {
   const list = useRef<HTMLDivElement>(null);
   const drag = useRef<Drag | null>(null);
   const [source, setSource] = useState<number | null>(null);
   const [gap, setGap] = useState<number | null>(null);
+  const [shift, setShift] = useState(0);
 
   function cancel() {
     drag.current = null;
     setSource(null);
     setGap(null);
-  }
-
-  // The actual rows stay in place until the backend accepts the new order.
-  function gapAt(x: number, y: number) {
-    const group = list.current;
-    if (!group) return null;
-    const rect = group.getBoundingClientRect();
-    if (x < rect.left || x > rect.right || y < rect.top - 12 || y > rect.bottom + 12) return null;
-    const rows = Array.from(group.children);
-    const at = rows.findIndex(row => {
-      const box = row.getBoundingClientRect();
-      return y < box.top + box.height / 2;
-    });
-    return at < 0 ? rows.length : at;
+    setShift(0);
   }
 
   const from = entries.findIndex(e => e.game.id === source);
+
+  // Offsets ignore the transforms, so the rows moving aside do not disturb the measuring.
+  function measure(x: number, y: number) {
+    const rows = Array.from(list.current?.children ?? []) as HTMLElement[];
+    const box = list.current?.getBoundingClientRect();
+    if (!box || !rows[from]) return null;
+    const at = rows.findIndex(row => y - box.top < row.offsetTop + row.offsetHeight / 2);
+    // Overshooting the ends still means first or last; only leaving sideways calls it off.
+    const slot = x < box.left || x > box.right ? null : at < 0 ? rows.length : at;
+    return { rows, box, slot };
+  }
+
+  function follow() {
+    const point = drag.current;
+    const at = point && measure(point.x, point.y);
+    if (!at) return;
+    const row = at.rows[from];
+    const end = at.rows[at.rows.length - 1];
+    const top = point.y - at.box.top - point.grab;
+    const last = end.offsetTop + end.offsetHeight - row.offsetHeight;
+    setShift(Math.max(0, Math.min(top, last)) - row.offsetTop);
+    setGap(at.slot);
+  }
+
   useEffect(() => {
     if (source === null) return;
     if (from < 0) return cancel();
@@ -49,7 +62,7 @@ export function WaitingQueue({ entries, onChange }: {
       const distance = point.y < box.top + 44 ? -9 : point.y > box.bottom - 44 ? 9 : 0;
       if (distance && point.x >= box.left && point.x <= box.right) {
         viewport.scrollTop += distance;
-        setGap(gapAt(point.x, point.y));
+        follow();
       }
       frame = requestAnimationFrame(scroll);
     }
@@ -64,56 +77,79 @@ export function WaitingQueue({ entries, onChange }: {
     };
   }, [source, from]);
 
+  // A dropped row waits in its new place until the list itself has the new order.
+  const order = entries.map(e => e.game.id).join();
+  useLayoutEffect(() => { if (!drag.current) cancel(); }, [order]);
+
   function drop(e: PointerEvent) {
     const point = drag.current;
     if (!point || e.pointerId !== point.pointer) return;
-    const slot = gapAt(e.clientX, e.clientY);
-    cancel();
-    if (slot === null || from < 0 || slot === from || slot === from + 1) return;
+    const at = measure(e.clientX, e.clientY);
+    const slot = at?.slot ?? null;
+    if (!at || slot === null || slot === from || slot === from + 1) return cancel();
     const down = slot > from;
-    onChange(down ? "after" : "before", point.id, entries[down ? slot - 1 : slot].game.id);
+    const anchor = down ? slot - 1 : slot;
+    drag.current = null;
+    setGap(slot);
+    setShift(at.rows[anchor].offsetTop - at.rows[from].offsetTop);
+    // Also when the change was refused: then the row goes back to where it was.
+    void onChange(down ? "after" : "before", point.id, entries[anchor].game.id)
+      .finally(() => { if (!drag.current) cancel(); });
   }
 
-  const line = gap === from || gap === from + 1 ? null : gap;
+  /** How many places a row moves while the drag lasts. */
+  function moved(index: number) {
+    if (gap === null || from < 0) return 0;
+    if (index === from) return (gap > from ? gap - 1 : gap) - from;
+    if (index > from && index < gap) return -1;
+    return index < from && index >= gap ? 1 : 0;
+  }
+
   return (
-    <div ref={list} className="flex flex-col gap-3" role="group" aria-label="Waiting downloads">
-      {entries.map(({ game }, index) => (
-        <article key={game.id}
-          className={`relative flex items-center gap-2 rounded-xl border bg-content1 px-3 py-2 ${source === game.id
-            ? "border-primary/60 bg-primary/10 opacity-60" : "border-default-200"}`}>
-          {line === index && <div className="absolute -top-2 inset-x-0 h-1 rounded-full bg-primary" />}
-          {line === entries.length && index === entries.length - 1 &&
-            <div className="absolute -bottom-2 inset-x-0 h-1 rounded-full bg-primary" />}
-          {entries.length > 1 && (
-            <span data-queue-grip title={`Drag to reorder ${game.title}`}
-              className="flex size-9 shrink-0 cursor-grab touch-none items-center justify-center rounded-lg text-foreground/60 hover:bg-default-100 hover:text-foreground active:cursor-grabbing"
-              onPointerDown={e => {
-                if (!e.isPrimary || e.button !== 0 || drag.current) return;
-                e.preventDefault();
-                e.currentTarget.setPointerCapture(e.pointerId);
-                drag.current = { id: game.id, pointer: e.pointerId, x: e.clientX, y: e.clientY };
-                setSource(game.id);
-              }}
-              onPointerMove={e => {
-                if (drag.current?.pointer !== e.pointerId) return;
-                drag.current.x = e.clientX;
-                drag.current.y = e.clientY;
-                setGap(gapAt(e.clientX, e.clientY));
-              }}
-              onPointerUp={drop}
-              onPointerCancel={cancel}
-              onLostPointerCapture={cancel}>
-              <Icon name="grip" className="size-6 [&_path]:stroke-[3]" />
-            </span>
-          )}
-          <span className="text-xs tabular-nums text-foreground/65">#{index + 1}</span>
-          <h3 title={game.title} className="min-w-0 flex-1 truncate text-sm font-medium">{game.title}</h3>
-          <span className="mr-2 text-xs text-foreground/65">{formatBytes(game.metadata.fileSize)}</span>
-          <Button size="sm" disabled={!index} aria-label={`Move ${game.title} up`} onClick={() => onChange("up", game.id)}>Up</Button>
-          <Button size="sm" disabled={index === entries.length - 1} aria-label={`Move ${game.title} down`} onClick={() => onChange("down", game.id)}>Down</Button>
-          <Button size="sm" variant="destructive" onClick={() => onChange("remove", game.id)}>Remove</Button>
-        </article>
-      ))}
+    <div ref={list} className="relative flex flex-col gap-3" role="group" aria-label="Waiting downloads">
+      {entries.map(({ game }, index) => {
+        const held = source === game.id;
+        const places = moved(index);
+        return (
+          <article key={game.id}
+            style={held ? { transform: `translateY(${shift}px)` }
+              : places ? { transform: `translateY(calc((100% + 0.75rem) * ${places}))` } : undefined}
+            className={`relative flex items-center gap-2 rounded-xl border bg-content1 px-3 py-2 ${held
+              ? "z-10 border-primary shadow-lg" : `border-default-200 ${source === null ? "" : "transition-transform duration-150"}`}`}>
+            {entries.length > 1 && (
+              <span data-queue-grip title={`Drag to reorder ${game.title}`}
+                className="flex size-9 shrink-0 cursor-grab touch-none items-center justify-center rounded-lg text-foreground/60 hover:bg-default-100 hover:text-foreground active:cursor-grabbing"
+                onPointerDown={e => {
+                  if (!e.isPrimary || e.button !== 0 || drag.current) return;
+                  e.preventDefault();
+                  e.currentTarget.setPointerCapture(e.pointerId);
+                  const grab = e.clientY - e.currentTarget.closest("article")!.getBoundingClientRect().top;
+                  drag.current = { id: game.id, pointer: e.pointerId, x: e.clientX, y: e.clientY, grab };
+                  setGap(null);
+                  setShift(0);
+                  setSource(game.id);
+                }}
+                onPointerMove={e => {
+                  if (drag.current?.pointer !== e.pointerId) return;
+                  drag.current.x = e.clientX;
+                  drag.current.y = e.clientY;
+                  follow();
+                }}
+                onPointerUp={drop}
+                onPointerCancel={cancel}
+                onLostPointerCapture={() => { if (drag.current) cancel(); }}>
+                <Icon name="grip" className="size-6 [&_path]:stroke-[3]" />
+              </span>
+            )}
+            <span className="text-xs tabular-nums text-foreground/65">#{index + 1 + places}</span>
+            <h3 title={game.title} className="min-w-0 flex-1 truncate text-sm font-medium">{game.title}</h3>
+            <span className="mr-2 text-xs text-foreground/65">{formatBytes(game.metadata.fileSize)}</span>
+            <Button size="sm" disabled={!index} aria-label={`Move ${game.title} up`} onClick={() => void onChange("up", game.id)}>Up</Button>
+            <Button size="sm" disabled={index === entries.length - 1} aria-label={`Move ${game.title} down`} onClick={() => void onChange("down", game.id)}>Down</Button>
+            <Button size="sm" variant="destructive" onClick={() => void onChange("remove", game.id)}>Remove</Button>
+          </article>
+        );
+      })}
     </div>
   );
 }

@@ -654,10 +654,8 @@ function Action({
 
 /** Games whose saves need the user to decide something, for the sidebar badge. */
 export function countNeedingAttention(rows?: SaveOverviewRow[]): number {
-  if (!rows) return 0;
-  return rows.filter(
-    (row) => row.state.kind === "conflict" || row.state.kind === "platform-mismatch",
-  ).length;
+  // The same games as the Review button, so the two never disagree.
+  return (rows ?? []).filter((row) => saveFilter(row) === "Review").length;
 }
 
 /** Which games the list shows: one choice of three, not two switches that depend on each other. */

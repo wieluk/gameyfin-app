@@ -41,7 +41,7 @@ import { PANEL_BODY } from "@/lib/ui";
  * which bounds how large a cover is drawn. */
 const CARD_MIN_WIDTH: Record<"desk" | "couch", Record<CardSize, number>> = {
   desk: { small: 118, medium: 160, large: 230 },
-  couch: { small: 200, medium: 260, large: 330 },
+  couch: { small: 170, medium: 220, large: 330 },
 };
 
 export function LibraryView() {
