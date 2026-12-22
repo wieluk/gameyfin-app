@@ -3,10 +3,11 @@ import { Trailers } from "@/components/Trailers";
 import { useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "react-router-dom";
+import { ExecutablePicker } from "./ExecutablePicker";
 import { GameSaves } from "./GameSaves";
 import { Icon } from "./Icon";
 import { ShortcutOptions } from "./ShortcutOptions";
-import { isInstalled, primaryAction } from "@/lib/actions";
+import { installedFiles, isInstalled, primaryAction } from "@/lib/actions";
 import { backend } from "@/lib/backend";
 import { messageOf } from "@/lib/errors";
 import { keys } from "@/lib/queries";
@@ -33,6 +34,8 @@ export function GameDetail({
   onPrimaryAction: (entry: LibraryEntry) => void;
 }) {
   const { game, state } = entry;
+  // No path while the game runs, which hides the picker until it can be changed again.
+  const { path, executable } = installedFiles(state);
   const [stopError, setStopError] = useState<string | null>(null);
 
   // Through the shared stack, so Escape closes this dialog rather than every open one.
@@ -118,6 +121,15 @@ export function GameDetail({
           </div>
 
           <Tags game={game} onFilter={onClose} />
+
+          {path && (
+            <ExecutablePicker
+              gameId={game.id}
+              installDir={path}
+              current={executable}
+              className="max-w-2xl"
+            />
+          )}
 
           <GameSaves entry={entry} />
 

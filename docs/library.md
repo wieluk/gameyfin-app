@@ -118,7 +118,8 @@ marked installed or not.
 Gameyfin picks the file to launch and asks when it is not sure. It looks through the game's
 folder and up to eight levels of subfolders, preferring files near the top and named after the
 game. You can change it any time
-in **Installed** with **Choose an executable**, and pick any file in the game's folder.
+under **Launch executable**, on the game's page in **Library** or in its options in
+**Installed**. **Browse** picks any file in the game's folder.
 
 Crash handlers, redistributables and uninstallers are never offered. Edit that list in
 **Settings, Library, Automation, Never offer these executables**.

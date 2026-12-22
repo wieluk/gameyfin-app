@@ -28,9 +28,6 @@ const SHOWN_STATES: SaveSyncState["kind"][] = [
   "failed",
 ];
 
-/** States where the answer is likely a restore, so the versions start unfolded. */
-const OPEN_STATES: SaveSyncState["kind"][] = ["remote-newer", "conflict"];
-
 /** A game's synced saves in its detail popup, against whichever location is configured. */
 export function GameSaves({ entry }: { entry: LibraryEntry }) {
   const gameId = entry.game.id;
@@ -39,8 +36,7 @@ export function GameSaves({ entry }: { entry: LibraryEntry }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [outcome, setOutcome] = useState<{ text: string; ok: boolean } | null>(null);
-  // Null until the user folds or unfolds it, so the default can follow the state.
-  const [expanded, setExpanded] = useState<boolean | null>(null);
+  const [open, setOpen] = useState(false);
   // The same query the list runs, read here only for the count on the toggle.
   const versions = useQuery({
     queryKey: keys.saveVersions(gameId),
@@ -92,7 +88,6 @@ export function GameSaves({ entry }: { entry: LibraryEntry }) {
   if (!state || !SHOWN_STATES.includes(state.kind)) return null;
 
   const summary = describe(state);
-  const open = expanded ?? OPEN_STATES.includes(state.kind);
   const count = versions.data?.length;
 
   return (
@@ -108,7 +103,7 @@ export function GameSaves({ entry }: { entry: LibraryEntry }) {
             variant="ghost"
             aria-expanded={open}
             aria-controls={`save-versions-${gameId}`}
-            onClick={() => setExpanded(!open)}
+            onClick={() => setOpen(!open)}
           >
             {count === undefined ? "Versions" : count === 1 ? "1 version" : `${count} versions`}
             <Icon
