@@ -8,7 +8,8 @@ use tokio::sync::{Mutex, MutexGuard};
 
 use gameyfin_saves::ludusavi::GameQuery;
 use gameyfin_saves::runner::ProcessRunner;
-use gameyfin_saves::{resolve, GameIdentity, Ludusavi, TitleMatch};
+use gameyfin_saves::staging::retitle;
+use gameyfin_saves::{resolve, BackupFormat, GameIdentity, Ludusavi, TitleMatch};
 
 /// Steam AppID for Celeste, a stable, long-standing manifest entry.
 const CELESTE_APP_ID: u32 = 504230;
@@ -314,4 +315,161 @@ async fn a_staged_backup_of_a_game_unknown_here_is_no_match() {
         "got {err:?}"
     );
     std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// One PC: its own config and saves, with a staging folder like the app's.
+struct Pc {
+    root: PathBuf,
+    staging: Staging,
+    lud: Ludusavi,
+}
+
+impl Pc {
+    async fn new(name: &str, folders_under: Option<&str>) -> Option<Self> {
+        let (binary, shared) = (binary()?, shared_config_dir()?);
+        let root = std::env::temp_dir().join(format!("gameyfin-pc-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let config = root.join("config");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::create_dir_all(root.join("saves")).unwrap();
+        std::fs::write(root.join("saves/slot1.sav"), b"one").unwrap();
+        std::fs::write(root.join("saves/slot2.sav"), b"two").unwrap();
+        std::fs::copy(shared.join("manifest.yaml"), config.join("manifest.yaml")).unwrap();
+        let timeout = std::time::Duration::from_secs(60);
+        let lud = Ludusavi::with_runner(
+            binary,
+            &config,
+            Box::new(ProcessRunner::with_timeout(timeout)),
+        )
+        .auto_update_manifest(false);
+        let pc = Self {
+            staging: Staging::new(name),
+            root,
+            lud,
+        };
+        pc.set_folders(folders_under).await;
+        Some(pc)
+    }
+
+    /// Hand-set folders, registered under `title`.
+    async fn set_folders(&self, title: Option<&str>) {
+        let mut builder = gameyfin_saves::ConfigBuilder::new(self.staging.path());
+        if let Some(title) = title {
+            let saves = self.root.join("saves").to_string_lossy().into_owned();
+            builder = builder.custom_save_paths(title, [saves]);
+        }
+        builder.write(&self.root.join("config")).await.unwrap();
+    }
+
+    async fn backup(
+        &self,
+        title: &str,
+    ) -> gameyfin_saves::api::ApiOutput<gameyfin_saves::api::ScanGame> {
+        self.lud
+            .backup(title, self.staging.path(), BackupFormat::Zip)
+            .await
+            .unwrap()
+    }
+}
+
+impl Drop for Pc {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+/// Another PC's title restores nothing here and exits 0, until the backup is relabelled.
+#[tokio::test]
+async fn a_save_filed_under_another_title_restores_once_relabelled() {
+    let _guard = exclusive().await;
+    let theirs = "Zzzz Their Title Qqq 12345";
+    let Some(pc) = Pc::new("retitled", Some(theirs)).await else {
+        eprintln!("skipping: bundled ludusavi not present");
+        return;
+    };
+    pc.backup(theirs).await;
+    std::fs::remove_file(pc.root.join("saves/slot1.sav")).unwrap();
+    pc.set_folders(Some("Celeste")).await;
+
+    let nothing = pc.lud.restore("Celeste", pc.staging.path()).await.unwrap();
+    assert!(nothing.games.is_empty());
+
+    assert!(retitle(pc.staging.path(), "Celeste", Some(theirs)).unwrap());
+    let restored = pc.lud.restore("Celeste", pc.staging.path()).await.unwrap();
+    assert_eq!(restored.games["Celeste"].placed().count(), 2);
+    assert_eq!(
+        std::fs::read(pc.root.join("saves/slot1.sav")).unwrap(),
+        b"one"
+    );
+    // And it counts as this PC's last sync, or the next launch would report a conflict.
+    let scan = pc.lud.preview("Celeste", pc.staging.path()).await.unwrap();
+    assert!(!scan.games["Celeste"].changed());
+}
+
+/// "-KLAUS-" is an alias of "Klaus" in the database: read as a title, answered as "Klaus".
+#[tokio::test]
+async fn an_alias_with_a_leading_dash_is_backed_up_under_the_current_name() {
+    let _guard = exclusive().await;
+    let Some(pc) = Pc::new("alias", Some("Klaus")).await else {
+        eprintln!("skipping: bundled ludusavi not present");
+        return;
+    };
+    let primary = pc.lud.primary_title("-KLAUS-").await.unwrap();
+    assert_eq!(primary.as_deref(), Some("Klaus"));
+
+    let scan = pc.backup("-KLAUS-").await;
+    assert_eq!(scan.games.keys().collect::<Vec<_>>(), ["Klaus"]);
+    assert_eq!(scan.games["Klaus"].placed().count(), 2);
+}
+
+#[tokio::test]
+async fn folders_count_only_under_the_title_that_is_backed_up() {
+    let _guard = exclusive().await;
+    let Some(pc) = Pc::new("folders", Some("Celeste Server Name")).await else {
+        eprintln!("skipping: bundled ludusavi not present");
+        return;
+    };
+    assert!(pc.backup("Celeste").await.games.is_empty());
+    pc.set_folders(Some("Celeste")).await;
+    assert_eq!(
+        pc.backup("Celeste").await.games["Celeste"].placed().count(),
+        2
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_file_that_cannot_be_read_is_reported_as_a_failure() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _guard = exclusive().await;
+    let title = "Zzzz Partial Qqq 12345";
+    let Some(pc) = Pc::new("partial", Some(title)).await else {
+        eprintln!("skipping: bundled ludusavi not present");
+        return;
+    };
+    let locked = pc.root.join("saves/slot2.sav");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read(&locked).is_ok() {
+        eprintln!("skipping: running as root");
+        return;
+    }
+    let scan = pc.backup(title).await;
+    let failures: Vec<_> = scan.games[title].failures().collect();
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert!(failures[0].0.ends_with("slot2.sav"));
+}
+
+/// Downloading a save must not make its title look like one this PC can back up.
+#[tokio::test]
+async fn a_title_known_only_from_a_staged_backup_is_not_identified() {
+    let _guard = exclusive().await;
+    let title = "Zzzz Staged Only Qqq 12345";
+    let Some(pc) = Pc::new("staged-only", Some(title)).await else {
+        eprintln!("skipping: bundled ludusavi not present");
+        return;
+    };
+    pc.backup(title).await;
+    pc.set_folders(None).await;
+    assert_eq!(pc.lud.primary_title(title).await.unwrap(), None);
 }

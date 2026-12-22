@@ -86,7 +86,43 @@ pub struct ScanGame {
     #[serde(default)]
     pub files: BTreeMap<String, ScannedFile>,
     #[serde(default)]
-    pub registry: BTreeMap<String, serde_json::Value>,
+    pub registry: BTreeMap<String, ScannedRegistry>,
+}
+
+/// A registry key holding saves. Only Ludusavi on Windows reports these.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScannedRegistry {
+    #[serde(default)]
+    pub failed: bool,
+    #[serde(default)]
+    pub ignored: bool,
+    #[serde(default)]
+    pub change: Option<Change>,
+    #[serde(default)]
+    pub values: BTreeMap<String, ScannedRegistryValue>,
+    #[serde(default)]
+    pub error: Option<FileError>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ScannedRegistryValue {
+    #[serde(default)]
+    pub ignored: bool,
+    #[serde(default)]
+    pub change: Option<Change>,
+}
+
+impl ScannedRegistry {
+    /// What happened to the key and each value in it, leaving out ignored ones.
+    fn changes(&self) -> impl Iterator<Item = Option<Change>> + '_ {
+        std::iter::once(self.change).chain(
+            self.values
+                .values()
+                .filter(|value| !value.ignored)
+                .map(|value| value.change),
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -163,23 +199,78 @@ impl ScanGame {
             .map(|(path, file)| (path.as_str(), file))
     }
 
-    /// Whether a preview found live files that differ from the backup at its path. After a
-    /// sync that path holds exactly what was synced; before one, every file there is new.
+    /// Whether a preview found live saves that differ from the backup at its path. After a
+    /// sync that path holds exactly what was synced; before one, every save there is new.
     pub fn changed(&self) -> bool {
-        self.files.values().any(|file| {
-            !file.failed
-                && !file.ignored
-                && matches!(file.change, Some(Change::New | Change::Different))
-        })
+        let moved = |change| matches!(change, Some(Change::New | Change::Different));
+        self.files
+            .values()
+            .any(|file| !file.failed && !file.ignored && moved(file.change))
+            || (!self.lost_its_files()
+                && self
+                    .registry_kept()
+                    .any(|(_, entry)| entry.changes().any(moved)))
     }
 
-    /// Whether a restore preview found every file of the backup already in place, byte for byte.
+    /// Whether a preview found saves here. Registry keys outlive an uninstall, so they do not
+    /// count for a game whose files are gone.
+    pub fn present(&self) -> bool {
+        let files = self
+            .files
+            .values()
+            .any(|f| !f.failed && !f.ignored && f.change != Some(Change::Removed));
+        self.decision == Some(Decision::Processed)
+            && (files || (!self.lost_its_files() && self.registry_kept().next().is_some()))
+    }
+
+    /// Whether the last backup had files and none of them are left.
+    fn lost_its_files(&self) -> bool {
+        !self.files.is_empty()
+            && self
+                .files
+                .values()
+                .all(|file| file.change == Some(Change::Removed))
+    }
+
+    /// Registry keys that were handled and still exist.
+    pub fn registry_kept(&self) -> impl Iterator<Item = (&str, &ScannedRegistry)> {
+        self.registry
+            .iter()
+            .filter(|(_, entry)| {
+                !entry.failed && !entry.ignored && entry.change != Some(Change::Removed)
+            })
+            .map(|(key, entry)| (key.as_str(), entry))
+    }
+
+    /// Files and registry keys Ludusavi could not handle, with its reason. It still writes the
+    /// rest, so a backup with any of these is only part of the save.
+    pub fn failures(&self) -> impl Iterator<Item = (&str, &str)> {
+        let files = self
+            .files
+            .iter()
+            .map(|(path, file)| (path, file.failed && !file.ignored, &file.error));
+        let registry = self
+            .registry
+            .iter()
+            .map(|(key, entry)| (key, entry.failed && !entry.ignored, &entry.error));
+        files
+            .chain(registry)
+            .filter(|(_, failed, _)| *failed)
+            .map(|(name, _, error)| {
+                let reason = error.as_ref().map_or("", |error| error.message.as_str());
+                (name.as_str(), reason)
+            })
+    }
+
+    /// Whether a restore preview found all of the backup already in place, byte for byte.
     pub fn already_restored(&self) -> bool {
+        let same = |change| change == Some(Change::Same);
         let files: Vec<&ScannedFile> = self.files.values().filter(|f| !f.ignored).collect();
-        !files.is_empty()
-            && files
-                .iter()
-                .all(|f| !f.failed && f.change == Some(Change::Same))
+        let registry: Vec<&ScannedRegistry> =
+            self.registry.values().filter(|r| !r.ignored).collect();
+        !(files.is_empty() && registry.is_empty())
+            && files.iter().all(|f| !f.failed && same(f.change))
+            && registry.iter().all(|r| !r.failed && r.changes().all(same))
     }
 
     /// Paths of the files a restore wrote or a backup read, leaving out failed and ignored ones.
@@ -402,5 +493,54 @@ mod changed_tests {
         )
         .unwrap();
         assert!(played.changed());
+    }
+}
+
+#[cfg(test)]
+mod registry_tests {
+    use super::*;
+
+    fn game(files: &str, registry: &str) -> ScanGame {
+        serde_json::from_str(&format!(
+            r#"{{"decision":"Processed","files":{{{files}}},"registry":{{{registry}}}}}"#
+        ))
+        .unwrap()
+    }
+
+    const KEY_SAME: &str =
+        r#""HKEY_CURRENT_USER/Software/G":{"change":"Same","values":{"a":{"change":"Same"}}}"#;
+    const VALUE_MOVED: &str =
+        r#""HKEY_CURRENT_USER/Software/G":{"change":"Same","values":{"a":{"change":"Different"}}}"#;
+
+    #[test]
+    fn a_save_kept_only_in_the_registry_is_a_save() {
+        let synced = game("", KEY_SAME);
+        assert!(synced.present());
+        assert!(!synced.changed());
+        assert!(synced.already_restored());
+        assert_eq!(synced.registry_kept().count(), 1);
+
+        let played = game("", VALUE_MOVED);
+        assert!(played.changed());
+        assert!(!played.already_restored());
+    }
+
+    #[test]
+    fn registry_keys_left_by_an_uninstall_do_not_hide_lost_files() {
+        let wiped = game(r#""C:/s/a.sav":{"change":"Removed"}"#, VALUE_MOVED);
+        assert!(!wiped.present());
+        assert!(!wiped.changed());
+    }
+
+    #[test]
+    fn failures_name_files_and_keys_with_the_reason() {
+        let partial = game(
+            r#""/s/a.sav":{"change":"New"},"/s/b.sav":{"failed":true,"error":{"message":"in use"}}"#,
+            r#""HKEY_CURRENT_USER/G":{"failed":true}"#,
+        );
+        assert_eq!(
+            partial.failures().collect::<Vec<_>>(),
+            vec![("/s/b.sav", "in use"), ("HKEY_CURRENT_USER/G", "")]
+        );
     }
 }

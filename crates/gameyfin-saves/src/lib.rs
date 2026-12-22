@@ -8,6 +8,7 @@ pub mod ludusavi;
 pub mod platform;
 pub mod resolve;
 pub mod runner;
+pub mod staging;
 
 pub use config::ConfigBuilder;
 pub use error::{SaveError, SaveResult};

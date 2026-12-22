@@ -160,6 +160,8 @@ impl Ludusavi {
         let mut args = self.base_args();
         args.push("find".into());
         args.push("--api".into());
+        // Without it a title known only from a staged backup matches, and cannot be backed up.
+        args.push("--backup".into());
 
         match query {
             GameQuery::SteamId(id) => {
@@ -183,11 +185,23 @@ impl Ludusavi {
                     // The caller needs the alternatives to ask the user about.
                     args.push("--multiple".into());
                 }
-                args.push(title.clone());
+                push_title(&mut args, title);
             }
         }
 
         self.run_api("find", args).await
+    }
+
+    /// The title the database files a game under now, when `title` has become an alias of it.
+    pub async fn primary_title(&self, title: &str) -> SaveResult<Option<String>> {
+        let found = self
+            .find(&GameQuery::Title {
+                title: title.to_string(),
+                normalized: false,
+                fuzzy: false,
+            })
+            .await?;
+        Ok(found.games.into_keys().next())
     }
 
     /// Back a single game up into `staging`; retention is one full backup, no
@@ -212,14 +226,12 @@ impl Ludusavi {
             "0".into(),
             "--path".into(),
             staging.to_string_lossy().into_owned(),
-            title.to_string(),
         ]);
-
         if format == BackupFormat::Zip {
             // zstd gives the best ratio-to-time for small, highly compressible save data.
-            args.insert(args.len() - 1, "--compression".into());
-            args.insert(args.len() - 1, "zstd".into());
+            args.extend(["--compression".into(), "zstd".into()]);
         }
+        push_title(&mut args, title);
 
         let out: ApiOutput<ScanGame> =
             unknown_game_panic(title, self.run_api("backup", args).await)?;
@@ -239,8 +251,8 @@ impl Ludusavi {
             "--no-cloud-sync".into(),
             "--path".into(),
             staging.to_string_lossy().into_owned(),
-            title.to_string(),
         ]);
+        push_title(&mut args, title);
         let out: ApiOutput<ScanGame> =
             unknown_game_panic(title, self.run_api("preview", args).await)?;
         reject_unknown_game("preview", title, &out)?;
@@ -293,8 +305,8 @@ impl Ludusavi {
             "--no-cloud-sync".into(),
             "--path".into(),
             source.to_string_lossy().into_owned(),
-            title.to_string(),
         ]);
+        push_title(&mut args, title);
 
         let out: ApiOutput<ScanGame> = self.run_api("restore", args).await?;
         reject_unknown_game("restore", title, &out)?;
@@ -343,6 +355,11 @@ impl Ludusavi {
 
         self.run_api("backups", args).await
     }
+}
+
+/// Adds the title last, behind `--`, or one such as "-KLAUS-" is read as options.
+fn push_title(args: &mut Vec<String>, title: &str) {
+    args.extend(["--".into(), title.to_string()]);
 }
 
 /// Ludusavi accepts a title it holds a backup of but has no entry for, then panics looking it up.
@@ -420,6 +437,7 @@ mod tests {
                 "--try-manifest-update",
                 "find",
                 "--api",
+                "--backup",
                 "--steam-id",
                 "504230"
             ]

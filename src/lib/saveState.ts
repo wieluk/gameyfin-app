@@ -14,7 +14,8 @@ export function isRestoreReport(value: unknown): value is RestoreReport {
 /** One line on what a restore put back and where, so the save can be found afterwards. */
 export function restoredText(restored: Omit<RestoreReport, "state">): string {
   const made = `made ${formatRelative(restored.savedAt)}${restored.device ? ` on ${restored.device}` : ""}`;
-  if (restored.files === 0) return `Restored the save ${made}, but it held no files.`;
+  // A restore that put nothing back is an error, so no files means it is all in the registry.
+  if (restored.files === 0) return `Restored the save ${made} to the Windows registry.`;
   const files = `${restored.files} ${restored.files === 1 ? "file" : "files"}`;
   return `Restored the save ${made}: ${files} to ${restored.folders.join(", ")}.`;
 }
@@ -22,7 +23,7 @@ export function restoredText(restored: Omit<RestoreReport, "state">): string {
 /** What to tell the user after pressing Restore. A restore that wrote nothing says why. */
 export function restoredOutcome(report: RestoreReport): { text: string; ok: boolean } {
   if (report.state.kind !== "in-sync") return outcomeOf(report.state);
-  return { text: restoredText(report), ok: report.files > 0 };
+  return { text: restoredText(report), ok: true };
 }
 
 /** One line saying where a game stands, and how alarmed to look about it. */

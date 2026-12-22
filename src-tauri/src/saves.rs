@@ -10,7 +10,9 @@ use gameyfin_api::saves::{SaveVersion, UploadOutcome};
 use gameyfin_core::save_store::{FolderStore, SaveStore, ServerStore, WebDavStore};
 use gameyfin_core::save_sync::{self, LocalSaveState, SaveSync, SaveSyncState, ThisPc};
 use gameyfin_core::{ConflictChoice, InstallLayout};
+use gameyfin_saves::api::{ApiOutput, ScanGame};
 use gameyfin_saves::config::{Redirect, RedirectKind};
+use gameyfin_saves::staging::retitle;
 use gameyfin_saves::{
     BackupFormat, ConfigBuilder, GameIdentity, Ludusavi, SavePlatform, TitleMatch,
 };
@@ -64,6 +66,14 @@ struct GameContext {
 }
 
 impl GameContext {
+    /// The title Ludusavi knows this game by here, which hand-set folders have to go under too.
+    fn save_title(&self) -> &str {
+        self.record_saves
+            .ludusavi_title
+            .as_deref()
+            .unwrap_or(&self.title)
+    }
+
     fn platform(&self) -> SavePlatform {
         match self.runs_as_windows {
             Some(windows) => SavePlatform::for_game(windows),
@@ -449,9 +459,8 @@ async fn ludusavi_for(
                 })
                 .collect::<Vec<_>>(),
         )
-        // Under the game's own title, which is also what a hand-set path registers it as.
         .custom_save_paths(
-            context.title.clone(),
+            context.save_title(),
             context.record_saves.custom_paths.clone(),
         );
     if context.prefix_ready() {
@@ -514,7 +523,7 @@ async fn resolve_saves(
     }
     // Hand-set paths are registered under this exact title, so nothing is left to identify.
     if !context.record_saves.custom_paths.is_empty() {
-        return Ok(Resolution::Title(context.title.clone()));
+        return Ok(Resolution::Title(context.save_title().to_string()));
     }
     let searched_this_database = context.record_saves.match_manifest.is_some()
         && context.record_saves.match_manifest == manifest_stamp(state);
@@ -541,15 +550,28 @@ async fn resolve_saves(
         title,
         "using the title another PC matched"
     );
-    let remembered = title.clone();
+    remember_title(state, context.game_id, &title).await;
+    Ok(Resolution::Title(title))
+}
+
+async fn remember_title(state: &AppState, game_id: i64, title: &str) {
+    let title = title.to_string();
     state
         .library()
-        .update_record(context.game_id, move |record| {
-            record.saves.ludusavi_title = Some(remembered);
+        .update_record(game_id, move |record| {
+            record.saves.ludusavi_title = Some(title);
             record.saves.match_candidates.clear();
         })
         .await;
-    Ok(Resolution::Title(title))
+}
+
+/// The title Ludusavi answered under. It follows an alias when the database has renamed a game,
+/// and that name is the one to keep using.
+fn answered_title<'a>(scan: &'a ApiOutput<ScanGame>, asked: &'a str) -> &'a str {
+    if scan.games.contains_key(asked) {
+        return asked;
+    }
+    scan.games.keys().next().map_or(asked, String::as_str)
 }
 
 /// The title the newest stored version that names one was filed under.
@@ -701,11 +723,14 @@ pub(crate) fn hostname() -> Option<String> {
 }
 
 /// What a backup scan captured. "Found nothing" and "never tried" are different answers.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct ScanSummary {
     /// Whether Ludusavi's database knows the title, found files or not.
     matched: bool,
-    files: usize,
+    /// Files and registry keys.
+    captured: usize,
+    /// The title the backup is filed under.
+    title: String,
 }
 
 /// Runs Ludusavi into the staging directory. Packing happens at upload time, so exactly one
@@ -720,6 +745,8 @@ async fn back_up(
     tokio::fs::create_dir_all(&context.staging)
         .await
         .context("could not create the save folder")?;
+    // Compared with, and replaced by, the new backup rather than uploaded beside it.
+    retitle(&context.staging, title, None).context("could not prepare the save folder")?;
     let output = match ludusavi
         .backup(title, &context.staging, BackupFormat::Zip)
         .await
@@ -727,22 +754,33 @@ async fn back_up(
         Err(gameyfin_saves::SaveError::NoMatch { .. }) => {
             return Ok(ScanSummary {
                 matched: false,
-                files: 0,
+                captured: 0,
+                title: title.to_string(),
             })
         }
         result => result.context("save backup failed")?,
     };
 
-    // A known game with no files is left out of the reply, so only `NoMatch` means unknown.
-    let scanned = output.games.get(title);
+    if let Some(message) = partial_backup(&output) {
+        tracing::warn!(game_id = context.game_id, title, message, "partial backup");
+        return Err(CommandError::msg(message));
+    }
+
+    // A known game with no saves is left out of the reply, so only `NoMatch` means unknown.
+    let filed_under = answered_title(&output, title);
+    let captured = output.games.get(filed_under).map_or(0, |game| {
+        game.placed().count() + game.registry_kept().count()
+    });
+    if filed_under != title {
+        tracing::info!(title, filed_under, "the save database renamed this game");
+        remember_title(state, context.game_id, filed_under).await;
+        retitle(&context.staging, filed_under, Some(filed_under))
+            .context("could not tidy the save folder")?;
+    }
     let summary = ScanSummary {
         matched: true,
-        files: scanned.map_or(0, |game| {
-            game.files
-                .values()
-                .filter(|f| !f.failed && !f.ignored)
-                .count()
-        }),
+        captured,
+        title: filed_under.to_string(),
     };
     tracing::info!(
         game_id = context.game_id,
@@ -751,6 +789,67 @@ async fn back_up(
         "save backup scan finished"
     );
     Ok(summary)
+}
+
+/// What to say when Ludusavi could not read all of a save. It keeps what it could read and calls
+/// that a backup, which would replace a whole save with a part of one.
+fn partial_backup(scan: &ApiOutput<ScanGame>) -> Option<String> {
+    let failures: Vec<_> = scan.games.values().flat_map(ScanGame::failures).collect();
+    let (name, reason) = failures.first()?;
+    let more = match failures.len() - 1 {
+        0 => String::new(),
+        more => format!(" and {more} more"),
+    };
+    let reason = if reason.is_empty() {
+        String::new()
+    } else {
+        format!(" ({reason})")
+    };
+    Some(format!(
+        "The save was not uploaded, because part of it could not be read: {name}{reason}{more}. \
+         Close the game if it is still running, then back up again."
+    ))
+}
+
+/// Restores the version just fetched, or previews that, whatever title it was made under.
+async fn restore_staged(
+    state: &AppState,
+    context: &GameContext,
+    ludusavi: &Ludusavi,
+    title: &str,
+    version: &SaveVersion,
+    preview: bool,
+) -> CommandResult<ApiOutput<ScanGame>> {
+    let run = |title: String| async move {
+        if preview {
+            ludusavi.restore_preview(&title, &context.staging).await
+        } else {
+            ludusavi.restore(&title, &context.staging).await
+        }
+    };
+    let made_under = version.ludusavi_title.as_deref();
+    if !retitle(&context.staging, title, made_under).context("could not prepare the save")? {
+        return Err(CommandError::msg("That save version holds no backup."));
+    }
+    let restored = run(title.to_string())
+        .await
+        .context("restoring the save failed")?;
+    if !restored.games.is_empty() {
+        return Ok(restored);
+    }
+
+    // Ludusavi looks an alias up under the current name, where nothing is staged.
+    let current = ludusavi
+        .primary_title(title)
+        .await
+        .context("could not identify this game")?;
+    let Some(current) = current.filter(|current| current != title) else {
+        return Ok(restored);
+    };
+    tracing::info!(title, current, "the save database renamed this game");
+    remember_title(state, context.game_id, &current).await;
+    retitle(&context.staging, &current, None).context("could not prepare the save")?;
+    run(current).await.context("restoring the save failed")
 }
 
 async fn record_sync(
@@ -865,6 +964,7 @@ struct LocalFiles {
     oldest_at: Option<time::OffsetDateTime>,
     files: u32,
     bytes: u64,
+    in_registry: bool,
 }
 
 async fn scan_local(
@@ -874,10 +974,21 @@ async fn scan_local(
     title: &str,
 ) -> CommandResult<LocalFiles> {
     let ludusavi = ludusavi_for(app, state, context).await?;
-    let scan = ludusavi
+    let mut scan = ludusavi
         .preview(title, &context.staging)
         .await
         .context("could not look at this PC's saves")?;
+    let current = answered_title(&scan, title).to_string();
+    if current != title {
+        // Compared with nothing: the last backup is still staged under the old name.
+        tracing::info!(title, current, "the save database renamed this game");
+        remember_title(state, context.game_id, &current).await;
+        retitle(&context.staging, &current, None).context("could not prepare the save folder")?;
+        scan = ludusavi
+            .preview(&current, &context.staging)
+            .await
+            .context("could not look at this PC's saves")?;
+    }
     drop(ludusavi);
 
     let found: Vec<_> = scan
@@ -897,11 +1008,15 @@ async fn scan_local(
             .ok()
     });
     Ok(LocalFiles {
-        present: scan.games.values().any(|game| game.produced_data()),
+        present: scan.games.values().any(ScanGame::present),
         changed: scan.games.values().any(|game| game.changed()),
         newest_at,
         oldest_at: written.iter().min().copied(),
         files: u32::try_from(found.len()).unwrap_or(u32::MAX),
+        in_registry: scan
+            .games
+            .values()
+            .any(|game| game.registry_kept().next().is_some()),
         bytes: found.iter().map(|(_, file)| file.bytes).sum(),
     })
 }
@@ -1475,13 +1590,14 @@ async fn do_backup(
         watch.step(SaveSyncPhase::Scanning);
     }
     let scan = back_up(app, state, &context, &title).await?;
-    if scan.files == 0 {
+    let title = scan.title.clone();
+    if scan.captured == 0 {
         // Not an error, but the user pressed a button and deserves to hear it found nothing.
         tracing::warn!(
             game_id,
             title,
             matched = scan.matched,
-            "no save files were captured"
+            "no saves were captured"
         );
         let next = SaveSyncState::NothingToBackUp {
             title,
@@ -1564,6 +1680,12 @@ async fn do_backup(
 const NOT_FROM_HERE: &str = "That save was made on another system and does not restore onto this \
      PC by itself. Use Set folders to map its folders on each PC, then turn on Use saves from \
      other systems.";
+
+#[cfg(windows)]
+const NOTHING_RESTORED: &str = "The save could not be put back: it holds nothing this PC can use.";
+#[cfg(not(windows))]
+const NOTHING_RESTORED: &str = "The save could not be put back: it holds nothing this PC can use. \
+     A save kept in the Windows registry only restores on Windows.";
 
 /// What a restore did: "in sync" alone does not say the save was just put back, or where.
 #[derive(Debug, Clone, Serialize, ts_rs::TS)]
@@ -1662,10 +1784,7 @@ async fn do_restore(
     let unplaced = unplaced_dir(&context);
     let _ = tokio::fs::remove_dir_all(&unplaced).await;
     let ludusavi = ludusavi_for(app, state, &context).await?;
-    let restored = ludusavi
-        .restore(&title, &context.staging)
-        .await
-        .context("restoring the save failed")?;
+    let restored = restore_staged(state, &context, &ludusavi, &title, &version, false).await?;
     drop(ludusavi);
 
     // Ludusavi reports these as handled. Outside a sandbox the write fails; inside a Flatpak
@@ -1689,6 +1808,19 @@ async fn do_restore(
         )));
     }
 
+    let registry_failures = restored
+        .games
+        .values()
+        .flat_map(|game| game.registry.values())
+        .filter(|entry| entry.failed)
+        .count();
+    if registry_failures > 0 {
+        return Err(CommandError::msg(format!(
+            "The save could not be put back: {registry_failures} of its registry entries could \
+             not be written."
+        )));
+    }
+
     let (set_aside, placed): (Vec<&str>, Vec<&str>) = restored
         .games
         .values()
@@ -1708,6 +1840,14 @@ async fn do_restore(
                  then restore it again.",
             ));
         }
+    }
+    let in_registry = restored
+        .games
+        .values()
+        .any(|game| game.registry_kept().next().is_some());
+    // Ludusavi calls this a success, and recording it as one would bury the stored save.
+    if placed.is_empty() && !in_registry {
+        return Err(CommandError::msg(NOTHING_RESTORED));
     }
     let report = RestoreReport {
         state: SaveSyncState::InSync {
@@ -2486,6 +2626,8 @@ pub struct SavePullOffer {
     pub local_files: u32,
     #[ts(type = "number")]
     pub local_bytes: u64,
+    /// Whether some of it is in the Windows registry, which has no files to count.
+    pub local_registry: bool,
 }
 
 /// Every stored version to offer, or None when not one of them restores on this PC.
@@ -2520,6 +2662,7 @@ async fn pull_offer(
         local_at: local.and_then(|local| local.newest_at.clone()),
         local_files: local.map_or(0, |local| local.files),
         local_bytes: local.map_or(0, |local| local.bytes),
+        local_registry: local.is_some_and(|local| local.in_registry),
     }))
 }
 
@@ -2766,10 +2909,7 @@ async fn adopt_if_identical(
         .fetch(game_id, &version.id)
         .await?;
     let ludusavi = ludusavi_for(app, state, &context).await?;
-    let preview = ludusavi
-        .restore_preview(&title, &context.staging)
-        .await
-        .context("could not compare the saves")?;
+    let preview = restore_staged(state, &context, &ludusavi, &title, version, true).await?;
     drop(ludusavi);
     let same = !preview.games.is_empty() && preview.games.values().all(|g| g.already_restored());
     if same {
@@ -3002,6 +3142,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    fn scan(json: &str) -> ApiOutput<ScanGame> {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn a_backup_missing_a_file_is_refused_with_the_reason() {
+        let whole = scan(r#"{"games":{"G":{"files":{"/s/a.sav":{"change":"New"}}}}}"#);
+        assert_eq!(partial_backup(&whole), None);
+
+        let partial = scan(
+            r#"{"errors":{"someGamesFailed":true},"games":{"G":{"files":{
+            "/s/a.sav":{"change":"New"},
+            "/s/b.sav":{"failed":true,"error":{"message":"in use"}},
+            "/s/c.sav":{"failed":true}}}}}"#,
+        );
+        let message = partial_backup(&partial).unwrap();
+        assert!(
+            message.contains("/s/b.sav (in use) and 1 more."),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn a_renamed_game_is_read_under_the_name_ludusavi_answered_with() {
+        let renamed = scan(r#"{"games":{"Klaus":{}}}"#);
+        assert_eq!(answered_title(&renamed, "-KLAUS-"), "Klaus");
+        assert_eq!(answered_title(&renamed, "Klaus"), "Klaus");
+        assert_eq!(answered_title(&scan(r#"{"games":{}}"#), "Klaus"), "Klaus");
     }
 
     #[test]

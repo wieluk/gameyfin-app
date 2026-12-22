@@ -54,6 +54,7 @@ function offer(localSaves: boolean): SavePullOffer {
     localAt: null,
     localFiles: localSaves ? 3 : 0,
     localBytes: localSaves ? 4096 : 0,
+    localRegistry: false,
   };
 }
 

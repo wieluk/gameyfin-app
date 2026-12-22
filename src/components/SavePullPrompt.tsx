@@ -128,6 +128,7 @@ export function SavePullPrompt() {
 
 /** What this PC has, sized so a fresh default save stands out beside the stored ones. */
 function localSummary(offer: SavePullOffer): string {
+  if (offer.localFiles === 0 && offer.localRegistry) return "Kept in the Windows registry";
   const files = `${offer.localFiles} ${offer.localFiles === 1 ? "file" : "files"}`;
   const changed = offer.localAt ? `, last changed ${formatRelative(offer.localAt)}` : "";
   return `${files}, ${formatBytes(offer.localBytes)}${changed}`;

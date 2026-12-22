@@ -26,16 +26,19 @@ group("restoredOutcome", () => {
     expect(outcome.text).not.toContain("Backed up");
   });
 
-  it("does not call a restore that wrote nothing a success", () => {
-    const empty = restoredOutcome({
+  it("says when a save went to the registry, which has no files to count", () => {
+    const registry = restoredOutcome({
       state: { kind: "in-sync", lastSyncedAt: null },
       files: 0,
       folders: [],
       savedAt: null,
       device: null,
     });
-    expect(empty.ok).toBe(false);
+    expect(registry.ok).toBe(true);
+    expect(registry.text).toContain("Windows registry");
+  });
 
+  it("does not call a restore that wrote nothing a success", () => {
     const unmatched = restoredOutcome({
       state: { kind: "unmatched", candidates: [] },
       files: 0,

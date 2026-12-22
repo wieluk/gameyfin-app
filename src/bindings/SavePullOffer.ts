@@ -16,4 +16,8 @@ localAt: string | null,
 /**
  * How many files and bytes, so a fresh default save stands out against a real one.
  */
-localFiles: number, localBytes: number, };
+localFiles: number, localBytes: number, 
+/**
+ * Whether some of it is in the Windows registry, which has no files to count.
+ */
+localRegistry: boolean, };
