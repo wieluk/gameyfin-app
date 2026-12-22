@@ -87,8 +87,9 @@ Each game shows one line saying where it stands:
 that are not installed here, and **All games** lists your whole library. A save can only be
 restored once its game is installed. **Search saves** narrows the list by title.
 
-A line above the list counts what needs you, such as a newer save to restore or a failed
-backup, and those games come first.
+Buttons above the list count what needs you: **Review** for a decision only you can make,
+**Failed**, **To restore** and **To back up**. Select one to see only those games. They also
+come first in the full list.
 
 Expand a game to:
 

@@ -8,7 +8,7 @@ import {
   formatPlaytime,
   formatSpeed,
 } from "@/lib/format";
-import { titleGradient } from "@/lib/ui";
+import { CoverArt } from "./CoverArt";
 import type { LibraryEntry, TransferProgress } from "@/types";
 import { blurhashBackground } from "@/lib/blurhash";
 
@@ -49,6 +49,7 @@ export const GameCard = memo(function GameCard({
     <article data-pad-hold className="group relative flex flex-col gap-2 [contain-intrinsic-size:auto_320px] [content-visibility:auto]">
       <div
         role="button"
+        aria-label={game.title}
         tabIndex={0}
         onClick={(e) => {
           // A mouse click focuses the tile too, and the Escape that closes the game would then
@@ -67,18 +68,8 @@ export const GameCard = memo(function GameCard({
         className="relative aspect-2/3 cursor-pointer overflow-hidden rounded-xl bg-default-200 shadow-xs ring-1 ring-default-300/40 group-hover:-translate-y-1 focus:outline-hidden focus-visible:ring-2 focus-visible:ring-primary"
         style={coverUrl ? blurhashBackground(game.cover?.blurhash) : undefined}
       >
-        {coverUrl ? (
-          <img
-            src={coverUrl}
-            srcSet={coverSrcSet(coverUrl)}
-            sizes={coverSizes}
-            alt=""
-            className="h-full w-full object-cover"
-            loading="lazy"
-          />
-        ) : (
-          <PlaceholderArt title={game.title} />
-        )}
+        <CoverArt title={game.title} url={coverUrl} sizes={coverSizes}
+          srcSet={coverUrl ? coverSrcSet(coverUrl) : undefined} />
 
         <StateBadge entry={entry} />
 
@@ -102,7 +93,7 @@ export const GameCard = memo(function GameCard({
       </div>
 
       {onFavorite && (
-        <button type="button" onClick={() => onFavorite(entry)} aria-pressed={favorite}
+        <button data-favorite type="button" onClick={() => onFavorite(entry)} aria-pressed={favorite}
           aria-label={`${favorite ? "Remove from" : "Add to"} favorites, ${game.title}`}
           className={`absolute top-2 right-2 flex h-8 w-8 items-center justify-center rounded-full bg-black/65 text-white hover:bg-black/85 focus-visible:opacity-100 group-hover:opacity-100 ${favorite ? "opacity-100" : "opacity-0"}`}>
           <Icon name="heart" className={favorite ? "h-4 w-4 text-rose-400" : "h-4 w-4"} filled={favorite} />
@@ -125,17 +116,6 @@ const COVER_WIDTHS = [320, 480, 640, 960, 1280, 1920];
 function coverSrcSet(url: string): string {
   const separator = url.includes("?") ? "&" : "?";
   return COVER_WIDTHS.map((width) => `${url}${separator}w=${width} ${width}w`).join(", ");
-}
-
-function PlaceholderArt({ title }: { title: string }) {
-  return (
-    <div
-      className="flex h-full w-full items-center justify-center p-3"
-      style={{ background: titleGradient(title) }}
-    >
-      <span className="line-clamp-3 text-center text-sm font-semibold text-white/85">{title}</span>
-    </div>
-  );
 }
 
 function InstallingBadge({ progress }: { progress?: TransferProgress }) {
@@ -179,7 +159,7 @@ function StateBadge({ entry }: { entry: LibraryEntry }) {
   }
 
   if (state.kind === "queued") {
-    return <span className="absolute left-2 top-2 rounded-md bg-black/75 px-2 py-1 text-xs text-white">Queued #{state.position}</span>;
+    return <span className="absolute left-2 top-2 rounded-md bg-black/75 px-2 py-0.5 text-[0.625rem] font-medium text-white">Queued #{state.position}</span>;
   }
   if (state.kind === "paused") {
     const percent = state.totalBytes > 0 ? (state.receivedBytes / state.totalBytes) * 100 : 0;

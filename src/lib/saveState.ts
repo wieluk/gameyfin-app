@@ -148,12 +148,12 @@ function attentionRank({ state, installed }: Listed): number {
       return 0;
     case "platform-mismatch":
       return 1;
-    case "failed":
-      return 2;
-    case "remote-newer":
-      return installed ? 3 : 6;
     case "unmatched":
-      return 4;
+      return 2;
+    case "failed":
+      return 3;
+    case "remote-newer":
+      return installed ? 4 : 6;
     case "local-newer":
     case "never-synced":
       return installed ? 5 : 6;
@@ -170,23 +170,33 @@ export function byAttention<T extends Listed>(rows: T[]): T[] {
     .map(({ row }) => row);
 }
 
-const ATTENTION: [rank: number, one: string, many: (n: number) => string][] = [
-  [0, "1 conflict to settle", (n) => `${n} conflicts to settle`],
-  [1, "1 saved on another system", (n) => `${n} saved on another system`],
-  [2, "1 failed", (n) => `${n} failed`],
-  [3, "1 newer save to restore", (n) => `${n} newer saves to restore`],
-  [4, "1 game to identify", (n) => `${n} games to identify`],
-  [5, "1 not backed up yet", (n) => `${n} not backed up yet`],
-];
+export const SAVE_FILTERS = ["Review", "Failed", "To restore", "To back up"] as const;
+export type SaveFilter = (typeof SAVE_FILTERS)[number];
 
-/** One line on what needs doing, such as "1 newer save to restore, 1 failed". */
-export function attentionSummary(rows: Listed[]): string {
-  const games = `${rows.length} ${rows.length === 1 ? "game" : "games"}`;
-  const parts = ATTENTION.flatMap(([rank, one, many]) => {
-    const count = rows.filter((row) => attentionRank(row) === rank).length;
-    return count === 0 ? [] : [count === 1 ? one : many(count)];
-  });
-  return parts.length === 0 ? `${games}. Nothing needs you.` : `${games}. ${parts.join(", ")}.`;
+export function saveFilter(row: Listed): SaveFilter | null {
+  switch (attentionRank(row)) {
+    case 0:
+    case 1:
+    case 2:
+      return "Review";
+    case 3:
+      return "Failed";
+    case 4:
+      return "To restore";
+    case 5:
+      return "To back up";
+    default:
+      return null;
+  }
+}
+
+export function attentionSummary(rows: Listed[]) {
+  const counts = new Map<SaveFilter, number>();
+  for (const row of rows) {
+    const filter = saveFilter(row);
+    if (filter) counts.set(filter, (counts.get(filter) ?? 0) + 1);
+  }
+  return SAVE_FILTERS.filter(label => counts.has(label)).map(label => ({ label, count: counts.get(label)! }));
 }
 
 /** Whether "Back up all" includes a row: installed, its saves found, and nothing to settle. */

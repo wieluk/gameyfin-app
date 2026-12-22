@@ -11,6 +11,7 @@ export function TitleBar({ extra }: { extra?: React.ReactNode }) {
   return (
     <header
       data-tauri-drag-region
+      data-titlebar
       onDoubleClick={() => void windowAction("toggleMaximize")}
       className="flex h-9 shrink-0 select-none items-center justify-between border-b-2 border-default-200 bg-content1 px-3 dark:border-default-200/60"
     >

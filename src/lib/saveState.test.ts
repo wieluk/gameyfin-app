@@ -120,18 +120,20 @@ group("attention", () => {
 
   it("puts what needs the user first and keeps the server's order otherwise", () => {
     const sorted = byAttention([inSync, newer, unknown, failed]);
-    expect(sorted).toEqual([failed, newer, unknown, inSync]);
+    expect(sorted).toEqual([unknown, failed, newer, inSync]);
   });
 
   it("does not ask to restore a game that is not installed here", () => {
     const remote = row({ kind: "remote-newer", remoteAt: null, device: null }, false);
-    expect(attentionSummary([remote])).toBe("1 game. Nothing needs you.");
+    expect(attentionSummary([remote])).toEqual([]);
   });
 
   it("names each kind of problem once, with its count", () => {
-    expect(attentionSummary([inSync, newer, failed, row({ kind: "failed", message: "x" })])).toBe(
-      "4 games. 2 failed, 1 newer save to restore.",
-    );
+    expect(attentionSummary([inSync, newer, failed, unknown, row({ kind: "failed", message: "x" })])).toEqual([
+      { label: "Review", count: 1 },
+      { label: "Failed", count: 2 },
+      { label: "To restore", count: 1 },
+    ]);
   });
 
   it("backs up only installed games with nothing to settle", () => {

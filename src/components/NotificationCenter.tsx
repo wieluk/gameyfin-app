@@ -58,12 +58,15 @@ export function NotificationBell() {
           open ? "bg-default-200 text-foreground" : "text-foreground/60"
         }`}
       >
-        <Icon name="bell" className="h-3.5 w-3.5" />
-        {unread > 0 && (
-          <span className="absolute right-0.5 top-0 h-3.5 min-w-3.5 rounded-full bg-primary px-1 text-center text-[0.5625rem] font-semibold leading-3.5 text-primary-foreground">
-            {unread > 9 ? "9+" : unread}
-          </span>
-        )}
+        {/* The count sits on the bell, however large the button around it is. */}
+        <span className="relative">
+          <Icon name="bell" className="h-3.5 w-3.5" />
+          {unread > 0 && (
+            <span className="absolute -right-2 -top-1.5 h-3.5 min-w-3.5 rounded-full bg-primary px-1 text-center text-[0.5625rem] font-semibold leading-3.5 text-primary-foreground">
+              {unread > 9 ? "9+" : unread}
+            </span>
+          )}
+        </span>
       </button>
       {open && <NotificationPanel items={items} onClose={() => setOpen(false)} />}
     </div>

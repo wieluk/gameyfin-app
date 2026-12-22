@@ -17,6 +17,8 @@ import { messageOf } from "@/lib/errors";
 import { formatBytes, formatRelative } from "@/lib/format";
 import {
   attentionSummary,
+  saveFilter,
+  type SaveFilter,
   backsUp,
   byAttention,
   describe,
@@ -74,11 +76,10 @@ function storedScope(): SaveScope {
   );
 }
 
-/** Where saves go, in the words the intro uses. */
-const KEPT: Record<string, string> = {
-  server: "on every PC signed in to the same server",
-  folder: "on every PC that uses the same saves folder",
-  webdav: "on every PC that uses the same WebDAV share",
+const DESTINATION: Record<string, string> = {
+  server: "Gameyfin server",
+  folder: "Local folder",
+  webdav: "WebDAV",
 };
 
 export function SavesView() {
@@ -89,9 +90,12 @@ export function SavesView() {
   const overview = useSaveOverview(scope);
   const all = overview.data ?? [];
   const needle = query.trim().toLowerCase();
-  const rows = byAttention(
-    needle ? all.filter((row) => row.title.toLowerCase().includes(needle)) : all,
-  );
+  const [filter, setFilter] = useState<SaveFilter | null>(null);
+  const matches = needle ? all.filter(row => row.title.toLowerCase().includes(needle)) : all;
+  const counts = attentionSummary(matches);
+  // A successful restore can remove the last item in the selected group.
+  const active = counts.some(group => group.label === filter) ? filter : null;
+  const rows = byAttention(active ? matches.filter(row => saveFilter(row) === active) : matches);
 
   // A set, not one id: one game finishing must not re-enable every other row's buttons.
   const [busy, setBusy] = useState<ReadonlySet<number>>(new Set());
@@ -194,6 +198,7 @@ export function SavesView() {
   }
 
   function chooseScope(next: SaveScope) {
+    setFilter(null);
     setScope(next);
     writeStored(SCOPE_KEY, next);
   }
@@ -237,7 +242,7 @@ export function SavesView() {
               placeholder="Search saves"
               aria-label="Search saves"
               value={query}
-              onChange={(e) => setQuery(e.target.value)}
+              onChange={(e) => { setFilter(null); setQuery(e.target.value); }}
               className="w-44"
             />
             <ScopePicker value={scope} onChange={chooseScope} />
@@ -269,19 +274,23 @@ export function SavesView() {
       />
 
       <div className={`${PANEL_BODY} flex flex-col`}>
-        <p className="mb-3 text-xs text-foreground/60">
-          Your saves are backed up after you play and restored before you start,{" "}
-          {KEPT[settings.data?.saveBackend ?? "server"] ?? KEPT.server}.
-          {scope === "with-saves" && " Games with stored saves are listed too, installed here or not."}
-          {scope === "all" && " Every game in your library is listed, installed here or not."}
-        </p>
-
-        {all.length > 0 && (
-          <p className="mb-4 text-xs font-medium text-foreground/80">
-            {needle
-              ? `${rows.length} of ${all.length} games match "${query.trim()}".`
-              : attentionSummary(all)}
-          </p>
+        {matches.length > 0 && (
+          <div role="group" aria-label="Filter by save status" className="mb-4 flex flex-wrap items-center gap-2">
+            <Button pressed={!active} onClick={() => setFilter(null)}>
+              {matches.length} {needle ? (matches.length === 1 ? "match" : "matches") : (matches.length === 1 ? "game" : "games")}
+            </Button>
+            {counts.map(({ label, count }) => (
+              <Button key={label} pressed={active === label} onClick={() => setFilter(active === label ? null : label)}>
+                <span className={`size-2 rounded-full ${label === "Failed" ? "bg-danger" : label === "Review" ? "bg-warning" : "bg-primary"}`} />
+                {label} <strong className="tabular-nums">{count}</strong>
+              </Button>
+            ))}
+            {settings.data && (
+              <span className="ml-auto text-xs text-foreground/65">
+                {settings.data.saveSyncEnabled ? DESTINATION[settings.data.saveBackend] : "Sync off"}
+              </span>
+            )}
+          </div>
         )}
 
         {notice && (

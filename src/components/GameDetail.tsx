@@ -14,7 +14,8 @@ import { keys } from "@/lib/queries";
 import { formatBytes, formatPlaytime, formatRelative } from "@/lib/format";
 import { useLibraryView, type FacetKey } from "@/state/libraryView";
 import type { LibraryEntry } from "@/types";
-import { PANEL_BODY, titleGradient } from "@/lib/ui";
+import { CoverArt } from "./CoverArt";
+import { PANEL_BODY } from "@/lib/ui";
 import { Button } from "@/components/ui";
 import { useDismissOnEscape } from "@/lib/useDismiss";
 import { usePadScope } from "@/lib/usePadScope";
@@ -154,12 +155,11 @@ function Header({ entry, onClose }: { entry: LibraryEntry; onClose: () => void }
   const navigate = useNavigate();
 
   return (
-    // Without art the band takes the tile's gradient, shorter since there is nothing to show.
     <div
       className={`relative shrink-0 bg-default-200 ${art ? "h-52" : "h-32"}`}
-      style={art ? blurhashBackground(artHash) : { background: titleGradient(entry.game.title) }}
+      style={art ? blurhashBackground(artHash) : undefined}
     >
-      {art && <img src={art} alt="" className="h-full w-full object-cover" />}
+      <CoverArt banner url={art} title={entry.game.title} />
       <div className="absolute inset-0 bg-linear-to-t from-content1 via-content1/70 to-transparent" />
 
       <div className="absolute right-3 top-3 flex gap-1.5">

@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Alert } from "@/components/Alert";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
+import { WaitingQueue } from "@/components/WaitingQueue";
 import { DownloadProvider } from "@/components/DownloadProvider";
 import { FolderActions } from "@/components/FolderActions";
 import { InstallDialog } from "@/components/InstallDialog";
@@ -24,8 +25,8 @@ import { PANEL_BODY } from "@/lib/ui";
 export function DownloadsView() {
   const entries = useEntries();
   const settings = useAppSettings();
-  const queue = (action: string, id?: number, limit?: number) => run(async () => {
-    await backend.changeQueue(action, id, limit);
+  const queue = (action: string, id?: number, limit?: number, anchorId?: number) => run(async () => {
+    await backend.changeQueue(action, id, limit, anchorId);
     await Promise.all([settings.refetch(), entries.refetch()]);
   });
   // Inspecting the download first, so the dialog opens complete.
@@ -56,6 +57,7 @@ export function DownloadsView() {
 
   const waiting = rows.filter(e => e.state.kind === "queued").sort((a,b) =>
     (a.state.kind === "queued" ? a.state.position : 0) - (b.state.kind === "queued" ? b.state.position : 0));
+  const installing = rows.filter(e => e.state.kind === "installing" || e.state.kind === "extracting").length;
   const paused = settings.data?.queuePaused;
   const header = (
     <ViewHeader
@@ -128,10 +130,10 @@ export function DownloadsView() {
   return (
     <>
     {header}
-    <div className={PANEL_BODY}>
+    <div data-download-scroll className={PANEL_BODY}>
       <div className="mb-4 flex flex-wrap items-center gap-3 text-xs text-foreground/70">
         <h3 className="font-semibold text-foreground">{paused ? "Queue paused" : "Download queue"}</h3>
-        <span>{rows.filter(e => e.state.kind === "downloading").length} active · {waiting.length} waiting</span>
+        <span>{rows.filter(e => e.state.kind === "downloading").length} active, {waiting.length} waiting{installing > 0 && `, ${installing} installing`}</span>
         <label className="ml-auto flex items-center gap-2">Simultaneous
           <Select aria-label="Simultaneous downloads" value={settings.data?.parallelDownloads ?? 1}
             onChange={(e) => void queue("limit", undefined, Number(e.target.value))}>
@@ -158,16 +160,9 @@ export function DownloadsView() {
             onRun={(work) => void run(work)}
           />
         ))}
-        {waiting.map(({ game }, index) => (
-          <article key={game.id} className="flex items-center gap-3 rounded-xl border border-default-200 bg-content1 px-4 py-3">
-            <span className="text-xs tabular-nums text-foreground/60">#{index + 1}</span>
-            <h3 className="min-w-0 flex-1 truncate text-sm font-medium">{game.title}</h3>
-            <span className="text-xs text-foreground/60">{formatBytes(game.metadata.fileSize)}</span>
-            <Button size="sm" disabled={!index} aria-label={`Move ${game.title} up`} onClick={() => void queue("up", game.id)}>Up</Button>
-            <Button size="sm" disabled={index === waiting.length-1} aria-label={`Move ${game.title} down`} onClick={() => void queue("down", game.id)}>Down</Button>
-            <Button size="sm" variant="destructive" onClick={() => void queue("remove", game.id)}>Remove</Button>
-          </article>
-        ))}
+        {waiting.length > 0 && (
+          <WaitingQueue entries={waiting} onChange={(action, id, anchor) => void queue(action, id, undefined, anchor)} />
+        )}
       </div>
       <UntrackedFolders folder="downloads" />
 

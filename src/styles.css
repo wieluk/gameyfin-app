@@ -170,3 +170,52 @@ html[data-couch="true"] [data-library-grid][data-card-size="small"] {
 html[data-couch="true"] [data-library-grid][data-card-size="large"] {
   grid-template-columns: repeat(auto-fill, minmax(330px, 1fr));
 }
+
+/* The sidebar and controller font scale both change how much space the toolbar has. */
+.library-panel { container: library / inline-size; }
+.library-options { display: contents; }
+
+@container library (max-width: 62rem) {
+  .library-toolbar { gap: .5rem; }
+  .library-toolbar .sort-caption { display: none; }
+  .library-options { display: none; }
+  .library-toolbar[data-expanded="true"] .library-options {
+    display: flex;
+    flex: 1 0 100%;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: .75rem;
+  }
+  .library-panel .collection-bar, .recent-games { margin-bottom: .75rem; }
+  .recent-games button > span:first-child { height: 3rem; width: 2.25rem; }
+  [data-library-grid] { gap: .875rem; }
+  [data-library-grid][data-card-size="medium"] {
+    grid-template-columns: repeat(auto-fill, minmax(145px, 1fr));
+  }
+}
+
+/* Touch can be a secondary pointer on a handheld with a mouse connected. */
+@media (any-pointer: coarse) {
+  html { --hit-size: 44px; --hit-label: .875rem; }
+  /* Without the words the search box keeps its width on a 1280 px handheld. */
+  .library-toolbar .sort-caption { display: none; }
+  /* The disc stays small over the cover, only the area to tap grows. */
+  [data-favorite] { opacity: 1; margin: -6px; padding: 6px; background-clip: content-box; }
+}
+html[data-couch="true"] { --hit-size: 44px; --hit-label: .75rem; }
+[data-titlebar] { min-height: var(--hit-size, revert-layer); }
+:where(main, [role="dialog"], [role="alertdialog"], nav, [data-titlebar]) :is(
+  button:not([role="switch"]), select, input:not([type="checkbox"],[type="radio"],[type="range"]),
+  [data-queue-grip], a
+) {
+  min-height: var(--hit-size, revert-layer);
+  min-width: var(--hit-size, revert-layer);
+}
+:where(main, [role="dialog"], [role="alertdialog"], nav) :is(button, select, input):where(
+  [class*="text-xs"], [class*="text-[0.6875rem]"]
+) {
+  font-size: var(--hit-label, revert-layer);
+}
+:where(label:has([role="switch"]), label:has(input[type="checkbox"]), label:has(input[type="radio"])) {
+  min-height: var(--hit-size, revert-layer);
+}

@@ -26,7 +26,7 @@ export function Switch({
       aria-checked={checked}
       disabled={disabled}
       onClick={() => void onChange(!checked)}
-      className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors disabled:cursor-not-allowed ${
+      className={`relative inline-flex h-4 w-7 before:absolute before:left-1/2 before:top-1/2 before:size-(--hit-size) before:-translate-1/2 shrink-0 items-center rounded-full transition-colors disabled:cursor-not-allowed ${
         checked ? "bg-primary" : "bg-default-300"
       }`}
       {...aria}

@@ -61,13 +61,30 @@ pub async fn start_download(
     Ok(())
 }
 
-fn reorder(queue: &mut Vec<Job>, id: i64, action: &str) -> Result<(), String> {
+fn reorder(
+    queue: &mut Vec<Job>,
+    id: i64,
+    action: &str,
+    anchor_id: Option<i64>,
+) -> Result<(), String> {
     let Some(i) = queue.iter().position(|j| j.id == id) else {
         return Err("That download has already left the queue.".into());
     };
     match action {
         "up" if i > 0 => queue.swap(i, i - 1),
         "down" if i + 1 < queue.len() => queue.swap(i, i + 1),
+        // An earlier job can start while dragging, so positions on screen may be stale.
+        "before" | "after" => {
+            let anchor = queue
+                .iter()
+                .position(|job| Some(job.id) == anchor_id)
+                .ok_or("The queue changed. Choose a new position.")?;
+            if i != anchor {
+                let job = queue.remove(i);
+                let to = anchor - usize::from(i < anchor) + usize::from(action == "after");
+                queue.insert(to, job);
+            }
+        }
         "remove" => {
             queue.remove(i);
         }
@@ -84,10 +101,15 @@ pub async fn change_queue(
     action: String,
     game_id: Option<i64>,
     limit: Option<usize>,
+    anchor_id: Option<i64>,
 ) -> CommandResult<()> {
     let _account = state.account.read().await;
     let library = state.library();
-    if game_id.is_some_and(|id| library.is_busy(id)) {
+    if [game_id, anchor_id]
+        .into_iter()
+        .flatten()
+        .any(|id| library.is_busy(id))
+    {
         return Err(CommandError::msg("That download has already started."));
     }
     let mut resume = Vec::new();
@@ -119,7 +141,12 @@ pub async fn change_queue(
                         enqueue(&mut s.queue, job);
                     }
                 }
-                action => reorder(&mut s.queue, game_id.ok_or("Choose a game.")?, action)?,
+                action => reorder(
+                    &mut s.queue,
+                    game_id.ok_or("Choose a game.")?,
+                    action,
+                    anchor_id,
+                )?,
             }
             Ok(())
         })
@@ -195,6 +222,27 @@ pub async fn run(app: AppHandle) {
 mod tests {
     use super::*;
     #[test]
+    fn drag_moves_relative_to_a_waiting_game_even_if_the_head_started() {
+        let mut jobs: Vec<_> = (1..=5)
+            .map(|id| Job {
+                id,
+                title: id.to_string(),
+                root: Some(format!("/{id}")),
+            })
+            .collect();
+        jobs.remove(0);
+        let ids = |jobs: &[Job]| jobs.iter().map(|j| j.id).collect::<Vec<_>>();
+        reorder(&mut jobs, 5, "before", Some(2)).unwrap();
+        assert_eq!(ids(&jobs), [5, 2, 3, 4]);
+        reorder(&mut jobs, 5, "after", Some(4)).unwrap();
+        assert_eq!(ids(&jobs), [2, 3, 4, 5]);
+        assert_eq!(jobs[3].root.as_deref(), Some("/5"));
+        assert!(reorder(&mut jobs, 2, "after", Some(1)).is_err());
+        assert!(reorder(&mut jobs, 1, "before", Some(2)).is_err());
+        assert_eq!(ids(&jobs), [2, 3, 4, 5]);
+    }
+
+    #[test]
     fn reorder_and_remove_keep_the_chosen_destinations() {
         let mut jobs = vec![];
         for id in [1, 2, 1, 3] {
@@ -208,11 +256,11 @@ mod tests {
             );
         }
         assert_eq!(jobs.len(), 3);
-        reorder(&mut jobs, 2, "up").unwrap();
-        reorder(&mut jobs, 1, "down").unwrap();
-        reorder(&mut jobs, 3, "remove").unwrap();
+        reorder(&mut jobs, 2, "up", None).unwrap();
+        reorder(&mut jobs, 1, "down", None).unwrap();
+        reorder(&mut jobs, 3, "remove", None).unwrap();
         assert_eq!(jobs[0].root.as_deref(), Some("/2"));
         assert_eq!(jobs[1].id, 1);
-        assert!(reorder(&mut jobs, 3, "remove").is_err());
+        assert!(reorder(&mut jobs, 3, "remove", None).is_err());
     }
 }

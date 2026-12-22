@@ -74,8 +74,8 @@ export const backend = {
   collectionGames: (id: number) => invoke<number[]>("collection_games", { id }),
   editCollection: (action: "create" | "membership" | "favorite", gameId: number, present: boolean, id?: number, name?: string) =>
     invoke<void>("edit_collection", { action, gameId, present, id: id ?? null, name: name ?? null }),
-  changeQueue: (action: string, gameId?: number, limit?: number) =>
-    invoke<void>("change_queue", { action, gameId: gameId ?? null, limit: limit ?? null }),
+  changeQueue: (action: string, gameId?: number, limit?: number, anchorId?: number) =>
+    invoke<void>("change_queue", { action, gameId: gameId ?? null, limit: limit ?? null, anchorId: anchorId ?? null }),
   listLibraries: () => invoke<Library[]>("list_libraries"),
   listEntries: () => invoke<LibraryEntry[]>("list_entries"),
   /** `root` must be one of the configured games folders; omitted means the default. */

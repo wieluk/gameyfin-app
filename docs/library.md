@@ -4,12 +4,14 @@
 
 The **Library** page shows every game on your server.
 
-- **Search** by title, and pick a single library if your server has several.
-- **Filters**: genre, series, developer, publisher, theme, feature, perspective, keyword,
+- **Search** by title.
+- **Filters** opens a row with more ways to narrow the list, and its number says how many are
+  on: genre, series, developer, publisher, theme, feature, perspective, keyword,
   platform and rating. Series needs Gameyfin 2.8 or newer. Tags on a game's page are
   clickable and filter by that value.
 - **Sort** by title, last played, playtime or size.
-- **Cover size**: small, medium or large.
+- **Library**, **Installed only** and **cover size** (small, medium or large) sit in the same
+  bar. In a small window they move behind **Filters**.
 
 Click a game for its details: description, playtime, release, developer, photos and
 trailers. A note your server's admin added to the game, often how to install it, shows above
@@ -18,7 +20,8 @@ the description.
 ### Favorites, collections and recent games
 
 **Continue playing** starts one of the last four games played on this PC that are ready
-to launch. To see the full history, sort the library by **Last played**.
+to launch. Select its heading to fold it away. To see the full history, sort the library by
+**Last played**.
 
 Select the heart on a cover to mark a favorite. Open the game and choose **Collections**
 to add it to a list or create one. Use **Favorites** or the collection menu to filter
@@ -33,10 +36,10 @@ server lists are read-only and favorites stay on this PC.
 Press **Download** on a game. With more than one games folder, you choose where it goes and
 see the free space on each.
 
-The queue remembers waiting games and their destinations after you quit. Use **Up**,
-**Down** and **Remove** to change the queue. **Simultaneous** allows one to four active
-downloads. **Pause all** pauses transfers and holds the queue. **Resume all** also resumes
-individually paused downloads. The speed limit applies to each transfer.
+The queue remembers waiting games and their destinations after you quit. Drag a game by its
+handle to change its place, or use **Up**, **Down** and **Remove**. **Simultaneous** allows one
+to four active downloads. **Pause all** pauses transfers and holds the queue. **Resume all**
+also resumes individually paused downloads. The speed limit applies to each transfer.
 
 - Zip and tar downloads are unpacked while they arrive, so a game needs only its own size in
   free space. 7z, rar, disc images and other archives are unpacked as soon as the download

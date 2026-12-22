@@ -26,7 +26,7 @@ export const FACET_LABELS: Record<FacetKey, string> = {
   platform: "All platforms",
 };
 
-/** Every filter, in the order the Advanced search row shows them. */
+/** Every filter, in the order the Filters row shows them. */
 export const FACET_KEYS = Object.keys(FACET_VALUES) as FacetKey[];
 
 /** Whether a game passes every facet, optionally ignoring one so its own list stays full. */

@@ -198,101 +198,108 @@ export function LibraryView() {
     [entries.data, offline],
   );
 
-  // Shown on the Advanced button, so a closed row never narrows the list unannounced.
+  // Shown on the Filters button, so a closed row never narrows the list unannounced.
   const activeFacets =
     Object.values(facets).filter(Boolean).length + (minRating === null ? 0 : 1);
+  const filterCount = activeFacets + Number(installedOnly) + Number(libraryId !== null);
   const filtered =
     search.trim() !== "" || libraryId !== null || installedOnly || activeFacets > 0;
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
+    <div className="library-panel flex min-h-0 flex-1 flex-col">
       {/* Without it a failed list reads as an empty library. */}
       <ViewHeader help="library" error={entries.error ? messageOf(entries.error) : null}>
-        <TextInput
-          icon="search"
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-          placeholder="Search your library"
-          // Wraps to a row of its own before it gets too narrow to type in.
-          className="min-w-48! max-w-md flex-1"
-        />
+        <div className="library-toolbar flex w-full flex-wrap items-center gap-3" data-expanded={advanced}>
+          <TextInput
+            icon="search"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Search your library"
+            className="flex-1"
+          />
 
-        <Select
-          aria-label="Library"
-          value={libraryId ?? ""}
-          onChange={(e) => setLibraryId(e.target.value === "" ? null : Number(e.target.value))}
-        >
-          <option value="">All libraries</option>
-          {(libraries.data ?? []).map((l) => (
-            <option key={l.id} value={l.id}>{l.name}</option>
-          ))}
-        </Select>
-
-        <Switch label="Installed only" checked={installedOnly} onChange={setInstalledOnly} />
-
-        <Button
-          onClick={toggleAdvanced}
-          // Lit while any of its filters apply; whether the row is open is aria-expanded's to say.
-          pressed={advanced || activeFacets > 0}
-          aria-pressed={undefined}
-          aria-expanded={advanced}
-          title="More ways to narrow the list"
-        >
-          Advanced
-          {activeFacets > 0 && <span className="tabular-nums">({activeFacets})</span>}
-        </Button>
-
-        {/* Always there, so its place never shifts; greyed out while nothing is narrowed. */}
-        <IconButton
-          icon="reset"
-          label="Reset filters"
-          bordered
-          onClick={() => {resetFilters(); setFilter("");}}
-          disabled={!filtered && !filter}
-        />
-
-        <CardSizes value={cardSize} onChange={setCardSize} />
-
-        {/* A pill rather than another boxed select, so ordering does not read as a filter. */}
-        <div
-          role="group"
-          aria-label="Sort"
-          className="flex shrink-0 items-center rounded-full border border-default-200 text-xs text-foreground/50"
-        >
-          <Icon name="sort" className="ml-3 h-3.5 w-3.5 shrink-0" />
-          <span className="pl-1.5">Sort</span>
-          <select
-            value={sort}
-            onChange={(e) => setSort(e.target.value as SortKey)}
-            aria-label="Sort by"
-            className="cursor-pointer appearance-none bg-transparent py-1.5 pl-1.5 pr-2.5 text-xs font-medium text-foreground outline-hidden focus-visible:underline"
+          <Button
+            onClick={toggleAdvanced}
+            // Lit while any of its filters apply; whether the row is open is aria-expanded's to say.
+            pressed={advanced || filterCount > 0}
+            aria-pressed={undefined}
+            aria-expanded={advanced}
+            title="Filter games and change the library view"
+            icon="filter"
           >
-            {SORT_KEYS.map((key) => (
-              <option key={key} value={key}>
-                {SORT_LABELS[key]}
-              </option>
-            ))}
-          </select>
-          <button
-            type="button"
-            onClick={toggleDirection}
-            title="Reverse the order"
-            className="flex items-center gap-1 self-stretch rounded-r-full border-l border-default-200 pl-2 pr-3 font-medium text-foreground/70 transition-colors hover:bg-default-100"
+            Filters
+            {filterCount > 0 && <span className="tabular-nums">({filterCount})</span>}
+          </Button>
+
+          {/* Always there, so its place never shifts; greyed out while nothing is narrowed. */}
+          <IconButton
+            icon="reset"
+            label="Reset filters"
+            bordered
+            onClick={() => {resetFilters(); setFilter("");}}
+            disabled={!filtered && !filter}
+          />
+
+          {/* A pill rather than another boxed select, so ordering does not read as a filter. */}
+          <div
+            role="group"
+            aria-label="Sort"
+            className="flex shrink-0 items-center rounded-full border border-default-200 text-xs text-foreground/50"
           >
-            <Icon
-              name="chevron"
-              className={`h-3.5 w-3.5 transition-transform ${
-                direction === "asc" ? "-rotate-90" : "rotate-90"
-              }`}
-            />
-            {/* Spelled out, since "ascending" means something different for a title and a date. */}
-            <span className="whitespace-nowrap">{directionLabel(sort, direction)}</span>
-          </button>
+            <Icon name="sort" className="ml-3 h-3.5 w-3.5 shrink-0" />
+            <span className="sort-caption pl-1.5">Sort</span>
+            <select
+              value={sort}
+              onChange={(e) => setSort(e.target.value as SortKey)}
+              aria-label="Sort by"
+              className="cursor-pointer appearance-none bg-transparent py-1.5 pl-1.5 pr-2.5 text-xs font-medium text-foreground outline-hidden focus-visible:underline"
+            >
+              {SORT_KEYS.map((key) => (
+                <option key={key} value={key}>
+                  {SORT_LABELS[key]}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              onClick={toggleDirection}
+              title={`Reverse the order (${directionLabel(sort, direction)})`}
+              aria-label={`Reverse the order (${directionLabel(sort, direction)})`}
+              className="flex items-center gap-1 self-stretch rounded-r-full border-l border-default-200 pl-2 pr-3 font-medium text-foreground/70 transition-colors hover:bg-default-100"
+            >
+              <Icon
+                name="chevron"
+                className={`h-3.5 w-3.5 transition-transform ${
+                  direction === "asc" ? "-rotate-90" : "rotate-90"
+                }`}
+              />
+              {/* Spelled out, since "ascending" means something different for a title and a date. */}
+              <span className="sort-caption whitespace-nowrap">{directionLabel(sort, direction)}</span>
+            </button>
+          </div>
+          <div className="library-options">
+            <Select
+              aria-label="Library"
+              active={libraryId !== null}
+              className="max-w-40"
+              value={libraryId ?? ""}
+              onChange={(e) => setLibraryId(e.target.value === "" ? null : Number(e.target.value))}
+            >
+              <option value="">All libraries</option>
+              {(libraries.data ?? []).map((l) => (
+                <option key={l.id} value={l.id}>{l.name}</option>
+              ))}
+            </Select>
+
+            <Switch label="Installed only" checked={installedOnly} onChange={setInstalledOnly} />
+
+            <CardSizes value={cardSize} onChange={setCardSize} />
+          </div>
         </div>
       </ViewHeader>
 
       {advanced && (
-        <div className="flex shrink-0 flex-wrap items-center gap-2 border-b-2 border-default-200 bg-content1/40 px-6 py-3 dark:border-default-200/60">
+        <div className="flex max-h-[28vh] shrink-0 flex-wrap items-center gap-2 overflow-y-auto border-b-2 border-default-200 bg-content1/40 px-6 py-3 dark:border-default-200/60">
           {FACET_KEYS.map((key) => (
             <Facet
               key={key}
@@ -321,7 +328,7 @@ export function LibraryView() {
 
       <div className={PANEL_BODY}>
         {!filtered && !filter && <ContinuePlaying entries={visible} onPlay={onPrimaryAction} />}
-        <div className="mb-4 flex flex-wrap items-center gap-2">
+        <div className="collection-bar mb-4 flex flex-wrap items-center gap-2">
           <Button pressed={!filter} onClick={() => setFilter("")}>All games</Button>
           <Button icon="heart" iconFilled={filter === "favorites"} pressed={filter === "favorites"}
             onClick={() => setFilter(filter === "favorites" ? "" : "favorites")}>Favorites</Button>

@@ -49,6 +49,7 @@ export function Sidebar({
           key={item.to}
           to={item.to}
           end={item.to === "/"}
+          aria-label={collapsed ? item.label : undefined}
           title={collapsed ? item.label : undefined}
           className={({ isActive }) =>
             `flex items-center gap-3 rounded-lg px-3 py-2 text-sm transition-colors ${
@@ -72,7 +73,7 @@ export function Sidebar({
             <>
               <span className="flex-1 truncate">{item.label}</span>
               {item.badge ? (
-                <span className="rounded-full bg-primary px-1.5 py-0.5 text-[0.625rem] font-semibold text-primary-foreground">
+                <span className="rounded-full bg-primary px-1.5 text-[0.625rem]/5 font-semibold text-primary-foreground">
                   {item.badge}
                 </span>
               ) : null}
