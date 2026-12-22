@@ -420,6 +420,8 @@ pub fn shortcut_files(home: &Path) -> Vec<PathBuf> {
 
 fn shortcut_files_in(roots: Vec<PathBuf>) -> Vec<PathBuf> {
     let mut found = Vec::new();
+    // Steam links its own folders to each other, so the same account turns up more than once.
+    let mut seen = Vec::new();
     for root in roots {
         let userdata = root.join("userdata");
         let Ok(accounts) = std::fs::read_dir(&userdata) else {
@@ -431,7 +433,12 @@ fn shortcut_files_in(roots: Vec<PathBuf>) -> Vec<PathBuf> {
                 continue;
             }
             let config = account.path().join("config");
-            if config.is_dir() {
+            if !config.is_dir() {
+                continue;
+            }
+            let real = config.canonicalize().unwrap_or_else(|_| config.clone());
+            if !seen.contains(&real) {
+                seen.push(real);
                 found.push(config.join("shortcuts.vdf"));
             }
         }
@@ -537,15 +544,14 @@ pub fn remove_artwork(grid: &Path, app_id: u32) {
     }
 }
 
-/// Read a `shortcuts.vdf`, treating a missing or unreadable file as an empty document
-/// (it can be locked while Steam runs; failing here should not fail an install).
-pub fn read_document(path: &Path) -> Value {
+/// Reads a `shortcuts.vdf`, empty when there is none yet. Any other failure is an error: writing
+/// back over a file that could not be read would erase every shortcut in it.
+pub fn read_document(path: &Path) -> std::io::Result<Value> {
     match std::fs::read(path) {
-        Ok(bytes) => parse(&bytes).unwrap_or_else(|e| {
-            tracing::warn!(?path, "could not parse Steam's shortcuts file: {e}");
-            Value::Map(Vec::new())
-        }),
-        Err(_) => Value::Map(Vec::new()),
+        Ok(bytes) => parse(&bytes)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Value::Map(Vec::new())),
+        Err(e) => Err(e),
     }
 }
 
@@ -826,7 +832,7 @@ mod tests {
             names(&parse(&std::fs::read(&backup).unwrap()).unwrap()).len(),
             1
         );
-        assert_eq!(names(&read_document(&path)).len(), 2);
+        assert_eq!(names(&read_document(&path).unwrap()).len(), 2);
         assert!(!path.with_extension("vdf.gameyfin-tmp").exists());
 
         std::fs::remove_dir_all(&dir).unwrap();
@@ -834,9 +840,38 @@ mod tests {
 
     #[test]
     fn a_missing_file_reads_as_an_empty_document() {
-        let document = read_document(Path::new("/definitely/not/here/shortcuts.vdf"));
+        let document = read_document(Path::new("/definitely/not/here/shortcuts.vdf")).unwrap();
         assert_eq!(document, Value::Map(Vec::new()));
         assert!(names(&document).is_empty());
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_an_error_rather_than_empty() {
+        let dir = std::env::temp_dir().join(format!("gameyfin-vdf-bad-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("shortcuts.vdf");
+        // A type this parser does not know, which Steam may add at any time.
+        std::fs::write(&path, b"\x00shortcuts\x00\x63odd\x00\x08\x08").unwrap();
+        assert!(read_document(&path).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_account_reached_through_steams_own_links_counts_once() {
+        let home = std::env::temp_dir().join(format!("gameyfin-links-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let real = home.join(".local/share/Steam");
+        std::fs::create_dir_all(real.join("userdata/1234/config")).unwrap();
+        std::fs::create_dir_all(home.join(".steam")).unwrap();
+        for link in ["steam", "root"] {
+            std::os::unix::fs::symlink(&real, home.join(".steam").join(link)).unwrap();
+        }
+        assert_eq!(
+            shortcut_files(&home),
+            [real.join("userdata/1234/config/shortcuts.vdf")]
+        );
+        std::fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]

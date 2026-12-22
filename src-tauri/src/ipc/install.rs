@@ -450,9 +450,17 @@ async fn move_into_place(
         .await
         .context(format!("could not create {}", parent.display()))?;
     let _ = tokio::fs::remove_dir_all(&incoming).await;
+    // An interrupted run may have left the old install aside; it goes back before anything else.
+    if outgoing.exists() && !install_dir.exists() {
+        let _ = tokio::fs::rename(&outgoing, install_dir).await;
+    }
+    if install_dir.exists() {
+        let _ = tokio::fs::remove_dir_all(&outgoing).await;
+    }
 
     // A rename is instant on one filesystem; Downloads may be on another, which needs a copy.
-    if tokio::fs::rename(source, &incoming).await.is_err() {
+    let copied = tokio::fs::rename(source, &incoming).await.is_err();
+    if copied {
         let measured = source.to_path_buf();
         let total = tokio::task::spawn_blocking(move || {
             gameyfin_core::extract::directory_size(&measured).unwrap_or(0)
@@ -467,19 +475,22 @@ async fn move_into_place(
             let _ = tokio::fs::remove_dir_all(&incoming).await;
             return Err(e);
         }
+    }
+    if let Err(e) = swap_in(&incoming, install_dir, &outgoing).await {
+        // The unpacked files go back where they were, so trying again finds them.
+        if copied {
+            let _ = tokio::fs::remove_dir_all(&incoming).await;
+        } else if let Err(e) = tokio::fs::rename(&incoming, source).await {
+            tracing::error!(
+                game_id,
+                ?incoming,
+                "could not put the unpacked files back: {e}"
+            );
+        }
+        return Err(e);
+    }
+    if copied {
         let _ = tokio::fs::remove_dir_all(source).await;
-    }
-    let replacing = install_dir.exists();
-    if replacing {
-        tokio::fs::rename(install_dir, &outgoing)
-            .await
-            .context("could not set the old install aside")?;
-    }
-    tokio::fs::rename(&incoming, install_dir)
-        .await
-        .context("could not put the files in place")?;
-    if replacing {
-        let _ = tokio::fs::remove_dir_all(&outgoing).await;
     }
 
     if let Some(download_dir) = source.parent() {
@@ -498,6 +509,40 @@ async fn move_into_place(
     discard_download_if_asked(app, game_id, install_dir, delete_download).await;
     notify_state(app, game_id);
     Ok(())
+}
+
+/// Puts `incoming` where `install_dir` is, or leaves the old install as it was.
+async fn swap_in(incoming: &Path, install_dir: &Path, outgoing: &Path) -> CommandResult<()> {
+    let replacing = install_dir.exists();
+    if replacing {
+        rename_when_free(install_dir, outgoing)
+            .await
+            .context("could not replace the old install, which something still uses")?;
+    }
+    if let Err(e) = rename_when_free(incoming, install_dir).await {
+        if replacing {
+            if let Err(e) = tokio::fs::rename(outgoing, install_dir).await {
+                tracing::error!(?outgoing, "could not put the old install back: {e}");
+            }
+        }
+        return Err(e).context("could not put the files in place");
+    }
+    if replacing {
+        let _ = tokio::fs::remove_dir_all(outgoing).await;
+    }
+    Ok(())
+}
+
+/// Windows refuses to rename a folder while a virus scanner still reads what was just written.
+async fn rename_when_free(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut tries = if cfg!(windows) { 6 } else { 1 };
+    loop {
+        match tokio::fs::rename(from, to).await {
+            Err(e) if tries > 1 && e.kind() == std::io::ErrorKind::PermissionDenied => tries -= 1,
+            other => return other,
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
 }
 
 /// Moves everything in `from` into `to`, replacing what is already there, then removes `from`.
@@ -519,7 +564,7 @@ fn merge_into(from: &Path, to: &Path) -> std::io::Result<()> {
                 copy_tree(&entry.path(), &target)?;
                 std::fs::remove_dir_all(entry.path())?;
             } else {
-                std::fs::copy(entry.path(), &target)?;
+                copy_file(&entry.path(), &target)?;
                 std::fs::remove_file(entry.path())?;
             }
         }
@@ -535,10 +580,20 @@ fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
         if entry.file_type()?.is_dir() {
             copy_tree(&entry.path(), &target)?;
         } else {
-            std::fs::copy(entry.path(), &target)?;
+            copy_file(&entry.path(), &target)?;
         }
     }
     Ok(())
+}
+
+/// Copies a file, or a link as a link: one to a folder cannot be copied as a file.
+fn copy_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    if from.is_symlink() {
+        let _ = std::fs::remove_file(to);
+        return std::os::unix::fs::symlink(std::fs::read_link(from)?, to);
+    }
+    std::fs::copy(from, to).map(|_| ())
 }
 
 /// Puts a native program in place and marks it runnable.
@@ -1180,7 +1235,7 @@ async fn execute_installer(
     let started = std::time::Instant::now();
     let mut run = if elevated {
         // Started by the shell, so nothing to capture and no limit to apply.
-        gameyfin_core::run_elevated(&command).await
+        gameyfin_core::run_elevated(&command, &stopper).await
     } else {
         gameyfin_core::run_capturing_stoppable(&command, address_space, &stopper).await
     };
@@ -1194,7 +1249,7 @@ async fn execute_installer(
             ?program,
             "the installer needs administrator rights"
         );
-        run = gameyfin_core::run_elevated(&command).await;
+        run = gameyfin_core::run_elevated(&command, &stopper).await;
         asked = true;
     }
     if let Some(guard) = unarc_guard {
@@ -1217,7 +1272,7 @@ async fn execute_installer(
             || gameyfin_core::diagnose::lacks_32bit_gl(&run.stdout)
     });
     let failure = match &run {
-        Ok(run) if run.success() => None,
+        Ok(run) if run.success() || only_wants_a_restart(program, run.status) => None,
         Ok(run) => {
             tracing::debug!(game_id, stderr = %run.stderr, stdout = %run.stdout, "installer output");
             let tail = run.diagnostic_tail(12);
@@ -1279,7 +1334,10 @@ async fn execute_installer(
         adopt_install(&state, game_id, install_dir).await;
         return Ok(output);
     }
-    if kind == gameyfin_core::InstallerKind::Unknown && elapsed >= Duration::from_secs(3) {
+    if kind == gameyfin_core::InstallerKind::Unknown
+        && !gameyfin_core::is_msi(program)
+        && elapsed >= Duration::from_secs(3)
+    {
         // No known toolkit, a clean exit, and a real run: this was the game itself.
         tracing::info!(
             game_id,
@@ -1297,6 +1355,16 @@ async fn execute_installer(
          If you chose a different location, use \"I installed it myself\"."
             .to_string(),
     ))
+}
+
+/// `msiexec` reports an install that wants a restart (3010) or began one (1641) as an error.
+/// Linux keeps only the low byte of either.
+fn only_wants_a_restart(program: &Path, status: Option<i32>) -> bool {
+    const RESTART: [i32; 2] = [3010, 1641];
+    gameyfin_core::is_msi(program)
+        && status.is_some_and(|code| {
+            RESTART.contains(&code) || (!cfg!(windows) && RESTART.map(|r| r & 0xFF).contains(&code))
+        })
 }
 
 async fn remember_for_elevation(state: &AppState, game_id: i64, program: &Path) {
@@ -1780,7 +1848,7 @@ pub async fn uninstall_game(
                 }
             }
         }
-        tokio::fs::remove_dir_all(&dir)
+        remove_game_folder(&dir)
             .await
             .context(format!("could not remove {}", dir.display()))?;
     }
@@ -1815,6 +1883,27 @@ pub async fn uninstall_game(
     prefix_removed
 }
 
+/// Removes a folder its uninstaller may already have removed, or still hold a file open in.
+async fn remove_game_folder(dir: &Path) -> std::io::Result<()> {
+    let mut tries = if cfg!(windows) { 10 } else { 1 };
+    loop {
+        match tokio::fs::remove_dir_all(dir).await {
+            Err(_) if !dir.exists() => return Ok(()),
+            Err(_) if tries > 1 => tries -= 1,
+            other => return other,
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// NSIS uninstallers copy themselves to the temp folder and return at once, unless told where
+/// the game is. They then run to the end, which matters before the files are removed.
+fn wait_for_nsis(uninstaller: &Path) -> Option<String> {
+    let kind = gameyfin_core::identify(uninstaller).ok()?;
+    let dir = uninstaller.parent()?;
+    (kind == gameyfin_core::InstallerKind::Nsis).then(|| format!("_?={}", dir.display()))
+}
+
 async fn run_uninstaller_program(
     state: &AppState,
     game_id: i64,
@@ -1831,14 +1920,18 @@ async fn run_uninstaller_program(
         super::launch::apply_game_runtime(state, game_id, &runtime, &mut config).await;
         config
     } else {
-        gameyfin_core::LaunchConfig::native(uninstaller)
+        let mut config = gameyfin_core::LaunchConfig::native(uninstaller);
+        if cfg!(windows) {
+            config.arguments.extend(wait_for_nsis(uninstaller));
+        }
+        config
     };
     let command = gameyfin_core::resolve_command(&config)
         .context("could not build the uninstaller command")?;
     let run = match gameyfin_core::run_capturing(&command).await {
         // The user already asked to uninstall, and Windows still shows its own consent dialog.
         Err(gameyfin_core::CoreError::ElevationRequired { .. }) => {
-            gameyfin_core::run_elevated(&command).await
+            gameyfin_core::run_elevated(&command, &gameyfin_core::Stopper::new()).await
         }
         other => other,
     }
@@ -1905,6 +1998,55 @@ mod tests {
         assert_ne!(scan_folder_state(&dir), before);
         assert_eq!(scan_folder_state(&dir.join("missing")), None);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failed_swap_leaves_the_old_install_alone() {
+        let root = std::env::temp_dir().join(format!("gameyfin-swap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (incoming, game, aside) = (root.join("new"), root.join("game"), root.join("old"));
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::write(game.join("save.dat"), b"old").unwrap();
+
+        // Nothing to move in, so the second rename fails after the first succeeded.
+        assert!(swap_in(&incoming, &game, &aside).await.is_err());
+        assert_eq!(std::fs::read(game.join("save.dat")).unwrap(), b"old");
+        assert!(!aside.exists());
+
+        std::fs::create_dir_all(&incoming).unwrap();
+        std::fs::write(incoming.join("game.bin"), b"new").unwrap();
+        swap_in(&incoming, &game, &aside).await.unwrap();
+        assert!(game.join("game.bin").is_file() && !game.join("save.dat").exists());
+        assert!(!aside.exists() && !incoming.exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_folder_the_uninstaller_already_removed_is_no_error() {
+        let gone = std::env::temp_dir().join(format!("gameyfin-gone-{}", std::process::id()));
+        assert!(remove_game_folder(&gone).await.is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_copied_game_keeps_its_links() {
+        let root = std::env::temp_dir().join(format!("gameyfin-copy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("from/lib64")).unwrap();
+        std::fs::write(root.join("from/lib64/a.so"), b"library").unwrap();
+        std::os::unix::fs::symlink("lib64", root.join("from/lib")).unwrap();
+
+        copy_tree(&root.join("from"), &root.join("to")).unwrap();
+        assert!(root.join("to/lib").is_symlink());
+        assert_eq!(std::fs::read(root.join("to/lib/a.so")).unwrap(), b"library");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_package_that_wants_a_restart_was_installed() {
+        assert!(only_wants_a_restart(Path::new("Game.msi"), Some(3010)));
+        assert!(!only_wants_a_restart(Path::new("Game.msi"), Some(1602)));
+        assert!(!only_wants_a_restart(Path::new("setup.exe"), Some(3010)));
     }
 
     #[test]

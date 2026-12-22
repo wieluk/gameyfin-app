@@ -430,11 +430,29 @@ fn normalize(value: &str) -> String {
         .collect()
 }
 
-/// Whether a file starts with the `MZ` signature, checked up front so a non-PE file gets an
+/// What every compound file starts with, Windows Installer packages among them.
+const COMPOUND_FILE: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+
+/// Whether a file is a Windows Installer package by its name and its first bytes.
+pub fn is_msi_package(path: &std::path::Path) -> bool {
+    use std::io::Read;
+
+    let mut signature = [0u8; 8];
+    crate::launch::is_msi(path)
+        && std::fs::File::open(path)
+            .and_then(|mut file| file.read_exact(&mut signature))
+            .is_ok()
+        && signature == COMPOUND_FILE
+}
+
+/// Whether a file starts with the `MZ` signature or is an installer package, checked up front so a non-PE file gets an
 /// actionable message instead of Wine's buried `Bad format`. Shallow: not a PE validation.
 pub fn looks_like_windows_program(path: &std::path::Path) -> bool {
     use std::io::Read;
 
+    if is_msi_package(path) {
+        return true;
+    }
     let Ok(mut file) = std::fs::File::open(path) else {
         return false;
     };

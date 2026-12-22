@@ -24,6 +24,12 @@ const GAME_RELEASE_AFTER: Duration = Duration::from_secs(60);
 /// Games running now. While any is, a window in the background is let go.
 static GAMES_RUNNING: AtomicUsize = AtomicUsize::new(0);
 
+/// Games running or still uploading their saves, which quitting would cut short.
+static PLAY_SESSIONS: std::sync::Mutex<Vec<i64>> = std::sync::Mutex::new(Vec::new());
+
+/// Asked to quit during a game, so it happens once the game is over.
+static QUIT_AFTER_GAME: AtomicBool = AtomicBool::new(false);
+
 /// Bumped on every hide and show, so a release timer can tell the window has moved on.
 static VISIBILITY: AtomicU64 = AtomicU64::new(0);
 
@@ -158,7 +164,7 @@ fn build(app: &AppHandle) -> tauri::Result<()> {
             "library" => reveal(app, Some("/")),
             "downloads" => reveal(app, Some("/downloads")),
             "settings" => reveal(app, Some("/settings")),
-            "quit" => quit_now(app),
+            "quit" => self::quit(app),
             other => tracing::debug!("unhandled tray menu item {other}"),
         })
         .on_tray_icon_event(|tray, event| {
@@ -185,6 +191,8 @@ pub fn reveal(app: &AppHandle, route: Option<&str>) {
 /// [`reveal`] with the launcher's activation token, which Wayland needs to raise the window.
 pub fn reveal_activated(app: &AppHandle, route: Option<&str>, token: Option<String>) {
     VISIBILITY.fetch_add(1, Ordering::SeqCst);
+    // Someone who opens the window again wants it to stay.
+    QUIT_AFTER_GAME.store(false, Ordering::SeqCst);
     let (app, route) = (app.clone(), route.map(str::to_string));
     // Off the main thread: rebuilding a released window waits on the event loop.
     tauri::async_runtime::spawn(async move {
@@ -263,6 +271,47 @@ pub fn game_started(app: &AppHandle) {
 
 pub fn game_ended() {
     GAMES_RUNNING.fetch_sub(1, Ordering::SeqCst);
+}
+
+/// Held from a game's start until its saves are uploaded. A quit asked for meanwhile waits.
+pub struct PlaySession {
+    app: AppHandle,
+    game_id: i64,
+}
+
+impl PlaySession {
+    pub fn begin(app: &AppHandle, game_id: i64) -> Self {
+        crate::state::lock(&PLAY_SESSIONS).push(game_id);
+        Self {
+            app: app.clone(),
+            game_id,
+        }
+    }
+}
+
+impl Drop for PlaySession {
+    fn drop(&mut self) {
+        let last = {
+            let mut sessions = crate::state::lock(&PLAY_SESSIONS);
+            sessions.retain(|id| *id != self.game_id);
+            sessions.is_empty()
+        };
+        if last && quits_after_game() {
+            quit_now(&self.app);
+        }
+    }
+}
+
+pub fn is_game_running() -> bool {
+    !play_sessions().is_empty()
+}
+
+fn play_sessions() -> Vec<i64> {
+    crate::state::lock(&PLAY_SESSIONS).clone()
+}
+
+pub fn quits_after_game() -> bool {
+    QUIT_AFTER_GAME.load(Ordering::SeqCst)
 }
 
 /// The main window again, after [`hide`] let it go, wired up as at startup.
@@ -380,6 +429,43 @@ fn toggle(app: &AppHandle) {
     }
 }
 
+/// Quits, or during a game hides until it is over: its saves are only uploaded then. Asking
+/// a second time quits at once.
+pub fn quit(app: &AppHandle) {
+    if !is_game_running() {
+        return quit_now(app);
+    }
+    if QUIT_AFTER_GAME.swap(true, Ordering::SeqCst) {
+        // The uploads this skips are retried on the next start.
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            app.state::<AppState>()
+                .leave_uploads_for_later(play_sessions())
+                .await;
+            quit_now(&app);
+        });
+        return;
+    }
+    tracing::info!("a game is running; quitting once it is over");
+    hide(app);
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let again = if has_tray() {
+            " Quit again from the tray to close it now."
+        } else {
+            ""
+        };
+        let note = crate::notify::Note {
+            category: crate::notify::Category::Action,
+            title: "Gameyfin is still running".into(),
+            body: format!("It closes once your game is over and its saves are uploaded.{again}"),
+            route: None,
+            game_id: None,
+        };
+        crate::notify::send(&app, note).await;
+    });
+}
+
 pub fn quit_now(app: &AppHandle) {
     tracing::info!("quitting");
     QUITTING.store(true, Ordering::SeqCst);
@@ -392,13 +478,11 @@ pub async fn intercept_close(app: &AppHandle) -> bool {
         return false;
     }
     // With no tray to restore from, hiding would leave a process the user cannot reach.
-    if !has_tray() {
-        QUITTING.store(true, Ordering::SeqCst);
-        return false;
-    }
-
-    let settings = app.state::<AppState>().settings();
-    if !settings.close_to_tray {
+    if !has_tray() || !app.state::<AppState>().settings().close_to_tray {
+        if is_game_running() {
+            quit(app);
+            return true;
+        }
         QUITTING.store(true, Ordering::SeqCst);
         return false;
     }

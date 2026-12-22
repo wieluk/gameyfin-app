@@ -66,3 +66,10 @@ Because the game id is in the folder name, Gameyfin can find your games again af
 reinstall. Use **Rescan folders** in Installed or Downloads.
 
 You can add more games folders, for example on a second drive, in **Settings, Library**.
+
+The Flatpak reaches your home folder and drives under `/mnt`, `/media` and `/run/media`. For a
+folder anywhere else, allow it first and restart Gameyfin:
+
+```bash
+flatpak override --user --filesystem=/path/to/folder org.gameyfin.gameyfin-app
+```

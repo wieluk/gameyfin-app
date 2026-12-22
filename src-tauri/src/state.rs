@@ -163,6 +163,8 @@ pub struct AppState {
     download_limit: gameyfin_core::download::RateLimit,
     pub downloads: Registry<gameyfin_core::download::Cancel>,
     pub processes: Registry<gameyfin_core::Stopper>,
+    /// The Proton build each game last started on, which counts while the game is busy.
+    proton_builds: Mutex<HashMap<i64, PathBuf>>,
 }
 
 /// What the server said about the session: signed in or not, or nothing at all.
@@ -653,6 +655,36 @@ impl AppState {
 
     pub fn save_skips(&self) -> Arc<Mutex<HashSet<i64>>> {
         self.save_skips.clone()
+    }
+
+    pub fn runs_on_proton(&self, game_id: i64, build: &std::path::Path) {
+        lock(&self.proton_builds).insert(game_id, build.to_path_buf());
+    }
+
+    /// Builds that running games and installers load their files from.
+    pub fn proton_in_use(&self) -> Vec<PathBuf> {
+        lock(&self.proton_builds)
+            .iter()
+            .filter(|(game_id, _)| self.library.is_busy(**game_id))
+            .map(|(_, build)| build.clone())
+            .collect()
+    }
+
+    /// Marks the saves of games still being played for the retry on the next start.
+    pub async fn leave_uploads_for_later(&self, played: Vec<i64>) {
+        let settings = self.settings();
+        if !settings.save_sync_enabled || !settings.sync_saves_on_exit {
+            return;
+        }
+        for game_id in played {
+            // Started without the newer save, which an upload would bury.
+            if lock(&self.unsynced_sessions).contains(&game_id) {
+                continue;
+            }
+            self.library
+                .update_record(game_id, |r| r.saves.upload_pending = true)
+                .await;
+        }
     }
 
     pub fn unsynced_sessions(&self) -> Arc<Mutex<HashSet<i64>>> {

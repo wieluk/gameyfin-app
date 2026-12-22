@@ -288,7 +288,7 @@ fn network_remote_url<'a>(remotes: &'a str, origin: &str) -> Option<&'a str> {
         .find(|url| url.starts_with("https://") || url.starts_with("http://"))
 }
 
-fn flatpak_app_id() -> String {
+pub fn flatpak_app_id() -> String {
     std::env::var("FLATPAK_ID").unwrap_or_else(|_| "org.gameyfin.gameyfin-app".into())
 }
 
@@ -467,6 +467,10 @@ pub async fn update_status(
 /// since what happens next differs by format.
 #[tauri::command]
 pub async fn install_update(app: tauri::AppHandle) -> CommandResult<UpdateOutcome> {
+    // Windows' installer ends this process to replace it.
+    if cfg!(windows) {
+        refuse_during_game()?;
+    }
     match detect_channel() {
         Channel::Flatpak => flatpak_update(&app).await,
         Channel::SelfInstall => self_install(&app).await,
@@ -480,6 +484,16 @@ pub async fn install_update(app: tauri::AppHandle) -> CommandResult<UpdateOutcom
             "This is a development build; there is nothing to update it to.".into(),
         )),
     }
+}
+
+/// Leaving now would lose the upload of the running game's saves.
+fn refuse_during_game() -> CommandResult<()> {
+    if crate::tray::is_game_running() {
+        return Err(CommandError::msg(
+            "A game is still running. Close it first, then try again.",
+        ));
+    }
+    Ok(())
 }
 
 /// Applies a signed update. Without a signing key at build time the plugin refuses
@@ -550,6 +564,7 @@ exec flatpak run "$1""#;
 /// handlers that release the single-instance lock.
 #[tauri::command]
 pub async fn restart_app(app: tauri::AppHandle) -> CommandResult<()> {
+    refuse_during_game()?;
     if detect_channel() != Channel::Flatpak {
         app.restart();
     }

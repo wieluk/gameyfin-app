@@ -228,7 +228,7 @@ async fn forget_session(state: &AppState) -> CommandResult<()> {
 /// The close button may only hide the window, so the UI needs a way to quit.
 #[tauri::command]
 pub async fn quit_app(app: AppHandle) -> CommandResult<()> {
-    crate::tray::quit_now(&app);
+    crate::tray::quit(&app);
     Ok(())
 }
 
@@ -254,15 +254,11 @@ pub async fn update_settings(
     state: State<'_, AppState>,
     patch: SettingsPatch,
 ) -> CommandResult<()> {
+    if let Some(root) = patch.library_root.as_deref().filter(|r| !r.is_empty()) {
+        crate::sandbox::ensure_shared(Path::new(root))?;
+    }
     if let Some(enabled) = patch.autostart {
-        use tauri_plugin_autostart::ManagerExt;
-        let manager = app.autolaunch();
-        if enabled {
-            manager.enable()
-        } else {
-            manager.disable()
-        }
-        .context("could not change the startup setting")?;
+        crate::sandbox::set_autostart(&app, enabled)?;
     }
 
     let (settings, store_changed) = state
@@ -305,10 +301,7 @@ pub async fn update_settings(
 #[tauri::command]
 pub async fn reset_settings(app: AppHandle, state: State<'_, AppState>) -> CommandResult<()> {
     if state.settings().autostart {
-        use tauri_plugin_autostart::ManagerExt;
-        app.autolaunch()
-            .disable()
-            .context("could not change the startup setting")?;
+        crate::sandbox::set_autostart(&app, false)?;
     }
     let settings = state
         .update_settings(|s| {
@@ -508,6 +501,7 @@ pub async fn add_library_root(state: State<'_, AppState>, path: String) -> Comma
     if state.settings().is_library_root(&path) {
         return Ok(());
     }
+    crate::sandbox::ensure_shared(&dir)?;
     tokio::fs::create_dir_all(&dir)
         .await
         .context(format!("could not use {path}"))?;

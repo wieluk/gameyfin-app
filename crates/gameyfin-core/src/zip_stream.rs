@@ -1,7 +1,6 @@
 //! Unpacking a zip while it downloads, including the ones Gameyfin builds on the fly with a data
 //! descriptor after every entry, which `zip`'s own stream reader cannot follow.
 
-use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -12,7 +11,7 @@ use flate2::Crc;
 use crate::checkpoint::UnpackPoint;
 use crate::download::Cancel;
 use crate::error::{CoreError, CoreResult};
-use crate::extract::safe_join;
+use crate::extract::{apply_mode, create_file, is_link_mode, safe_join, Links};
 
 const LOCAL_HEADER: u32 = 0x0403_4b50;
 const CENTRAL_HEADER: u32 = 0x0201_4b50;
@@ -119,7 +118,7 @@ pub fn extract_stream_from<R: Read>(
                 if let Some(parent) = path.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
-                Box::new(BufWriter::with_capacity(BUFFER, File::create(path)?))
+                Box::new(BufWriter::with_capacity(BUFFER, create_file(path)?))
             }
         };
 
@@ -330,8 +329,9 @@ fn descriptor_is_wide(compressed: u64, uncompressed: u64, zip64: bool) -> bool {
     zip64 || compressed >= ZIP64_MARKER || uncompressed >= ZIP64_MARKER
 }
 
-/// Reads the closing directory for its Unix modes, and so a body cut off inside it fails.
+/// Reads the closing directory for its Unix modes and links, and so a body cut off inside it fails.
 fn finish_central_directory<R: Read>(input: &mut R, destination: &Path) -> CoreResult<()> {
+    let mut links = Links::default();
     loop {
         let mut fixed = [0u8; 42];
         input.read_exact(&mut fixed).map_err(truncated)?;
@@ -341,12 +341,19 @@ fn finish_central_directory<R: Read>(input: &mut R, destination: &Path) -> CoreR
         std::io::copy(&mut input.by_ref().take(skip), &mut std::io::sink())?;
         // Worked out again rather than remembered, so entries unpacked before a resume count too.
         let path = safe_join(destination, &String::from_utf8_lossy(&name)).filter(|p| p.is_file());
-        // The high byte of "version made by" names the system the attributes belong to.
-        restore_mode(path.as_deref(), fixed[1], u32_at(&fixed, 34));
+        if let Some(path) = path {
+            match unix_mode(fixed[1], u32_at(&fixed, 34)) {
+                Some(mode) if is_link_mode(mode) => links.soft_from_file(path),
+                mode => apply_mode(&path, mode),
+            }
+        }
 
         match read_u32(input).map_err(truncated)? {
             CENTRAL_HEADER => {}
-            END_OF_CENTRAL | ZIP64_END_OF_CENTRAL => return Ok(()),
+            END_OF_CENTRAL | ZIP64_END_OF_CENTRAL => {
+                links.place(destination);
+                return Ok(());
+            }
             _ => {
                 return Err(CoreError::Other(
                     "The download ends in a damaged zip directory.".into(),
@@ -356,19 +363,12 @@ fn finish_central_directory<R: Read>(input: &mut R, destination: &Path) -> CoreR
     }
 }
 
-#[cfg(unix)]
-fn restore_mode(path: Option<&Path>, host: u8, external: u32) {
+/// The high byte of "version made by" names the system the attributes belong to.
+fn unix_mode(host: u8, external: u32) -> Option<u32> {
     const UNIX: u8 = 3;
     let mode = external >> 16;
-    if host == UNIX && mode != 0 {
-        if let Some(path) = path {
-            crate::extract::set_mode(path, mode);
-        }
-    }
+    (host == UNIX && mode != 0).then_some(mode)
 }
-
-#[cfg(not(unix))]
-fn restore_mode(_path: Option<&Path>, _host: u8, _external: u32) {}
 
 fn stop_if_cancelled(cancel: &Cancel) -> CoreResult<()> {
     if cancel.is_cancelled() {

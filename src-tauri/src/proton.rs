@@ -150,8 +150,28 @@ async fn download(
     )
     .await
     .context(format!("Could not install {}", release.tag))?;
+    remove_replaced(app).await;
     let _ = app.emit("proton-changed", ());
     Ok(installed)
+}
+
+/// [`remove_replaced`] on its own task, once nothing is starting a game or installing a build.
+pub fn remove_replaced_later(app: &AppHandle) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let state = app.state::<AppState>();
+        let _runtime_lock = state.runtime_lock().await;
+        remove_replaced(&app).await;
+    });
+}
+
+/// Removes builds a newer one replaced, except those a running game loads its files from. The
+/// caller holds the runtime lock.
+async fn remove_replaced(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let (config_dir, in_use) = (state.config_dir(), state.proton_in_use());
+    let _ =
+        tokio::task::spawn_blocking(move || proton::remove_replaced(&config_dir, &in_use)).await;
 }
 
 /// The newest tag announced per family, so a release the user skips is announced only once.
@@ -161,6 +181,8 @@ const ANNOUNCED_FILE: &str = "proton-announced.json";
 pub async fn watch_for_updates(app: AppHandle) {
     // A family releases a few times a month, and GitHub limits unauthenticated requests.
     const CHECK_EVERY: Duration = Duration::from_secs(12 * 60 * 60);
+    // One a game was using when Gameyfin last closed.
+    remove_replaced_later(&app);
     loop {
         announce_updates(&app).await;
         tokio::time::sleep(CHECK_EVERY).await;
@@ -464,6 +486,12 @@ pub async fn remove_proton(
     state: State<'_, AppState>,
     name: String,
 ) -> CommandResult<()> {
+    let in_use = state.proton_in_use();
+    if in_use.iter().any(|path| path.ends_with(&name)) {
+        return Err(CommandError::msg(format!(
+            "A game is running on {name}. Close it first."
+        )));
+    }
     proton::remove(&state.config_dir(), &name)
         .await
         .context(format!("could not remove {name}"))?;

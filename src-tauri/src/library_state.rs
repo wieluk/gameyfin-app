@@ -459,6 +459,12 @@ impl LibraryState {
             .collect()
     }
 
+    pub fn is_busy(&self, game_id: i64) -> bool {
+        read(&self.activity)
+            .get(&game_id)
+            .is_some_and(|slot| slot.activity.is_busy())
+    }
+
     /// Games whose backup after playing is still waiting for the store.
     pub fn pending_uploads(&self) -> Vec<i64> {
         read(&self.records)

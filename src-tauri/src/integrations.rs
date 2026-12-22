@@ -209,7 +209,9 @@ fn steam_entry_for(home: &Path, game_id: i64, title: &str) -> Option<u32> {
     gameyfin_core::steam::shortcut_files(home)
         .into_iter()
         .any(|path| {
-            let document = gameyfin_core::steam::read_document(&path);
+            let Ok(document) = gameyfin_core::steam::read_document(&path) else {
+                return false;
+            };
             let Some(gameyfin_core::steam::Value::Map(list)) = document.get("shortcuts") else {
                 return false;
             };
@@ -247,7 +249,14 @@ pub async fn set_steam_shortcut(
     let mut failures = Vec::new();
     for path in &files {
         let grid = gameyfin_core::steam::grid_dir(path);
-        let mut document = gameyfin_core::steam::read_document(path);
+        let mut document = match gameyfin_core::steam::read_document(path) {
+            Ok(document) => document,
+            Err(e) => {
+                tracing::error!(?path, "leaving Steam's shortcuts alone: {e}");
+                failures.push(format!("{}: {e}", path.display()));
+                continue;
+            }
+        };
         if enabled {
             write_steam_artwork(&grid, app_id, &artwork);
             let icon = gameyfin_core::steam::Artwork::Icon.path(&grid, app_id);
@@ -273,7 +282,7 @@ pub async fn set_steam_shortcut(
     }
     if written == 0 && !failures.is_empty() {
         return Err(CommandError::msg(format!(
-            "could not write to Steam's shortcuts file. {}",
+            "could not change Steam's shortcuts file. {}",
             failures.join("; ")
         )));
     }
@@ -404,9 +413,18 @@ pub async fn list_prefixes(state: State<'_, AppState>) -> CommandResult<Vec<Pref
 }
 
 /// Rebuilt on the next launch, but anything the game wrote inside goes too; the UI warns.
+/// `path` picks one from [`list_prefixes`], since each games folder can hold one per game.
 #[tauri::command]
-pub async fn delete_prefix(state: State<'_, AppState>, game_id: i64) -> CommandResult<()> {
-    let dir = crate::ipc::layout_for(&state, game_id)?.prefix_dir(game_id);
+pub async fn delete_prefix(
+    state: State<'_, AppState>,
+    game_id: i64,
+    path: Option<String>,
+) -> CommandResult<()> {
+    let dir = match path {
+        Some(path) => listed_prefix(&state.settings().library_roots(), game_id, &path)
+            .ok_or_else(|| CommandError::msg("That is not one of this game's prefixes."))?,
+        None => crate::ipc::layout_for(&state, game_id)?.prefix_dir(game_id),
+    };
     if !dir.is_dir() {
         return Ok(());
     }
@@ -415,6 +433,14 @@ pub async fn delete_prefix(state: State<'_, AppState>, game_id: i64) -> CommandR
         .context(format!("could not delete {}", dir.display()))?;
     tracing::info!(game_id, ?dir, "deleted a compatibility prefix");
     Ok(())
+}
+
+/// The prefix at `path`, if it is where one of the games folders keeps this game's.
+fn listed_prefix(roots: &[String], game_id: i64, path: &str) -> Option<PathBuf> {
+    roots
+        .iter()
+        .map(|root| gameyfin_core::InstallLayout::new(root).prefix_dir(game_id))
+        .find(|dir| dir == Path::new(path))
 }
 
 /// A Wine tool that can be run against one prefix.
@@ -628,5 +654,16 @@ mod tests {
             launcher_for(Some(String::new()), Some(PathBuf::new()), installed.clone()),
             (installed, Vec::new())
         );
+    }
+
+    #[test]
+    fn only_a_listed_prefix_of_that_game_can_be_deleted() {
+        let roots = ["/games".to_string(), "/mnt/big".to_string()];
+        let second = gameyfin_core::InstallLayout::new("/mnt/big").prefix_dir(7);
+        let path = second.to_string_lossy();
+        assert_eq!(listed_prefix(&roots, 7, &path), Some(second.clone()));
+        assert_eq!(listed_prefix(&roots, 8, &path), None);
+        assert_eq!(listed_prefix(&roots, 7, "/mnt/big"), None);
+        assert_eq!(listed_prefix(&roots, 7, &format!("{path}/../8")), None);
     }
 }

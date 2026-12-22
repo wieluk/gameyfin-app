@@ -251,6 +251,115 @@ pub(crate) fn set_mode(target: &Path, mode: u32) {
     let _ = std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o644 | executable));
 }
 
+/// Sets the mode an archive asked for. Zips from Windows and from the Gameyfin server carry
+/// none, so there a program is told by its first bytes.
+#[cfg(unix)]
+pub(crate) fn apply_mode(target: &Path, mode: Option<u32>) {
+    match mode {
+        Some(mode) if mode & 0o111 != 0 => set_mode(target, mode),
+        _ if is_native_program(target) => set_mode(target, 0o755),
+        Some(mode) => set_mode(target, mode),
+        None => {}
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn apply_mode(_target: &Path, _mode: Option<u32>) {}
+
+/// Whether a file is an ELF program or a script with a shebang.
+#[cfg(unix)]
+fn is_native_program(path: &Path) -> bool {
+    let mut head = Vec::with_capacity(4);
+    File::open(path)
+        .and_then(|file| file.take(4).read_to_end(&mut head))
+        .is_ok_and(|_| head.starts_with(b"#!") || head == [0x7F, b'E', b'L', b'F'])
+}
+
+/// Marks a program that lost its executable bit on the way here as runnable again.
+pub fn make_runnable(program: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let runnable =
+            std::fs::metadata(program).is_ok_and(|meta| meta.permissions().mode() & 0o111 != 0);
+        if !runnable {
+            apply_mode(program, None);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = program;
+}
+
+/// Whether a Unix mode marks a symbolic link, whose content is the path it points to.
+pub(crate) fn is_link_mode(mode: u32) -> bool {
+    mode & 0o170_000 == 0o120_000
+}
+
+/// Creates a file to unpack into, never writing through a link left at its path.
+pub(crate) fn create_file(path: &Path) -> std::io::Result<File> {
+    if path.is_symlink() {
+        std::fs::remove_file(path)?;
+    }
+    File::create(path)
+}
+
+/// Links found while unpacking, made once every file is there: no entry can then be written
+/// through one, and Windows has something to copy.
+#[derive(Default)]
+pub(crate) struct Links {
+    hard: Vec<(PathBuf, PathBuf)>,
+    soft: Vec<(PathBuf, PathBuf)>,
+}
+
+impl Links {
+    pub(crate) fn hard(&mut self, target: PathBuf, source: PathBuf) {
+        self.hard.push((target, source));
+    }
+
+    pub(crate) fn soft(&mut self, target: PathBuf, link: PathBuf) {
+        self.soft.push((target, link));
+    }
+
+    /// Takes a link that was unpacked as a small file holding the path it points to.
+    pub(crate) fn soft_from_file(&mut self, target: PathBuf) {
+        const LONGEST: u64 = 4096;
+        let short = std::fs::metadata(&target).is_ok_and(|meta| meta.len() <= LONGEST);
+        match std::fs::read(&target) {
+            Ok(text) if short && !text.is_empty() => {
+                let link = String::from_utf8_lossy(&text).into_owned();
+                self.soft(target, link.into());
+            }
+            _ => tracing::warn!("not a readable link: {}", target.display()),
+        }
+    }
+
+    pub(crate) fn place(self, destination: &Path) {
+        for (target, source) in self.hard {
+            let _ = std::fs::remove_file(&target);
+            // The same bytes under a second name; a filesystem without links gets a copy.
+            if std::fs::hard_link(&source, &target).is_err() {
+                if let Err(e) = std::fs::copy(&source, &target) {
+                    tracing::warn!("could not create {}: {e}", target.display());
+                }
+            }
+        }
+        for (target, link) in self.soft {
+            // A relative link resolves against its own directory, not the destination root.
+            let base = target.parent().unwrap_or(destination);
+            let Some(resolved) = resolve_link(destination, base, &link) else {
+                tracing::warn!(
+                    "skipping link {} -> {}: it points outside the folder",
+                    target.display(),
+                    link.display()
+                );
+                continue;
+            };
+            let _ = std::fs::remove_file(&target);
+            place_link(&link, &resolved, &target);
+        }
+    }
+}
+
 pub fn extract<F>(archive: &Path, destination: &Path, on_progress: F) -> CoreResult<u64>
 where
     F: FnMut(ExtractProgress),
@@ -274,7 +383,13 @@ where
     match detect(archive)? {
         ArchiveKind::Zip => extract_zip(archive, destination, password, &mut on_progress),
         ArchiveKind::SevenZip => extract_7z(archive, destination, password, &mut on_progress),
-        ArchiveKind::Rar => extract_rar(archive, destination, password, &mut on_progress),
+        ArchiveKind::Rar => {
+            let written = extract_rar(archive, destination, password, &mut on_progress)?;
+            // Packed on Windows, it carries no modes for the tools to restore.
+            #[cfg(unix)]
+            make_writable(destination)?;
+            Ok(written)
+        }
         ArchiveKind::Tar(compression) => {
             extract_tar(archive, destination, compression, &mut on_progress)
         }
@@ -319,6 +434,7 @@ where
     });
 
     let mut buffer = vec![0u8; 128 * 1024];
+    let mut links = Links::default();
 
     for index in 0..zip.len() {
         let mut entry = match password {
@@ -356,7 +472,7 @@ where
             if let Some(parent) = target.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            let mut out = File::create(&target)?;
+            let mut out = create_file(&target)?;
 
             // Chunked so a single multi-gigabyte entry still reports progress.
             loop {
@@ -374,9 +490,10 @@ where
                 });
             }
 
-            #[cfg(unix)]
-            if let Some(mode) = entry.unix_mode() {
-                set_mode(&target, mode);
+            drop(out);
+            match entry.unix_mode() {
+                Some(mode) if is_link_mode(mode) => links.soft_from_file(target),
+                mode => apply_mode(&target, mode),
             }
         }
 
@@ -388,6 +505,7 @@ where
             bytes_total,
         });
     }
+    links.place(destination);
 
     Ok(written)
 }
@@ -428,13 +546,13 @@ where
 
     let mut written = 0u64;
     let mut entries_done = 0u64;
-    let destination = destination.to_path_buf();
+    let mut links = Links::default();
 
     reader
         .for_each_entries(|entry, reader| {
             entries_done += 1;
 
-            let Some(target) = safe_join(&destination, entry.name()) else {
+            let Some(target) = safe_join(destination, entry.name()) else {
                 tracing::warn!("skipping unsafe archive entry: {}", entry.name());
                 return Ok(true);
             };
@@ -445,7 +563,7 @@ where
                 if let Some(parent) = target.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
-                let mut out = std::fs::File::create(&target)?;
+                let mut out = create_file(&target)?;
 
                 // Chunked: a 7z holding one large file would otherwise report nothing until done.
                 let mut buffer = vec![0u8; 256 * 1024];
@@ -463,6 +581,15 @@ where
                         bytes_total,
                     });
                 }
+                drop(out);
+                // 7-Zip keeps the Unix mode in the high half, and says so with this flag.
+                const HAS_UNIX_MODE: u32 = 0x8000;
+                let attributes = entry.windows_attributes();
+                let mode = (attributes & HAS_UNIX_MODE != 0).then_some(attributes >> 16);
+                match mode {
+                    Some(mode) if is_link_mode(mode) => links.soft_from_file(target),
+                    mode => apply_mode(&target, mode),
+                }
             }
 
             on_progress(ExtractProgress {
@@ -474,6 +601,7 @@ where
             Ok(true)
         })
         .map_err(|e| CoreError::Other(format!("could not extract the 7z archive: {e}")))?;
+    links.place(destination);
 
     Ok(written)
 }
@@ -553,6 +681,7 @@ fn unpack_tar<'a, R: Read + 'a>(
     let mut written = 0u64;
     let mut entries_done = 0u64;
     let mut buffer = vec![0u8; 256 * 1024];
+    let mut links = Links::default();
 
     for entry in entries {
         // A bad first header means the compressed data was never a tar at all.
@@ -579,7 +708,7 @@ fn unpack_tar<'a, R: Read + 'a>(
             if let Some(parent) = target.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            let mut out = File::create(&target)?;
+            let mut out = create_file(&target)?;
 
             // Chunked so a single multi-gigabyte entry still reports progress.
             loop {
@@ -592,12 +721,24 @@ fn unpack_tar<'a, R: Read + 'a>(
                 after_chunk(entries_done)?;
             }
 
-            #[cfg(unix)]
-            if let Ok(mode) = entry.header().mode() {
-                set_mode(&target, mode);
+            drop(out);
+            apply_mode(&target, entry.header().mode().ok());
+        } else if kind.is_symlink() || kind.is_hard_link() {
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)?;
             }
-        } else if kind.is_symlink() {
-            symlink_entry(destination, &target, &entry);
+            let Ok(Some(link)) = entry.link_name() else {
+                entries_done += 1;
+                continue;
+            };
+            // A hard link names another entry, a symbolic one a path relative to itself.
+            if kind.is_symlink() {
+                links.soft(target, link.into_owned());
+            } else if let Some(source) = safe_join(destination, &link.to_string_lossy()) {
+                links.hard(target, source);
+            } else {
+                tracing::warn!("skipping link {name}: it points outside the folder");
+            }
         } else {
             // Character devices, fifos and the like have no business in a game archive,
             // and creating them needs privileges this app does not want.
@@ -607,30 +748,9 @@ fn unpack_tar<'a, R: Read + 'a>(
         entries_done += 1;
         after_chunk(entries_done)?;
     }
+    links.place(destination);
 
     Ok(written)
-}
-
-/// Recreate a symlink from a tar entry (Linux builds ship these for shared libraries), if
-/// it stays inside the destination.
-fn symlink_entry<R: Read>(destination: &Path, target: &Path, entry: &tar::Entry<'_, R>) {
-    let Ok(Some(link)) = entry.link_name() else {
-        return;
-    };
-
-    // A relative link resolves against the link's own directory, not the destination root.
-    let base = target.parent().unwrap_or(destination);
-    let Some(resolved) = resolve_link(destination, base, &link) else {
-        tracing::warn!(
-            "skipping link {} -> {}: it points outside the folder",
-            target.display(),
-            link.display()
-        );
-        return;
-    };
-
-    let _ = std::fs::remove_file(target);
-    place_link(&link, &resolved, target);
 }
 
 /// Resolve a link target without touching the disk. Allows `..`, which shared-library links
@@ -1093,7 +1213,7 @@ fn make_writable(dir: &Path) -> CoreResult<()> {
             if meta.is_dir() {
                 std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
             } else {
-                set_mode(&path, meta.permissions().mode());
+                apply_mode(&path, Some(meta.permissions().mode()));
             }
         }
         #[cfg(windows)]
@@ -1308,6 +1428,140 @@ mod tests {
             resolve_link(dest, dest, Path::new("./libfoo.so.1.2.3")),
             Some(PathBuf::from("/games/celeste/libfoo.so.1.2.3"))
         );
+    }
+
+    /// A zip with the modes and links a Unix packer records.
+    #[cfg(unix)]
+    fn zip_with_modes(path: &Path, entries: &[(&str, &[u8], Option<u32>)]) {
+        let mut zip = zip::ZipWriter::new(File::create(path).unwrap());
+        for (name, data, mode) in entries {
+            let options = zip::write::SimpleFileOptions::default();
+            match mode {
+                Some(mode) if is_link_mode(*mode) => {
+                    let link = std::str::from_utf8(data).unwrap();
+                    zip.add_symlink(*name, link, options).unwrap();
+                }
+                Some(mode) => {
+                    zip.start_file(*name, options.unix_permissions(*mode))
+                        .unwrap();
+                    std::io::Write::write_all(&mut zip, data).unwrap();
+                }
+                None => {
+                    zip.start_file(*name, options).unwrap();
+                    std::io::Write::write_all(&mut zip, data).unwrap();
+                }
+            }
+        }
+        zip.finish().unwrap();
+    }
+
+    #[cfg(unix)]
+    fn mode_of(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_is_runnable_even_when_the_archive_carries_no_modes() {
+        let dir = scratch("nomodes");
+        let elf = [0x7F, b'E', b'L', b'F', 2, 1];
+        for (name, data) in [
+            ("game", &elf[..]),
+            ("start.sh", b"#!/bin/sh\n"),
+            ("a.txt", b"hi"),
+        ] {
+            let path = dir.join(name);
+            std::fs::write(&path, data).unwrap();
+            set_mode(&path, 0o644);
+            apply_mode(&path, None);
+        }
+        assert_eq!(mode_of(&dir.join("game")), 0o755);
+        assert_eq!(mode_of(&dir.join("start.sh")), 0o755);
+        assert_eq!(mode_of(&dir.join("a.txt")), 0o644);
+
+        set_mode(&dir.join("game"), 0o644);
+        make_runnable(&dir.join("game"));
+        assert_eq!(mode_of(&dir.join("game")), 0o755);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_zip_keeps_its_links_and_never_one_that_leaves_the_folder() {
+        let dir = scratch("ziplinks");
+        let (archive, out) = (dir.join("game.zip"), dir.join("out"));
+        zip_with_modes(
+            &archive,
+            &[
+                // Before its target, as an archive is free to order them.
+                ("lib/libfoo.so", b"libfoo.so.1", Some(0o120_777)),
+                ("lib/libfoo.so.1", b"library", Some(0o644)),
+                ("escape", b"../../outside", Some(0o120_777)),
+                ("game", b"\x7FELF", None),
+            ],
+        );
+        extract(&archive, &out, |_| {}).unwrap();
+
+        let link = out.join("lib/libfoo.so");
+        assert_eq!(std::fs::read_link(&link).unwrap(), Path::new("libfoo.so.1"));
+        assert_eq!(std::fs::read(&link).unwrap(), b"library");
+        assert!(!out.join("escape").is_symlink());
+        assert_eq!(mode_of(&out.join("game")), 0o755);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_7z_keeps_its_modes_and_links() {
+        let dir = scratch("7zmodes");
+        let (archive, out) = (dir.join("game.7z"), dir.join("out"));
+        let mut writer = sevenz_rust2::ArchiveWriter::create(&archive).unwrap();
+        for (name, data, mode) in [
+            ("tool", &b"plain"[..], 0o100_755u32),
+            ("notes.txt", b"plain", 0o100_644),
+            ("link", b"tool", 0o120_777),
+        ] {
+            let mut entry = sevenz_rust2::ArchiveEntry::new_file(name);
+            entry.has_windows_attributes = true;
+            entry.windows_attributes = 0x8000 | (mode << 16);
+            writer.push_archive_entry(entry, Some(data)).unwrap();
+        }
+        writer.finish().unwrap();
+        extract(&archive, &out, |_| {}).unwrap();
+
+        assert_eq!(mode_of(&out.join("tool")), 0o755);
+        assert_eq!(mode_of(&out.join("notes.txt")), 0o644);
+        assert_eq!(
+            std::fs::read_link(out.join("link")).unwrap(),
+            Path::new("tool")
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_tar_hard_link_becomes_a_file() {
+        let dir = scratch("hardlink");
+        let (archive, out) = (dir.join("game.tar"), dir.join("out"));
+        let mut tar = tar::Builder::new(File::create(&archive).unwrap());
+        let mut header = tar::Header::new_gnu();
+        header.set_size(4);
+        header.set_mode(0o644);
+        tar.append_data(&mut header, "data/one.pak", &b"data"[..])
+            .unwrap();
+        for (name, source) in [("copy/two.pak", "data/one.pak"), ("bad", "../../secret")] {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Link);
+            header.set_size(0);
+            tar.append_link(&mut header, name, source).unwrap();
+        }
+        tar.finish().unwrap();
+        drop(tar);
+        extract(&archive, &out, |_| {}).unwrap();
+
+        assert_eq!(std::fs::read(out.join("copy/two.pak")).unwrap(), b"data");
+        assert!(!out.join("bad").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -211,7 +211,7 @@ pub fn resolve_command(config: &LaunchConfig) -> CoreResult<ResolvedCommand> {
 
     let working_dir = config.resolved_working_dir();
     let mut env = config.environment.clone();
-    let mut args = vec![config.executable.clone().into_os_string()];
+    let mut args = program_words(&config.executable);
     args.extend(config.arguments.iter().map(OsString::from));
 
     match &config.runtime {
@@ -273,7 +273,7 @@ pub fn resolve_command(config: &LaunchConfig) -> CoreResult<ResolvedCommand> {
     }
 }
 
-/// Whether a game needs Proton on this host: only a `.exe` on Linux does.
+/// Whether a program needs Proton on this host: only a `.exe` or `.msi` on Linux does.
 pub fn needs_proton(executable: &Path) -> bool {
     if cfg!(windows) {
         return false;
@@ -281,11 +281,50 @@ pub fn needs_proton(executable: &Path) -> bool {
     executable
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+        || is_msi(executable)
+}
+
+/// Whether a file is a Windows Installer package, which is not a program: `msiexec` opens it.
+pub fn is_msi(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("msi"))
+}
+
+/// What to start for an executable, which for a package is `msiexec` with it as an argument.
+fn program_words(executable: &Path) -> Vec<OsString> {
+    if !is_msi(executable) {
+        return vec![executable.as_os_str().to_os_string()];
+    }
+    // A bare Unix path would read as a switch, or as relative to the current drive.
+    let package = if executable.has_root() && !cfg!(windows) {
+        crate::prefix::z_drive_path(executable).into()
+    } else {
+        executable.as_os_str().to_os_string()
+    };
+    vec!["msiexec.exe".into(), "/i".into(), package]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn a_windows_installer_package_is_opened_with_msiexec() {
+        let words = |config: LaunchConfig| {
+            let command = resolve_command(&config).unwrap();
+            let args = command.args.iter().map(|a| a.to_string_lossy().to_string());
+            args.collect::<Vec<_>>()
+        };
+        let mapped = LaunchConfig::wine("R:\\My Game.msi", "/prefix", "/opt/wine/bin/wine");
+        assert_eq!(words(mapped), ["msiexec.exe", "/i", "R:\\My Game.msi"]);
+        let mut unmapped = LaunchConfig::wine("/dl/Game.msi", "/prefix", "/opt/wine/bin/wine");
+        unmapped.arguments.push("/passive".into());
+        assert_eq!(
+            words(unmapped),
+            ["msiexec.exe", "/i", "Z:\\dl\\Game.msi", "/passive"]
+        );
+    }
 
     /// A wine build laid out as the app's own is: `<root>/bin/wine` beside `wineserver`.
     fn fake_wine_build(name: &str) -> std::path::PathBuf {
@@ -536,6 +575,7 @@ mod tests {
         assert!(needs_proton(Path::new("/games/Celeste.EXE")));
         assert!(!needs_proton(Path::new("/games/Celeste.x86_64")));
         assert!(!needs_proton(Path::new("/games/Celeste")));
+        assert!(needs_proton(Path::new("/games/Celeste.msi")));
     }
 
     #[test]

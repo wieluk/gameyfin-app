@@ -195,7 +195,8 @@ export const backend = {
   setSteamShortcut: (gameId: number, enabled: boolean) =>
     invoke<string>("set_steam_shortcut", { gameId, enabled }),
   listPrefixes: () => invoke<PrefixEntry[]>("list_prefixes"),
-  deletePrefix: (gameId: number) => invoke<void>("delete_prefix", { gameId }),
+  deletePrefix: (gameId: number, path?: string) =>
+    invoke<void>("delete_prefix", { gameId, path: path ?? null }),
   openPrefixTool: (gameId: number, tool: PrefixTool) =>
     invoke<void>("open_prefix_tool", { gameId, tool }),
   /** Returns a sentence to show. Can take minutes while winetricks downloads. */

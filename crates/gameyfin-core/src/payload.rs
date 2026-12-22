@@ -13,6 +13,8 @@ pub enum Payload {
     Archive(ArchiveKind),
     /// A Windows executable, almost always a setup program for a game library.
     WindowsExecutable,
+    /// A `.msi`, which installs a game and is never the game itself.
+    WindowsPackage,
     LinuxExecutable,
     /// A shell script, typically a GOG/itch Linux installer.
     ShellScript,
@@ -24,6 +26,7 @@ impl Payload {
         match self {
             Payload::Archive(kind) => kind.label(),
             Payload::WindowsExecutable => "Windows program",
+            Payload::WindowsPackage => "Windows installer package",
             Payload::LinuxExecutable => "Linux program",
             Payload::ShellScript => "shell script",
             Payload::Unknown => "file of an unknown type",
@@ -50,6 +53,9 @@ pub fn classify(path: &Path) -> CoreResult<Payload> {
     let payload = classify_head(head);
     if payload != Payload::Unknown {
         return Ok(payload);
+    }
+    if crate::executable::is_msi_package(path) {
+        return Ok(Payload::WindowsPackage);
     }
 
     // An uncompressed tar carries no signature at offset zero either, so it only turns up
@@ -144,6 +150,8 @@ pub fn methods_for(payload: Payload, windows_host: bool) -> Vec<InstallMethod> {
                 ]
             }
         }
+        Payload::WindowsPackage if windows_host => vec![InstallMethod::RunWindowsInstaller],
+        Payload::WindowsPackage => vec![InstallMethod::RunWindowsInstallerViaProton],
         Payload::LinuxExecutable | Payload::ShellScript => {
             if windows_host {
                 Vec::new()
@@ -181,6 +189,30 @@ mod tests {
         ] {
             assert_eq!(classify_head(head), expected, "{head:?}");
         }
+    }
+
+    #[test]
+    fn an_installer_package_is_recognised_and_only_offers_to_run() {
+        let dir = std::env::temp_dir().join(format!("gameyfin-msi-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (package, document) = (dir.join("Game.MSI"), dir.join("manual.doc"));
+        for file in [&package, &document] {
+            let mut bytes = vec![0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+            bytes.resize(1024, 0);
+            std::fs::write(file, bytes).unwrap();
+        }
+        assert_eq!(classify(&package).unwrap(), Payload::WindowsPackage);
+        assert_eq!(classify(&document).unwrap(), Payload::Unknown);
+        assert!(crate::looks_like_windows_program(&package));
+        assert_eq!(
+            methods_for(Payload::WindowsPackage, true),
+            [InstallMethod::RunWindowsInstaller]
+        );
+        assert_eq!(
+            methods_for(Payload::WindowsPackage, false),
+            [InstallMethod::RunWindowsInstallerViaProton]
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

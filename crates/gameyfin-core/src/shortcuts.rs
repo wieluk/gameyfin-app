@@ -3,6 +3,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::process::ps_quote;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, ts_rs::TS)]
 #[serde(rename_all = "kebab-case")]
 #[ts(export)]
@@ -144,25 +146,19 @@ pub fn windows_shortcut_script(target: &Target, destination: &Path) -> String {
          $s.IconLocation={icon}; \
          $s.Description={description}; \
          $s.Save()",
-        lnk = powershell_string(&destination.to_string_lossy()),
-        exe = powershell_string(&target.launcher.to_string_lossy()),
-        args = powershell_string(&launch_arguments(target)),
-        cwd = powershell_string(
+        lnk = ps_quote(&destination.to_string_lossy()),
+        exe = ps_quote(&target.launcher.to_string_lossy()),
+        args = ps_quote(&launch_arguments(target)),
+        cwd = ps_quote(
             &target
                 .launcher
                 .parent()
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default()
         ),
-        icon = powershell_string(&icon.to_string_lossy()),
-        description = powershell_string(&format!("Play {} with Gameyfin", target.title)),
+        icon = ps_quote(&icon.to_string_lossy()),
+        description = ps_quote(&format!("Play {} with Gameyfin", target.title)),
     )
-}
-
-/// Quote a value as a PowerShell single-quoted string (no expansion inside; a literal `'`
-/// is doubled), so a title like `$(Get-Process)` stays a title.
-fn powershell_string(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "''"))
 }
 
 /// Windows' flag for "start this process without a console window".
@@ -567,7 +563,7 @@ mod tests {
     }
 
     #[test]
-    fn a_title_cannot_break_out_of_the_powershell_string() {
+    fn a_title_cannot_break_out_of_the_ps_quote() {
         // Single quotes suppress expansion, so the remaining risk is a quote in the title
         // closing the string early and leaving the rest as code.
         let mut target = a_target();
@@ -579,6 +575,18 @@ mod tests {
         );
         // Every quote in the script is either a delimiter or half of a doubled pair.
         assert_eq!(script.matches('\'').count() % 2, 0, "balanced: {script}");
+    }
+
+    #[test]
+    fn a_curly_quote_cannot_break_out_either() {
+        // PowerShell ends a single-quoted string at any of these as well.
+        let mut target = a_target();
+        target.title = "Baldur\u{2019}s Gate\u{2018}; calc #".to_string();
+        let script = windows_shortcut_script(&target, Path::new("C:\\x\\y.lnk"));
+        assert!(
+            script.contains("Baldur\u{2019}\u{2019}s Gate\u{2018}\u{2018}; calc"),
+            "curly quotes are doubled: {script}"
+        );
     }
 
     #[test]

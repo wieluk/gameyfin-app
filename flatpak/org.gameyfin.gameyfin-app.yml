@@ -60,10 +60,12 @@ finish-args:
   - --allow=per-app-dev-shm
   - --filesystem=xdg-data/umu:create
 
-  # The library root is chosen at runtime, so narrower access is not possible. Only removable
-  # media and Steam's own Flatpak sit outside `home`.
+  # The library root is chosen at runtime, so narrower access is not possible. Only mounted
+  # drives and Steam's own Flatpak sit outside `home`. The app refuses any other games folder.
   - --filesystem=home
   - --filesystem=/run/media
+  - --filesystem=/mnt
+  - --filesystem=/media
   - --filesystem=~/.var/app/com.valvesoftware.Steam:rw
 
   # Tray icon, notifications, and the keychain that holds the device token.

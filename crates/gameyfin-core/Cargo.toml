@@ -41,8 +41,14 @@ inotify = "0.11"
 [target.'cfg(windows)'.dependencies]
 # UnRAR itself: Windows has no RAR tool to fall back on, and its tar.exe fails on many archives.
 unrar = "0.5.8"
-# Reads where Steam is installed, which on Windows only the registry knows.
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Registry"] }
+# Reads where Steam is installed, which only the registry knows, and tracks what a game starts.
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+] }
 
 [dev-dependencies]
 unrar = "0.5.8"

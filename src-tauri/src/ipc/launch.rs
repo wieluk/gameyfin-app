@@ -116,6 +116,7 @@ async fn launch(
         apply_game_runtime(state, game_id, &runtime, &mut config).await;
         config
     } else {
+        gameyfin_core::extract::make_runnable(&executable);
         gameyfin_core::LaunchConfig::native(&executable)
     };
 
@@ -146,6 +147,8 @@ async fn launch(
     };
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
+        // Dropped last, since it may quit the app.
+        let _session = crate::tray::PlaySession::begin(&app, game_id);
         let _claim = claim;
         let state = app.state::<AppState>();
         let library = state.library().clone();
@@ -157,9 +160,10 @@ async fn launch(
             notify(&app);
             crate::tray::game_started(&app);
         };
-        let (ended, lowered) = if elevated {
+        let ((ended, counted), lowered) = if elevated {
             started();
-            (run_as_administrator(&command).await, false)
+            let run = run_as_administrator(&command, &stopper);
+            (counting_playtime(&library, game_id, run).await, false)
         } else {
             let (spawned, lowered) =
                 spawn_without_elevation(&library, game_id, &command, &executable).await;
@@ -175,18 +179,19 @@ async fn launch(
                 }
             };
             started();
-            (supervisor.wait_or_stop(&stopper, teardown).await, lowered)
+            let run = supervisor.wait_or_stop(&stopper, teardown);
+            (counting_playtime(&library, game_id, run).await, lowered)
         };
         crate::tray::game_ended();
         state.processes.finish(game_id);
         // Back to Gameyfin, where the save upload and any failure to start are shown.
-        if state.settings().focus_after_game {
+        if state.settings().focus_after_game && !crate::tray::quits_after_game() {
             crate::tray::reveal(&app, None);
         }
         match ended {
             Ok(session) if session.is_meaningful() => {
                 tracing::info!(game_id, duration = ?session.duration, end = ?session.end, "game ended");
-                let minutes = session.minutes_played();
+                let minutes = session.minutes_played().saturating_sub(counted);
                 library
                     .update_record(game_id, |r| {
                         r.minutes_played += minutes;
@@ -238,9 +243,42 @@ async fn launch(
             }
         }
         notify(&app);
+        crate::proton::remove_replaced_later(&app);
     });
     Ok(())
 }
+
+/// Adds playtime to the record as it passes, so a crash or a logout costs a minute rather
+/// than the session. Returns the minutes already added.
+async fn counting_playtime<T>(
+    library: &crate::library_state::LibraryState,
+    game_id: i64,
+    session: impl std::future::Future<Output = T>,
+) -> (T, u32) {
+    let started = std::time::Instant::now();
+    let mut counted = 0;
+    tokio::pin!(session);
+    loop {
+        tokio::select! {
+            ended = &mut session => return (ended, counted),
+            _ = tokio::time::sleep(COUNT_EVERY) => {}
+        }
+        let minutes = (started.elapsed().as_secs() / 60) as u32;
+        let more = minutes.saturating_sub(counted);
+        if more == 0 {
+            continue;
+        }
+        counted = minutes;
+        library
+            .update_record(game_id, |r| {
+                r.minutes_played += more;
+                r.last_played_at = Some(super::now_iso8601());
+            })
+            .await;
+    }
+}
+
+const COUNT_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Installers often tick "Run as administrator" on a game that does not need it, and Windows
 /// then refuses to start it from here. Returns whether it started without those rights.
@@ -294,12 +332,16 @@ async fn spawn_without_elevation(
 /// Started by the shell, which waits for it, so only its run time and exit code come back.
 async fn run_as_administrator(
     command: &gameyfin_core::ResolvedCommand,
+    stop: &gameyfin_core::Stopper,
 ) -> gameyfin_core::CoreResult<gameyfin_core::Session> {
     let since = std::time::Instant::now();
-    let run = gameyfin_core::run_elevated(command).await?;
+    let run = gameyfin_core::run_elevated(command, stop).await?;
     Ok(gameyfin_core::Session {
         duration: since.elapsed(),
-        end: gameyfin_core::SessionEnd::Exited { code: run.status },
+        end: match run.status {
+            None if stop.was_stopped() => gameyfin_core::SessionEnd::Terminated,
+            code => gameyfin_core::SessionEnd::Exited { code },
+        },
         error_output: run.stderr,
     })
 }
@@ -461,7 +503,15 @@ pub async fn ready_windows_prefix(
         }
     }
 
-    let runtime = crate::proton::runtime_for_game(&state, game_id, program).await?;
+    let runtime = {
+        // Shared with the installer of builds, which removes the ones no game runs on.
+        let _runtime_lock = state.runtime_lock().await;
+        let runtime = crate::proton::runtime_for_game(&state, game_id, program).await?;
+        if let WindowsRuntime::Umu { proton, .. } = &runtime {
+            state.runs_on_proton(game_id, proton);
+        }
+        runtime
+    };
     // Wine fails within milliseconds when the prefix's parent is missing.
     let prefix = super::layout_for(&state, game_id)?.prefix_dir(game_id);
     tokio::fs::create_dir_all(&prefix)

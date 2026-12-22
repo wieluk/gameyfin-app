@@ -24,6 +24,10 @@ is unloaded so the game gets its memory. Playtime, save sync and notifications c
 comes back when the game closes (with **Bring Gameyfin back when a game closes** on), or from
 the tray. Without a tray icon the window stays loaded.
 
+Quitting while a game runs hides Gameyfin until the game is over and its saves are uploaded,
+then closes it. Opening Gameyfin again keeps it running. **Quit** in the tray a second time
+closes it at once: the saves are then uploaded on the next start.
+
 ## Notifications
 
 **Settings, Interface** has a main switch, **Show notifications**, and under it a switch per

@@ -220,6 +220,16 @@ struct StopperState {
     wake: tokio::sync::Notify,
 }
 
+impl Reader {
+    #[cfg(windows)]
+    fn so_far(&self) -> String {
+        self.text
+            .lock()
+            .map(|text| text.clone())
+            .unwrap_or_default()
+    }
+}
+
 impl Stopper {
     pub fn new() -> Self {
         Self::default()
@@ -299,6 +309,8 @@ pub async fn run_capturing_stoppable(
 
     let mut child = cmd.spawn().map_err(|source| spawn_error(command, source))?;
     let pid = child.id();
+    #[cfg(windows)]
+    let job = windows_job::Job::holding(&child);
 
     // Drained continuously: a full pipe would block the installer, and the output is what
     // explains a failure afterwards.
@@ -325,8 +337,6 @@ pub async fn run_capturing_stoppable(
                     libc_killpg(pid as i32, 2); // SIGINT
                 }
             }
-            #[cfg(not(unix))]
-            let _ = pid;
 
             // Signals miss the wineserver that daemonized out of the group. Scoped to this prefix,
             // so another game's install is untouched.
@@ -340,16 +350,13 @@ pub async fn run_capturing_stoppable(
                 }
             }
 
-            // Grace first: `flatpak-spawn` forwards signals over D-Bus, and an early SIGKILL
-            // leaves the host process running.
-            if tokio::time::timeout(STOP_GRACE, child.wait()).await.is_err() {
-                tracing::warn!(
-                    ?pid,
-                    "the installer ignored the stop signal; killing it outright"
-                );
-                let _ = child.kill().await;
-                let _ = child.wait().await;
+            // A setup's helpers do the work, and Windows has no signal to ask them nicely with.
+            #[cfg(windows)]
+            if let Some(job) = &job {
+                job.terminate();
             }
+
+            end_tree(&mut child, pid).await;
 
             Ok(CapturedRun {
                 // No code: it did not exit, it was ended.
@@ -359,6 +366,30 @@ pub async fn run_capturing_stoppable(
             })
         }
     }
+}
+
+/// Waits for a tree that was asked to stop, then kills what is left of it. Grace first: a game
+/// may be saving, and `flatpak-spawn` forwards signals over D-Bus.
+async fn end_tree(child: &mut Child, pid: Option<u32>) {
+    let gone = async {
+        let _ = child.wait().await;
+        #[cfg(unix)]
+        if let Some(group) = pid {
+            wait_for_empty_group(group).await;
+        }
+    };
+    if tokio::time::timeout(STOP_GRACE, gone).await.is_ok() {
+        return;
+    }
+    tracing::warn!(?pid, "the stop was ignored; killing what is left");
+    #[cfg(unix)]
+    if let Some(group) = pid {
+        // SAFETY: `killpg` with a group we created; a failure here is not fatal.
+        unsafe {
+            libc_killpg(group as i32, 9); // SIGKILL
+        }
+    }
+    let _ = child.kill().await;
 }
 
 /// A pipe being read into a buffer the caller can take even if the read never ends.
@@ -376,16 +407,30 @@ where
     let text = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
     let into = text.clone();
     let task = tokio::spawn(async move {
-        use tokio::io::AsyncBufReadExt;
-        let mut lines = tokio::io::BufReader::new(pipe).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
+        each_line(pipe, |line| {
             if let Ok(mut buffer) = into.lock() {
-                buffer.push_str(&line);
+                buffer.push_str(line);
                 buffer.push('\n');
             }
-        }
+        })
+        .await;
     });
     Reader { text, task }
+}
+
+/// Reads a pipe to its end, whatever the encoding: giving up on a line that is not UTF-8
+/// closes the pipe, and the program dies on its next write.
+async fn each_line<R>(pipe: R, mut take: impl FnMut(&str))
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncBufReadExt;
+    let mut reader = tokio::io::BufReader::new(pipe);
+    let mut line = Vec::new();
+    while matches!(reader.read_until(b'\n', &mut line).await, Ok(read) if read > 0) {
+        take(String::from_utf8_lossy(&line).trim_end_matches(['\n', '\r']));
+        line.clear();
+    }
 }
 
 /// Takes what a reader collected, waiting briefly first: a surviving descendant then costs
@@ -425,10 +470,10 @@ fn spawn_error(command: &ResolvedCommand, source: std::io::Error) -> CoreError {
 
 /// Runs a program as administrator through the shell, where UAC asks for consent. The
 /// elevated process is not our child, so only its exit code comes back.
-pub async fn run_elevated(command: &ResolvedCommand) -> CoreResult<CapturedRun> {
+pub async fn run_elevated(command: &ResolvedCommand, stop: &Stopper) -> CoreResult<CapturedRun> {
     #[cfg(not(windows))]
     {
-        let _ = command;
+        let _ = (command, stop);
         Err(CoreError::Other(
             "running a program as administrator is a Windows-only thing".to_string(),
         ))
@@ -436,36 +481,104 @@ pub async fn run_elevated(command: &ResolvedCommand) -> CoreResult<CapturedRun> 
 
     #[cfg(windows)]
     {
-        // Base64-encoded so nothing in the script has to survive PowerShell's quoting.
-        let script = elevation_script(command);
-        let output = Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-EncodedCommand",
-                &encode_command(&script),
-            ])
-            // Without this a console window flashes up behind the consent dialog.
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .await
+        let mut child = powershell(&elevation_script(command))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .map_err(|source| {
                 CoreError::Other(format!("could not ask for administrator rights: {source}"))
             })?;
+        let out = child.stdout.take().map(collect);
+        let mut err = child.stderr.take().map(collect);
 
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-        if output.status.code() == Some(EXIT_UAC_REFUSED) {
-            return Err(CoreError::Other(
+        let ended = tokio::select! {
+            status = child.wait() => Some(status?),
+            _ = stop.wait() => None,
+        };
+        let Some(status) = ended else {
+            let printed = out.as_ref().map(Reader::so_far).unwrap_or_default();
+            stop_elevated(&mut child, elevated_pid(&printed)).await?;
+            return Ok(CapturedRun {
+                status: None,
+                stdout: String::new(),
+                stderr: finish(&mut err).await,
+            });
+        };
+
+        let stderr = finish(&mut err).await;
+        match status.code() {
+            Some(EXIT_UAC_REFUSED) => Err(CoreError::Other(
                 "The administrator prompt was dismissed, so the program did not run.".to_string(),
-            ));
+            )),
+            Some(EXIT_NOT_STARTED) => Err(CoreError::Other(format!(
+                "Could not start the program as administrator. {}",
+                stderr.trim()
+            ))),
+            // Its own output stays empty: what was printed is only the process id.
+            status => Ok(CapturedRun {
+                status,
+                stdout: String::new(),
+                stderr,
+            }),
         }
-
-        Ok(CapturedRun {
-            status: output.status.code(),
-            stdout: String::new(),
-            stderr,
-        })
     }
+}
+
+/// Ends an elevated program. Only another elevated one may, so Windows asks once more.
+#[cfg(windows)]
+async fn stop_elevated(waiting: &mut Child, pid: Option<u32>) -> CoreResult<()> {
+    if let Some(pid) = pid {
+        let _ = powershell(&elevation_script(&taskkill(pid))).output().await;
+    }
+    let ended = tokio::time::timeout(STOP_GRACE, waiting.wait())
+        .await
+        .is_ok();
+    // Without an id the consent dialog is still open, and goes with the script that asked.
+    let _ = waiting.kill().await;
+    if ended || pid.is_none() {
+        return Ok(());
+    }
+    Err(CoreError::Other(
+        "It runs as administrator and could not be stopped. Close it yourself.".to_string(),
+    ))
+}
+
+#[cfg(any(windows, test))]
+fn taskkill(pid: u32) -> ResolvedCommand {
+    let args = ["/PID", &pid.to_string(), "/T", "/F"];
+    ResolvedCommand {
+        program: "taskkill.exe".into(),
+        args: args.iter().map(std::ffi::OsString::from).collect(),
+        env: std::collections::BTreeMap::new(),
+        working_dir: None,
+    }
+}
+
+/// The process id the elevation script printed. .NET may put a byte order mark before it.
+#[cfg(any(windows, test))]
+fn elevated_pid(printed: &str) -> Option<u32> {
+    printed
+        .lines()
+        .next()?
+        .trim_matches(|c: char| !c.is_ascii_digit())
+        .parse()
+        .ok()
+}
+
+/// A script on its way to PowerShell, base64-encoded so nothing in it has to survive quoting.
+#[cfg(windows)]
+fn powershell(script: &str) -> Command {
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-EncodedCommand",
+        &encode_command(script),
+    ])
+    // Without this a console window flashes up behind the consent dialog.
+    .creation_flags(CREATE_NO_WINDOW)
+    .stdin(Stdio::null());
+    cmd
 }
 
 /// Windows' flag for "start this process without a console window".
@@ -478,38 +591,107 @@ pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const EXIT_UAC_REFUSED: i32 = 223;
 
 #[cfg(any(windows, test))]
-/// A PowerShell single-quoted string: `'` doubles and nothing else is special, which suits
-/// a Windows path full of backslashes.
-fn ps_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
+/// What the script exits with when the program did not start for any other reason.
+const EXIT_NOT_STARTED: i32 = 224;
+
+#[cfg(any(windows, test))]
+/// Windows' `ERROR_CANCELLED`, which the shell reports for a dismissed consent dialog.
+const ERROR_CANCELLED: i32 = 1223;
+
+/// A PowerShell single-quoted string, where only quotes are special. PowerShell also reads the
+/// curly ones as quotes, and game titles are full of them.
+pub(crate) fn ps_quote(value: &str) -> String {
+    let mut quoted = String::from('\'');
+    for c in value.chars() {
+        if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+            quoted.push(c);
+        }
+        quoted.push(c);
+    }
+    quoted.push('\'');
+    quoted
 }
 
 #[cfg(any(windows, test))]
+/// Prints the process id, waits, and exits as the program did. Through .NET, since
+/// `Start-Process` hides which error it was.
 fn elevation_script(command: &ResolvedCommand) -> String {
-    let mut script =
-        String::from("$ErrorActionPreference = 'Stop'; try { $process = Start-Process -FilePath ");
-    script.push_str(&ps_quote(&command.program.to_string_lossy()));
+    let with_env = (!command.env.is_empty()).then(|| with_environment(command));
+    let command = with_env.as_ref().unwrap_or(command);
 
-    // One string: Windows PowerShell joins an array here without quoting, splitting paths at spaces.
+    let mut script = String::from(
+        "$ErrorActionPreference = 'Stop'; \
+         try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch { }; \
+         try { $info = New-Object System.Diagnostics.ProcessStartInfo; \
+         $info.UseShellExecute = $true; $info.Verb = 'runas'; ",
+    );
+    let mut set = |name: &str, value: &str| {
+        script.push_str(&format!("$info.{name} = {}; ", ps_quote(value)));
+    };
+    set("FileName", &command.program.to_string_lossy());
     if !command.args.is_empty() {
-        script.push_str(" -ArgumentList ");
-        script.push_str(&ps_quote(&windows_command_line(&command.args)));
+        set("Arguments", &windows_command_line(&command.args));
     }
-
     if let Some(dir) = &command.working_dir {
-        script.push_str(" -WorkingDirectory ");
-        script.push_str(&ps_quote(&dir.to_string_lossy()));
+        set("WorkingDirectory", &dir.to_string_lossy());
     }
-
-    script.push_str(" -Verb RunAs -Wait -PassThru }");
-    // Distinguish a dismissed consent dialog (a refusal) from a program failure.
+    if with_env.is_some() {
+        set("WindowStyle", "Hidden");
+    }
     script.push_str(&format!(
-        " catch {{ exit {EXIT_UAC_REFUSED} }}; if ($null -eq $process.ExitCode) {{ exit 0 }}; exit $process.ExitCode"
+        "$process = [System.Diagnostics.Process]::Start($info) }} \
+         catch {{ $e = $_.Exception; \
+         while ($e) {{ if ($e.NativeErrorCode -eq {ERROR_CANCELLED}) {{ exit {EXIT_UAC_REFUSED} }}; \
+         $reason = $e.Message; $e = $e.InnerException }}; \
+         [Console]::Error.WriteLine($reason); exit {EXIT_NOT_STARTED} }}; \
+         if ($null -eq $process) {{ exit 0 }}; \
+         [Console]::Out.WriteLine($process.Id); $process.WaitForExit(); \
+         if ($null -eq $process.ExitCode) {{ exit 0 }}; exit $process.ExitCode"
     ));
     script
 }
 
-/// Adds the arguments, with NSIS's `/D=` left unquoted where Windows would quote a path with spaces.
+#[cfg(any(windows, test))]
+/// The same program behind an elevated PowerShell that sets its variables first: the shell
+/// starts elevated programs with a fresh environment, so ours would be lost.
+fn with_environment(command: &ResolvedCommand) -> ResolvedCommand {
+    let mut script = String::from("$ErrorActionPreference = 'Stop'; ");
+    for (name, value) in &command.env {
+        script.push_str(&format!(
+            "[Environment]::SetEnvironmentVariable({}, {}); ",
+            ps_quote(name),
+            ps_quote(value)
+        ));
+    }
+    script.push_str(&format!(
+        "$info = New-Object System.Diagnostics.ProcessStartInfo; \
+         $info.UseShellExecute = $false; $info.FileName = {}; $info.Arguments = {}; ",
+        ps_quote(&command.program.to_string_lossy()),
+        ps_quote(&windows_command_line(&command.args)),
+    ));
+    if let Some(dir) = &command.working_dir {
+        script.push_str(&format!(
+            "$info.WorkingDirectory = {}; ",
+            ps_quote(&dir.to_string_lossy())
+        ));
+    }
+    script.push_str(
+        "$process = [System.Diagnostics.Process]::Start($info); \
+         $process.WaitForExit(); exit $process.ExitCode",
+    );
+    ResolvedCommand {
+        program: "powershell.exe".into(),
+        args: ["-NoProfile", "-NonInteractive", "-EncodedCommand"]
+            .into_iter()
+            .map(std::ffi::OsString::from)
+            .chain([encode_command(&script).into()])
+            .collect(),
+        env: std::collections::BTreeMap::new(),
+        working_dir: None,
+    }
+}
+
+/// Adds the arguments, with NSIS's folder switches left unquoted where Windows would quote a path with spaces.
 fn add_args(cmd: &mut Command, args: &[std::ffi::OsString]) {
     #[cfg(windows)]
     if let Some((last, rest)) = args.split_last() {
@@ -523,9 +705,9 @@ fn add_args(cmd: &mut Command, args: &[std::ffi::OsString]) {
 }
 
 #[cfg(any(windows, test))]
-/// NSIS reads `/D=` to the end of the line and keeps quotes as part of the folder name.
+/// NSIS reads `/D=` and `_?=` to the end of the line and keeps quotes as part of the folder name.
 fn is_verbatim(arg: &str, last: bool) -> bool {
-    last && arg.starts_with("/D=")
+    last && (arg.starts_with("/D=") || arg.starts_with("_?="))
 }
 
 #[cfg(any(windows, test))]
@@ -621,8 +803,9 @@ pub struct Supervisor {
     /// exits, while a game it handed off to may still be running in that group.
     #[cfg(unix)]
     group: Option<u32>,
+    /// `None` when Windows refused one, which leaves only the process we started to watch.
     #[cfg(windows)]
-    job: windows_job::Job,
+    job: Option<windows_job::Job>,
 }
 
 type SharedTail = std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<String>>>;
@@ -673,11 +856,7 @@ impl Supervisor {
         })?;
 
         #[cfg(windows)]
-        let job = {
-            let job = windows_job::Job::new()?;
-            job.assign(&child)?;
-            job
-        };
+        let job = windows_job::Job::holding(&child);
 
         let stderr: SharedTail = std::sync::Arc::new(std::sync::Mutex::new(
             std::collections::VecDeque::with_capacity(ERROR_TAIL_LINES),
@@ -685,20 +864,19 @@ impl Supervisor {
         let reader = child.stderr.take().map(|pipe| {
             let sink = stderr.clone();
             tokio::spawn(async move {
-                use tokio::io::AsyncBufReadExt;
-                let mut lines = tokio::io::BufReader::new(pipe).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
+                each_line(pipe, |line| {
                     // Filtered on the way in, so hours of GPU warnings don't push out the failure.
-                    if line.trim().is_empty() || is_noise(&line) {
-                        continue;
+                    if line.trim().is_empty() || is_noise(line) {
+                        return;
                     }
                     if let Ok(mut buffer) = sink.lock() {
                         if buffer.len() == ERROR_TAIL_LINES {
                             buffer.pop_front();
                         }
-                        buffer.push_back(line);
+                        buffer.push_back(line.to_string());
                     }
-                }
+                })
+                .await;
             })
         });
 
@@ -723,15 +901,8 @@ impl Supervisor {
     pub async fn wait(mut self) -> CoreResult<Session> {
         let status = self.child.wait().await?;
 
-        // The process we spawned is gone, but a bootstrapper may have handed off to the
-        // real game. Its process group says when that is over here, the job on Windows.
-        #[cfg(unix)]
-        if let Some(group) = self.group {
-            wait_for_empty_group(group).await;
-        }
+        self.wait_for_empty_tree().await;
         self.drain_stderr().await;
-        #[cfg(windows)]
-        self.job.wait_for_empty().await?;
 
         Ok(Session {
             duration: self.started.elapsed(),
@@ -759,23 +930,14 @@ impl Supervisor {
         };
 
         if let Some(status) = exited {
-            // A bootstrapper exits first and leaves the game in its group, so the session
-            // lasts until the group is empty, and a stop meanwhile still has to end it.
-            #[cfg(unix)]
-            let stopped_after_handoff = match self.group {
-                Some(group) => tokio::select! {
-                    _ = wait_for_empty_group(group) => false,
-                    _ = stop.wait() => true,
-                },
-                None => false,
+            // A stop after a bootstrapper handed off still has to end the game.
+            let stopped_after_handoff = tokio::select! {
+                _ = self.wait_for_empty_tree() => false,
+                _ = stop.wait() => true,
             };
-            #[cfg(not(unix))]
-            let stopped_after_handoff = false;
 
             if !stopped_after_handoff {
                 self.drain_stderr().await;
-                #[cfg(windows)]
-                self.job.wait_for_empty().await?;
                 return Ok(Session {
                     duration: self.started.elapsed(),
                     end: SessionEnd::Exited {
@@ -798,9 +960,24 @@ impl Supervisor {
         self.terminate().await
     }
 
+    /// A bootstrapper exits first and leaves the game behind, in its process group here and
+    /// its job on Windows, so the session lasts until that is empty.
+    async fn wait_for_empty_tree(&self) {
+        #[cfg(unix)]
+        if let Some(group) = self.group {
+            wait_for_empty_group(group).await;
+        }
+        #[cfg(windows)]
+        if let Some(job) = &self.job {
+            job.wait_for_empty().await;
+        }
+    }
+
     pub async fn terminate(mut self) -> CoreResult<Session> {
         #[cfg(windows)]
-        self.job.terminate()?;
+        if let Some(job) = &self.job {
+            job.terminate();
+        }
 
         #[cfg(unix)]
         if let Some(pid) = self.group {
@@ -811,6 +988,9 @@ impl Supervisor {
             }
         }
 
+        #[cfg(unix)]
+        end_tree(&mut self.child, self.group).await;
+        #[cfg(not(unix))]
         let _ = self.child.kill().await;
         self.drain_stderr().await;
         Ok(Session {
@@ -852,7 +1032,7 @@ extern "C" {
 
 /// How often to look for a game still running after the program we started has exited.
 #[cfg(unix)]
-const GROUP_POLL: std::time::Duration = std::time::Duration::from_millis(500);
+const GROUP_POLL: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// Wait until nothing is left in a process group. A bootstrapper that hands off to the real
 /// game exits first, and the game is still in the group.
@@ -939,34 +1119,140 @@ extern "C" {
     fn setrlimit(resource: i32, rlim: *const RLimit) -> i32;
 }
 
-/// Windows process handling. Only the spawned process is awaited, so a game behind a
-/// bootstrapper undercounts playtime until Job Objects land.
+/// The Job Object a program and everything it starts belong to. It never kills on close, so
+/// quitting Gameyfin leaves a running game alone.
 #[cfg(windows)]
 mod windows_job {
-    use crate::error::CoreResult;
     use tokio::process::Child;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicProcessIdList,
+        QueryInformationJobObject, TerminateJobObject,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
 
-    pub struct Job;
+    const POLL: std::time::Duration = std::time::Duration::from_millis(500);
+    const MAX_LISTED: usize = 256;
 
-    impl Job {
-        pub fn new() -> CoreResult<Self> {
-            Ok(Self)
-        }
+    pub struct Job(HANDLE);
 
-        pub fn assign(&self, _child: &Child) -> CoreResult<()> {
-            Ok(())
-        }
+    // SAFETY: a job handle is only a number to the kernel, which any thread may use.
+    unsafe impl Send for Job {}
+    // SAFETY: as above, and every call taking it is thread-safe.
+    unsafe impl Sync for Job {}
 
-        /// No-op until Job Objects land; `Child::wait` has already returned by here.
-        pub async fn wait_for_empty(&self) -> CoreResult<()> {
-            Ok(())
-        }
-
-        /// `Child::kill` handles the spawned process; descendants are not yet reached.
-        pub fn terminate(&self) -> CoreResult<()> {
-            Ok(())
+    impl Drop for Job {
+        fn drop(&mut self) {
+            // SAFETY: the handle is ours and closed once.
+            unsafe { CloseHandle(self.0) };
         }
     }
+
+    /// `JOBOBJECT_BASIC_PROCESS_ID_LIST` with room for more than its one id.
+    #[repr(C)]
+    struct ProcessList {
+        assigned: u32,
+        listed: u32,
+        ids: [usize; MAX_LISTED],
+    }
+
+    impl Job {
+        /// A job holding `child`, or `None`: supervision is no reason to fail a launch.
+        pub fn holding(child: &Child) -> Option<Self> {
+            let process = child.raw_handle()?;
+            // SAFETY: both pointers may be null, for default security and no name.
+            let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+            if handle.is_null() {
+                let error = std::io::Error::last_os_error();
+                tracing::warn!(%error, "could not create a job for the program");
+                return None;
+            }
+            let job = Self(handle);
+            // SAFETY: both handles are open, `child` keeping its own alive.
+            if unsafe { AssignProcessToJobObject(job.0, process as HANDLE) } == 0 {
+                let error = std::io::Error::last_os_error();
+                tracing::warn!(%error, "could not track what the program starts");
+                return None;
+            }
+            Some(job)
+        }
+
+        pub async fn wait_for_empty(&self) {
+            while self.is_busy() {
+                tokio::time::sleep(POLL).await;
+            }
+        }
+
+        pub fn terminate(&self) {
+            // SAFETY: the handle is an open job.
+            if unsafe { TerminateJobObject(self.0, 1) } == 0 {
+                let error = std::io::Error::last_os_error();
+                tracing::warn!(%error, "could not end the program's processes");
+            }
+        }
+
+        fn is_busy(&self) -> bool {
+            let mut list = ProcessList {
+                assigned: 0,
+                listed: 0,
+                ids: [0; MAX_LISTED],
+            };
+            // SAFETY: `list` has the documented layout and its real size is passed along.
+            let read = unsafe {
+                QueryInformationJobObject(
+                    self.0,
+                    JobObjectBasicProcessIdList,
+                    std::ptr::from_mut(&mut list).cast(),
+                    std::mem::size_of::<ProcessList>() as u32,
+                    std::ptr::null_mut(),
+                )
+            };
+            if read == 0 {
+                // Too many to list is busy; any other failure must not hold the session open.
+                return list.assigned as usize > MAX_LISTED;
+            }
+            list.ids[..(list.listed as usize).min(MAX_LISTED)]
+                .iter()
+                .any(|id| !image_of(*id as u32).is_some_and(|path| super::is_browser(&path)))
+        }
+    }
+
+    /// The program a process runs.
+    fn image_of(id: u32) -> Option<String> {
+        // SAFETY: a plain query, whose handle is closed below.
+        let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, id) };
+        if process.is_null() {
+            return None;
+        }
+        let mut buffer = [0u16; 1024];
+        let mut length = buffer.len() as u32;
+        // SAFETY: `length` is the buffer's size in characters.
+        let named =
+            unsafe { QueryFullProcessImageNameW(process, 0, buffer.as_mut_ptr(), &mut length) };
+        // SAFETY: opened above and closed once.
+        unsafe { CloseHandle(process) };
+        (named != 0).then(|| String::from_utf16_lossy(&buffer[..length as usize]))
+    }
+}
+
+/// Whether a path is a web browser. A game that opened a page leaves one in its job, which
+/// must not count as playing.
+#[cfg(any(windows, test))]
+fn is_browser(path: &str) -> bool {
+    const BROWSERS: [&str; 8] = [
+        "chrome.exe",
+        "msedge.exe",
+        "firefox.exe",
+        "brave.exe",
+        "opera.exe",
+        "vivaldi.exe",
+        "librewolf.exe",
+        "zen.exe",
+    ];
+    let name = path.rsplit(['\\', '/']).next().unwrap_or(path);
+    BROWSERS.iter().any(|b| name.eq_ignore_ascii_case(b))
 }
 
 #[cfg(test)]
@@ -1208,15 +1494,15 @@ mod tests {
         command.working_dir = Some(std::path::PathBuf::from("C:\\Downloads\\(76) Game"));
 
         let script = elevation_script(&command);
-        assert!(script.contains("-Verb RunAs"), "got: {script}");
-        assert!(script.contains("-Wait"), "got: {script}");
+        assert!(script.contains("$info.Verb = 'runas'"), "got: {script}");
+        assert!(script.contains("$process.WaitForExit()"), "got: {script}");
         // A single string, or Windows PowerShell splits the folder at its space.
         assert!(
-            script.contains("-ArgumentList '/SP- \"/DIR=C:\\Games\\(76) Game\"'"),
+            script.contains("$info.Arguments = '/SP- \"/DIR=C:\\Games\\(76) Game\"'"),
             "got: {script}"
         );
         assert!(
-            script.contains("-WorkingDirectory 'C:\\Downloads\\(76) Game'"),
+            script.contains("$info.WorkingDirectory = 'C:\\Downloads\\(76) Game'"),
             "got: {script}"
         );
         // A dismissed consent dialog has to be distinguishable from a failed install.
@@ -1252,10 +1538,130 @@ mod tests {
     }
 
     #[test]
-    fn a_program_without_arguments_gets_no_empty_argument_list() {
-        // `Start-Process -ArgumentList` with nothing after it is a syntax error.
+    fn an_elevated_program_keeps_its_variables() {
+        // The shell gives it a fresh environment, so they travel in a script of their own.
+        let mut command = command("C:\\game.exe", &["-windowed"]);
+        let plain = elevation_script(&command);
+        assert!(
+            plain.contains("$info.FileName = 'C:\\game.exe'"),
+            "got: {plain}"
+        );
+
+        command.env.insert("DXVK_HUD".into(), "it\u{2019}s".into());
+        let script = elevation_script(&command);
+        assert!(
+            script.contains("$info.FileName = 'powershell.exe'"),
+            "got: {script}"
+        );
+        let inner = with_environment(&command);
+        let expected = "$ErrorActionPreference = 'Stop'; \
+             [Environment]::SetEnvironmentVariable('DXVK_HUD', 'it\u{2019}\u{2019}s'); ";
+        // Base64 of a prefix is a prefix, up to the last incomplete group.
+        let prefix = encode_command(expected);
+        let encoded = inner.args.last().unwrap().to_string_lossy().into_owned();
+        assert!(encoded.starts_with(&prefix[..prefix.len() - 4]));
+    }
+
+    #[test]
+    fn a_refused_prompt_is_told_apart_from_a_program_that_did_not_start() {
         let script = elevation_script(&command("C:\\setup.exe", &[]));
-        assert!(!script.contains("-ArgumentList"), "got: {script}");
+        assert!(script.contains(&format!(
+            "-eq {ERROR_CANCELLED}) {{ exit {EXIT_UAC_REFUSED} }}"
+        )));
+        assert!(script.contains(&format!("exit {EXIT_NOT_STARTED} }}")));
+    }
+
+    #[test]
+    fn the_elevated_process_id_is_read_past_a_byte_order_mark() {
+        assert_eq!(elevated_pid("\u{feff}4242\r\n"), Some(4242));
+        assert_eq!(elevated_pid(""), None);
+        assert_eq!(
+            windows_command_line(&taskkill(4242).args),
+            "/PID 4242 /T /F"
+        );
+    }
+
+    #[test]
+    fn a_browser_the_game_opened_is_not_the_game() {
+        assert!(is_browser("C:\\Program Files\\Google\\Chrome\\chrome.exe"));
+        assert!(is_browser("C:\\x\\MSEdge.exe"));
+        assert!(!is_browser("C:\\Games\\Chrome Hearts\\game.exe"));
+    }
+
+    /// One invalid byte used to close the pipe, and the program died on its next line.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn output_that_is_not_utf8_does_not_kill_the_program() {
+        let script = "printf 'caf\\351\\n' >&2; sleep 0.3; echo later >&2; sleep 0.1; \
+                      echo last >&2; exit 5";
+        let supervisor = Supervisor::spawn(&command("/bin/sh", &["-c", script])).unwrap();
+        let session = supervisor.wait().await.unwrap();
+        assert_eq!(session.end, SessionEnd::Exited { code: Some(5) });
+        assert_eq!(session.error_output, "caf\u{fffd}\nlater\nlast");
+
+        let run =
+            run_capturing_stoppable(&command("/bin/sh", &["-c", script]), None, &Stopper::new())
+                .await
+                .unwrap();
+        assert_eq!(run.status, Some(5));
+        assert_eq!(run.stderr, "caf\u{fffd}\nlater\nlast\n");
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn a_stopped_game_has_time_to_save() {
+        let marker = std::env::temp_dir().join(format!("gameyfin-saved-{}", std::process::id()));
+        let _ = std::fs::remove_file(&marker);
+        let script = format!(
+            "trap 'sleep 1; touch {}; exit 0' TERM; while :; do sleep 0.1; done",
+            marker.display()
+        );
+        let supervisor = Supervisor::spawn(&command("/bin/sh", &["-c", &script])).unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let session = supervisor.terminate().await.unwrap();
+
+        assert_eq!(session.end, SessionEnd::Terminated);
+        assert!(marker.exists(), "it was killed before it could save");
+        let _ = std::fs::remove_file(&marker);
+    }
+
+    /// Killing only the process we started left a game that ignores the signal running.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn a_stop_kills_everything_that_ignores_it() {
+        let script = "trap '' TERM INT; sh -c 'sleep 300' & sleep 300";
+        let supervisor = Supervisor::spawn(&command("/bin/sh", &["-c", script])).unwrap();
+        let group = supervisor.pid().unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        supervisor.terminate().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), wait_for_empty_group(group))
+            .await
+            .expect("something outlived the stop");
+    }
+
+    #[tokio::test]
+    #[cfg(windows)]
+    async fn a_session_lasts_until_what_the_launcher_started_is_over() {
+        let handoff = ["/C", "start", "/B", "ping", "-n", "4", "127.0.0.1"];
+        let supervisor = Supervisor::spawn(&command("cmd.exe", &handoff)).unwrap();
+        let session = supervisor.wait().await.unwrap();
+        assert!(session.duration >= Duration::from_secs(2), "{session:?}");
+    }
+
+    #[tokio::test]
+    #[cfg(windows)]
+    async fn stopping_after_a_handoff_ends_the_game_on_windows() {
+        let handoff = ["/C", "start", "/B", "ping", "-n", "60", "127.0.0.1"];
+        let supervisor = Supervisor::spawn(&command("cmd.exe", &handoff)).unwrap();
+        let stop = Stopper::new();
+        let stopper = stop.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            stopper.stop();
+        });
+        let session = supervisor.wait_or_stop(&stop, None).await.unwrap();
+        assert_eq!(session.end, SessionEnd::Terminated);
+        assert!(session.duration < Duration::from_secs(20), "{session:?}");
     }
 
     #[tokio::test]

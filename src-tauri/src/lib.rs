@@ -18,6 +18,7 @@ mod persist;
 mod progress;
 mod proton;
 mod rendering;
+mod sandbox;
 mod saves;
 mod server_watch;
 mod settings;
@@ -297,6 +298,7 @@ pub fn run() {
             }
             // Found once: the bundled umu-run cannot move while the app runs.
             proton::remember_launcher(app.handle());
+            sandbox::repair_autostart(app.handle());
             // Reconnecting before the window asks lands a returning user on their library.
             tauri::async_runtime::spawn(start_up(app.handle().clone(), launched_hidden));
             Ok(())

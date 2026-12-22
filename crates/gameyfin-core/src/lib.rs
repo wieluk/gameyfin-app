@@ -47,7 +47,7 @@ pub use extract::{extract, extract_with, ArchiveKind, ExtractProgress, TarCompre
 pub use graphics::{Component, InstalledGraphics};
 pub use install::InstallLayout;
 pub use installer::{identify, InstallerKind};
-pub use launch::{needs_proton, resolve_command, LaunchConfig, ResolvedCommand, Runtime};
+pub use launch::{is_msi, needs_proton, resolve_command, LaunchConfig, ResolvedCommand, Runtime};
 pub use payload::{classify, methods_for, InstallMethod, Payload};
 pub use prefix::{
     dpi_for_screen, games_drive_path, map_drive, map_drive_letter, windows_safe_name, wine_root,

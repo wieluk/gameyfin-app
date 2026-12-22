@@ -361,7 +361,7 @@ export function PrefixSection() {
             const target = confirming;
             setConfirming(null);
             void action.run(async () => {
-              await backend.deletePrefix(target.gameId);
+              await backend.deletePrefix(target.gameId, target.path);
               await prefixes.refetch();
             });
           }}

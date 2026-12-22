@@ -58,6 +58,10 @@ impl InstallerKind {
 }
 
 pub fn identify(path: &Path) -> CoreResult<InstallerKind> {
+    // The markers inside a package name what built it, not what it accepts.
+    if crate::launch::is_msi(path) {
+        return Ok(InstallerKind::Unknown);
+    }
     // The markers sit in the stub near the start, but repacks can push them further in,
     // so a few megabytes are scanned rather than a fixed header.
     const SCAN_LIMIT: usize = 4 * 1024 * 1024;

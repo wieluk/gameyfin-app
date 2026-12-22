@@ -304,7 +304,7 @@ fn release_from(
     })
 }
 
-/// Download, verify and unpack a build, replacing the older build of its family.
+/// Download, verify and unpack a build. The older one of its family goes with [`remove_replaced`].
 pub async fn install<F>(
     config_dir: &Path,
     http: &reqwest::Client,
@@ -373,19 +373,29 @@ where
     let _ = std::fs::remove_dir_all(&staging);
     let _ = std::fs::remove_file(&archive);
 
-    // One build per family: games pinned to the old one follow it to the new one.
-    for old in installed(config_dir)
-        .into_iter()
-        .filter(|b| b.family == Some(release.family) && b.name != name)
-    {
-        let _ = std::fs::remove_dir_all(&old.path);
-    }
-
     Ok(InstalledProton {
         family: Some(release.family),
         name,
         path: destination,
     })
+}
+
+/// Keeps one build per family, the newest: games pinned to an older one follow it there. One a
+/// game still runs on stays until a later call.
+pub fn remove_replaced(config_dir: &Path, in_use: &[PathBuf]) {
+    let mut kept = Vec::new();
+    for build in installed(config_dir) {
+        let Some(family) = build.family else {
+            continue;
+        };
+        if !kept.contains(&family) {
+            kept.push(family);
+        } else if in_use.contains(&build.path) {
+            tracing::info!(name = %build.name, "a game still runs on this replaced Proton build");
+        } else if let Err(e) = std::fs::remove_dir_all(&build.path) {
+            tracing::warn!(name = %build.name, "could not remove a replaced Proton build: {e}");
+        }
+    }
 }
 
 /// The unpacked build: the directory holding the `proton` script, at the top or one down.
@@ -443,6 +453,26 @@ mod tests {
             family: ProtonFamily::of_name(name),
             path: PathBuf::from("/builds").join(name),
         }
+    }
+
+    #[test]
+    fn a_replaced_build_goes_once_no_game_runs_on_it() {
+        let dir = scratch("replaced");
+        let root = proton_root(&dir);
+        for name in ["GE-Proton10-1", "GE-Proton10-2", "UMU-Proton-10.0-1"] {
+            std::fs::create_dir_all(root.join(name)).unwrap();
+            std::fs::write(root.join(name).join("proton"), b"#!/usr/bin/env python3").unwrap();
+        }
+        let names = || {
+            let mut names: Vec<_> = installed(&dir).into_iter().map(|b| b.name).collect();
+            names.sort();
+            names
+        };
+        remove_replaced(&dir, &[root.join("GE-Proton10-1")]);
+        assert_eq!(names().len(), 3);
+        remove_replaced(&dir, &[]);
+        assert_eq!(names(), ["GE-Proton10-2", "UMU-Proton-10.0-1"]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
