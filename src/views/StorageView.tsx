@@ -47,9 +47,9 @@ export function StorageView() {
       <div className="grid gap-3 xl:grid-cols-2">
         {roots.data?.map(r => {
           const files = items.filter(i => i.root === r.path);
-          const total = files.reduce((s,i) => s + i.bytes, 0);
+          const total = files.reduce((s,i) => s + (i.bytes ?? 0), 0);
           const segments = categories.map(([name,color]) => ({ name, color,
-            bytes: files.reduce((s,i) => s + (i.category === name ? i.bytes : 0), 0) }));
+            bytes: files.reduce((s,i) => s + (i.category === name ? i.bytes ?? 0 : 0), 0) }));
           return <section key={r.path} className="rounded-xl border border-default-200 bg-content1 p-4">
             <h3 className="flex items-center gap-2 text-sm font-medium">
               <Icon name="drive" className="h-4 w-4 shrink-0 text-foreground/65" />
@@ -100,7 +100,7 @@ export function StorageView() {
               <p className="truncate text-xs text-foreground/60" title={i.path}>{i.path}</p>
             </div>
             <span className="w-20 text-xs text-foreground/65">{i.category}</span>
-            <strong className="w-20 text-right text-xs font-medium tabular-nums">{formatBytes(i.bytes)}</strong>
+            <strong className="w-20 text-right text-xs font-medium tabular-nums">{i.bytes === null ? "Unreadable" : formatBytes(i.bytes)}</strong>
             <div className="flex w-38 justify-end gap-2">
               {entry && installed && <MoveGame entry={entry} />}
               {canDelete && <Button size="sm" variant="destructive" disabled={action.busy} onClick={() => setDeleting(i)}>Delete</Button>}
@@ -111,7 +111,7 @@ export function StorageView() {
       </div>
     </div>
     {deleting && <ConfirmDialog title="Delete download?" body={<>
-      Remove the archive and unpacked files in this folder ({formatBytes(deleting.bytes)})?
+      Remove the archive and unpacked files in this folder{deleting.bytes === null ? "" : ` (${formatBytes(deleting.bytes)})`}?
       <p className="my-2 break-all">{deleting.path}</p>
       Installed games and saves are kept.
     </>} confirmLabel="Delete download" onCancel={() => setDeleting(null)} onConfirm={() => clean(deleting)} />}

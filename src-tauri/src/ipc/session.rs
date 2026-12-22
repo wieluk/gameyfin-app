@@ -31,6 +31,8 @@ pub struct ConnectionStatus {
     pub offline: bool,
     pub server_url: Option<String>,
     pub username: Option<String>,
+    /// Which library on this PC is open. Unlike the address, it stays when the server moves.
+    pub profile: usize,
     /// None when nothing is stored to sign in with.
     pub login: Option<LoginKind>,
 }
@@ -63,6 +65,7 @@ pub async fn connection_status(state: State<'_, AppState>) -> CommandResult<Conn
         offline,
         server_url: settings.server_url,
         username: settings.username,
+        profile: settings.active_profile,
         login,
     })
 }
@@ -88,19 +91,17 @@ pub async fn probe_server(state: State<'_, AppState>, url: String) -> CommandRes
 pub async fn set_server_url(state: State<'_, AppState>, url: String) -> CommandResult<String> {
     let normalized = auth_flow::normalize_url(&url)
         .ok_or_else(|| CommandError::msg("That does not look like a valid address."))?;
-    let switching = state.settings().server_url.as_deref() != Some(normalized.as_str());
-    let _account = state.changing_account()?;
-    if switching {
-        // The old session and catalogue belong to the other server.
-        state.revoke_device_token().await;
-        state.disconnect();
-        state.forget_catalog().await;
+    if state.settings().server_url.as_deref() == Some(normalized.as_str()) {
+        return Ok(normalized);
     }
+    let _account = state.changing_account()?;
+    // The old session and catalogue belong to the other server.
+    state.revoke_device_token().await;
+    state.disconnect();
+    state.forget_catalog().await;
     state
         .set_settings(|s| {
-            if switching {
-                s.clear_session();
-            }
+            s.clear_session();
             s.server_url = Some(normalized.clone());
         })
         .await?;
@@ -159,7 +160,13 @@ pub async fn poll_login(app: AppHandle, state: State<'_, AppState>) -> CommandRe
         ))));
     };
 
-    let _account = state.changing_account()?;
+    // Signing back in to the same account must work while its game runs.
+    let same_account = !state.settings().select_profile(&url, &user.username);
+    let (_shared, _alone) = if same_account {
+        (Some(state.account.read().await), None)
+    } else {
+        (None, Some(state.changing_account()?))
+    };
     if state.settings().server_url.as_deref() != Some(&url) {
         return Err(CommandError::msg("The server changed. Sign in again."));
     }
@@ -173,8 +180,7 @@ pub async fn poll_login(app: AppHandle, state: State<'_, AppState>) -> CommandRe
             tracing::debug!("could not revoke the replaced API key: {e}");
         }
     }
-    let mut next = state.settings();
-    if next.select_profile(&url, &user.username) {
+    if !same_account {
         state.disconnect();
         state.forget_catalog().await;
     }
@@ -202,6 +208,26 @@ pub async fn poll_login(app: AppHandle, state: State<'_, AppState>) -> CommandRe
         window_open: false,
         detail: None,
     })
+}
+
+/// Earlier addresses of this username, in case the server only moved.
+#[tauri::command]
+pub async fn previous_servers(state: State<'_, AppState>) -> CommandResult<Vec<String>> {
+    Ok(state.settings().previous_servers())
+}
+
+#[tauri::command]
+pub async fn keep_library(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    server: String,
+) -> CommandResult<()> {
+    let _account = state.changing_account()?;
+    state.update_settings(|s| s.keep_library(&server)).await?;
+    state.load_profile(&state.settings()).await;
+    state.queue_wake.notify_one();
+    super::notify(&app);
+    Ok(())
 }
 
 /// Clears the sign-in data and its session, or the app stays signed in as the account being

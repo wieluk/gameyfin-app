@@ -8,6 +8,8 @@ vi.mock("@/lib/useTauriEvent", () => ({ useTauriEvent: () => undefined }));
 
 const settings = { libraryRoot: null as string | null, deviceName: null as string | null };
 const updateSettings = vi.fn(async (_patch: unknown) => {});
+const keepLibrary = vi.fn(async (_server: string) => {});
+let previous: string[] = [];
 
 vi.mock("@/lib/backend", () => ({
   backend: {
@@ -15,6 +17,8 @@ vi.mock("@/lib/backend", () => ({
     cancelLogin: async () => {},
     pollLogin: async () => ({ signedIn: true, windowOpen: false, detail: null }),
     getSettings: async () => settings,
+    previousServers: async () => previous,
+    keepLibrary: (server: string) => keepLibrary(server),
     suggestLibraryRoot: async () => "/home/me/Games",
     detectedDeviceName: async () => "desk",
     updateSettings: (patch: unknown) => updateSettings(patch),
@@ -40,6 +44,8 @@ describe("WelcomeView", () => {
     settings.libraryRoot = null;
     settings.deviceName = null;
     updateSettings.mockClear();
+    keepLibrary.mockClear();
+    previous = [];
   });
 
   it("starts at the server step on a first run", () => {
@@ -58,6 +64,19 @@ describe("WelcomeView", () => {
     fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
     await waitFor(() => expect(onComplete).toHaveBeenCalled(), POLLED);
     expect(onStarted).toHaveBeenCalled();
+    expect(updateSettings).not.toHaveBeenCalled();
+  });
+
+  it("offers the library of an earlier address instead of a new folder", async () => {
+    previous = ["http://lan.example"];
+    const { onComplete } = show("https://games.example");
+
+    fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Keep the library from http://lan.example" }, POLLED),
+    );
+    await waitFor(() => expect(onComplete).toHaveBeenCalled());
+    expect(keepLibrary).toHaveBeenCalledWith("http://lan.example");
     expect(updateSettings).not.toHaveBeenCalled();
   });
 

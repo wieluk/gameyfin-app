@@ -168,6 +168,9 @@ fn non_blank(value: &str) -> Option<String> {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct Profile {
     server: String,
+    /// Other addresses of the same server.
+    #[serde(default)]
+    aliases: Vec<String>,
     username: String,
     roots: Vec<String>,
     #[serde(default)]
@@ -183,6 +186,13 @@ pub struct Profile {
     queue: Vec<crate::ipc::queue::Job>,
     #[serde(default)]
     paused: bool,
+}
+
+impl Profile {
+    fn owned_by(&self, server: &str, username: &str) -> bool {
+        self.username == username
+            && (self.server == server || self.aliases.iter().any(|alias| alias == server))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ts_rs::TS)]
@@ -556,11 +566,26 @@ impl Settings {
             });
             return false;
         }
-        let roots = self.library_roots();
-        let old = &mut self.profiles[self.active_profile];
-        if old.server == server && old.username == username {
+        let owned = |p: &Profile| p.owned_by(server, username);
+        if owned(&self.profiles[self.active_profile]) {
             return false;
         }
+        let index = self.profiles.iter().position(owned).unwrap_or_else(|| {
+            self.profiles.push(Profile {
+                server: server.to_owned(),
+                username: username.to_owned(),
+                sync: true,
+                ..Default::default()
+            });
+            self.profiles.len() - 1
+        });
+        self.switch_to(index);
+        true
+    }
+
+    fn switch_to(&mut self, index: usize) {
+        let roots = self.library_roots();
+        let old = &mut self.profiles[self.active_profile];
         old.roots = roots;
         old.backend = self.save_backend;
         old.folder = self.save_folder.take();
@@ -571,20 +596,8 @@ impl Settings {
         old.sync = self.save_sync_enabled;
         old.queue = std::mem::take(&mut self.queue);
         old.paused = self.queue_paused;
-        self.active_profile = self
-            .profiles
-            .iter()
-            .position(|p| p.server == server && p.username == username)
-            .unwrap_or_else(|| {
-                self.profiles.push(Profile {
-                    server: server.to_owned(),
-                    username: username.to_owned(),
-                    sync: true,
-                    ..Default::default()
-                });
-                self.profiles.len() - 1
-            });
-        let next = self.profiles[self.active_profile].clone();
+        self.active_profile = index;
+        let next = self.profiles[index].clone();
         self.library_root = None;
         self.extra_library_roots.clear();
         self.set_library_roots(next.roots);
@@ -597,7 +610,43 @@ impl Settings {
         self.save_sync_enabled = next.sync;
         self.queue = next.queue;
         self.queue_paused = next.paused;
-        true
+    }
+
+    /// Addresses this username signed in at before, offered while the new one has no library.
+    pub fn previous_servers(&self) -> Vec<String> {
+        if !self.library_roots().is_empty() {
+            return Vec::new();
+        }
+        self.profiles
+            .iter()
+            .enumerate()
+            .filter(|(i, p)| *i != self.active_profile && !p.server.is_empty())
+            .filter(|(_, p)| Some(&p.username) == self.username.as_ref())
+            .map(|(_, p)| p.server.clone())
+            .collect()
+    }
+
+    /// The server moved, or has a second address: both then open the library of `server`.
+    pub fn keep_library(&mut self, server: &str) -> Result<(), String> {
+        let unknown = "That library is no longer available.";
+        if !self.previous_servers().iter().any(|s| s == server) {
+            return Err(unknown.into());
+        }
+        let (Some(address), Some(username)) = (self.server_url.clone(), self.username.clone())
+        else {
+            return Err(unknown.into());
+        };
+        let index = self
+            .profiles
+            .iter()
+            .position(|p| p.server == server && p.username == username)
+            .ok_or(unknown)?;
+        let emptied = self.active_profile;
+        self.switch_to(index);
+        // Blanked, not removed: the position names a profile's folder and its shortcuts.
+        self.profiles[emptied] = Profile::default();
+        self.profiles[index].aliases.push(address);
+        Ok(())
     }
 
     pub fn check_root_owner(&self, root: &str) -> Result<(), String> {
@@ -771,6 +820,41 @@ mod tests {
         assert_eq!(s.webdav_password.as_deref(), Some("old"));
         assert!(s.queue_paused);
         assert_eq!(s.queue[0].root.as_deref(), Some("/one"));
+    }
+
+    #[test]
+    fn a_server_that_moved_keeps_its_library_at_both_addresses() {
+        let mut s = Settings {
+            server_url: Some("http://lan".into()),
+            username: Some("sam".into()),
+            library_root: Some("/games".into()),
+            webdav_password: Some("secret".into()),
+            ..Settings::default()
+        };
+        assert!(s.previous_servers().is_empty());
+        let sign_in = |s: &mut Settings, server: &str, username: &str| {
+            s.clear_session();
+            s.server_url = Some(server.into());
+            let changed = s.select_profile(server, username);
+            s.username = Some(username.into());
+            changed
+        };
+        assert!(sign_in(&mut s, "https://domain", "alex"));
+        assert!(s.previous_servers().is_empty());
+        assert!(sign_in(&mut s, "https://domain", "sam"));
+        assert_eq!(s.previous_servers(), ["http://lan"]);
+        assert!(s.keep_library("http://other").is_err());
+
+        s.keep_library("http://lan").unwrap();
+        assert_eq!(s.active_profile, 0);
+        assert_eq!(s.library_root.as_deref(), Some("/games"));
+        assert_eq!(s.webdav_password.as_deref(), Some("secret"));
+        assert!(s.check_root_owner("/games").is_ok());
+        assert!(!sign_in(&mut s, "http://lan", "sam"));
+        assert!(!sign_in(&mut s, "https://domain", "sam"));
+        assert!(sign_in(&mut s, "https://domain", "alex"));
+        assert!(sign_in(&mut s, "https://domain", "sam"));
+        assert_eq!(s.library_root.as_deref(), Some("/games"));
     }
 
     use super::*;

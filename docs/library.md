@@ -141,7 +141,9 @@ the compatibility prefix**. Saves the game kept inside it go too, unless they we
 
 If a game disappears from the server, its installation stays in **Installed**. Expand its
 options and choose **Link to a server game** to assign its files to a replacement listing.
-This renames only the installation folder. Save backups, prefixes and play history stay
+Until then, Gameyfin still backs up its saves after you play. With saves stored on the
+Gameyfin server, those backups stay on this PC, since the server refuses them.
+Linking renames only the installation folder. Save backups, prefixes and play history stay
 with the original game ID.
 
 ## Storage
@@ -169,6 +171,10 @@ Gameyfin.
 Each server and account has separate games folders, downloads and save settings. The
 first account keeps the existing library. When switching accounts, choose a separate
 games folder and wait for active games and transfers to finish before signing out.
+
+If your server's address changes, sign in at the new one and choose **Keep the library from**
+the old address. Both addresses then open the same library, which also suits a server you
+reach under one address at home and another outside.
 
 Folders Gameyfin does not manage, such as a game copied in by hand, are listed
 at the bottom of **Installed** and **Downloads** under **Not linked to a game**.

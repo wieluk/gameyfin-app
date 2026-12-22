@@ -7,6 +7,10 @@ export type ConnectionStatus = { configured: boolean, authenticated: boolean,
  */
 offline: boolean, serverUrl: string | null, username: string | null, 
 /**
+ * Which library on this PC is open. Unlike the address, it stays when the server moves.
+ */
+profile: number, 
+/**
  * None when nothing is stored to sign in with.
  */
 login: LoginKind | null, };

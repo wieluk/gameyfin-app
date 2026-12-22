@@ -108,6 +108,7 @@ const answers: Record<string, unknown> = {
     offline: false,
     serverUrl: "https://demo.invalid",
     username: "demo",
+    profile: 0,
     login: "api-key",
   },
   collections: [],

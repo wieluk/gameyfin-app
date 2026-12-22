@@ -111,6 +111,38 @@ impl GameRecord {
     pub fn existing_staging(&self) -> Option<PathBuf> {
         self.extracted_dir.clone().filter(|d| d.exists())
     }
+
+    /// The game as this PC knows it, for one the server no longer lists.
+    pub fn local_game(self, id: i64) -> Option<gameyfin_api::Game> {
+        let path = self
+            .install_dir
+            .as_ref()
+            .filter(|p| has_content(p))
+            .cloned()
+            .or_else(|| {
+                self.existing_archive()
+                    .or_else(|| self.existing_staging())
+                    .or_else(|| {
+                        self.partial_download
+                            .as_ref()
+                            .map(|p| p.destination.clone())
+                    })
+                    .and_then(|p| p.parent().map(Path::to_owned))
+            })?;
+        let title = self
+            .title
+            .or_else(|| {
+                path.file_name()?
+                    .to_str()
+                    .map(|name| name.trim_start_matches(&format!("({id}) ")).to_owned())
+            })
+            .unwrap_or_else(|| format!("Game {id}"));
+        Some(gameyfin_api::Game {
+            id,
+            title,
+            ..Default::default()
+        })
+    }
 }
 
 /// Setup programs inside a directory, relative to it. Walks the tree, so call it rarely.
@@ -371,6 +403,8 @@ pub struct Claim {
     library: SharedLibraryState,
     game_id: i64,
     id: u64,
+    /// A failure to show again afterwards.
+    failure: Option<Activity>,
 }
 
 impl Drop for Claim {
@@ -380,7 +414,18 @@ impl Drop for Claim {
             .get(&self.game_id)
             .is_some_and(|slot| slot.claim == self.id && slot.activity.is_busy())
         {
-            activity.remove(&self.game_id);
+            match self.failure.take() {
+                Some(activity_before) => {
+                    let slot = Slot {
+                        claim: 0,
+                        activity: activity_before,
+                    };
+                    activity.insert(self.game_id, slot);
+                }
+                None => {
+                    activity.remove(&self.game_id);
+                }
+            }
         }
     }
 }
@@ -419,32 +464,7 @@ impl LibraryState {
             .collect::<Vec<_>>();
         records
             .into_iter()
-            .filter_map(|(id, r)| {
-                let path = r
-                    .install_dir
-                    .as_ref()
-                    .filter(|p| has_content(p))
-                    .cloned()
-                    .or_else(|| {
-                        r.existing_archive()
-                            .or_else(|| r.existing_staging())
-                            .or_else(|| r.partial_download.as_ref().map(|p| p.destination.clone()))
-                            .and_then(|p| p.parent().map(Path::to_owned))
-                    })?;
-                let title = r
-                    .title
-                    .or_else(|| {
-                        path.file_name()?
-                            .to_str()
-                            .map(|name| name.trim_start_matches(&format!("({id}) ")).to_owned())
-                    })
-                    .unwrap_or_else(|| format!("Game {id}"));
-                Some(gameyfin_api::Game {
-                    id,
-                    title,
-                    ..Default::default()
-                })
-            })
+            .filter_map(|(id, r)| r.local_game(id))
             .collect()
     }
 
@@ -590,6 +610,21 @@ impl LibraryState {
         }
     }
 
+    /// A claim for work the user did not ask for, which leaves a failure they have yet to read.
+    pub fn claim_in_background(
+        self: &Arc<Self>,
+        game_id: i64,
+        activity: Activity,
+    ) -> Option<Claim> {
+        let failure = read(&self.activity)
+            .get(&game_id)
+            .map(|slot| slot.activity.clone())
+            .filter(|activity| !activity.is_busy());
+        let mut claim = self.claim(game_id, activity)?;
+        claim.failure = failure;
+        Some(claim)
+    }
+
     /// Marks a game busy. `None` when it already is.
     pub fn claim(self: &Arc<Self>, game_id: i64, activity: Activity) -> Option<Claim> {
         let mut slots = write(&self.activity);
@@ -611,6 +646,7 @@ impl LibraryState {
             library: self.clone(),
             game_id,
             id,
+            failure: None,
         })
     }
 
@@ -1161,6 +1197,29 @@ mod tests {
             GameState::Installed { staging_present: false, ref staging_setups, .. } if staging_setups.is_empty()
         ));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn work_in_the_background_leaves_an_unread_failure() {
+        let state = Arc::new(LibraryState::default());
+        state.fail(5, Stage::Launch, "boom");
+        let claim = state
+            .claim_in_background(5, Activity::preparing("x"))
+            .unwrap();
+        assert!(state.is_busy(5));
+        assert!(state.claim(5, Activity::installing()).is_none());
+        drop(claim);
+        assert!(!state.is_busy(5));
+        assert!(
+            matches!(state.state_of(5), GameState::Failed { message, .. } if message == "boom")
+        );
+
+        drop(
+            state
+                .claim_in_background(6, Activity::preparing("x"))
+                .unwrap(),
+        );
+        assert!(matches!(state.state_of(6), GameState::NotInstalled));
     }
 
     #[test]

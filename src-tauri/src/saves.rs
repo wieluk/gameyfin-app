@@ -63,6 +63,8 @@ struct GameContext {
     redirects: Vec<Redirect>,
     /// Whether this game runs as a Windows program here. `None` when nothing on disk says.
     runs_as_windows: Option<bool>,
+    /// The server no longer has the game.
+    unlisted: bool,
 }
 
 impl GameContext {
@@ -156,7 +158,7 @@ fn runs_as_windows(record: &GameRecord, install_dir: &Path, prefix_dir: &Path) -
 }
 
 async fn context(state: &AppState, game_id: i64) -> CommandResult<GameContext> {
-    let game = state.game(game_id).await?;
+    let (game, unlisted) = state.game_or_local(game_id).await?;
     let layout = InstallLayout::new(crate::ipc::root_for_game(state, game_id)?);
     let record = state.library().record(game_id);
     let install_dir = record
@@ -187,6 +189,7 @@ async fn context(state: &AppState, game_id: i64) -> CommandResult<GameContext> {
             .collect(),
         runs_as_windows,
         title: game.title,
+        unlisted,
     })
 }
 
@@ -1616,11 +1619,20 @@ async fn do_backup(
         .library()
         .update_record(game_id, |r| r.saves.unpublished = true)
         .await;
-    if watch.is_some_and(SyncWatch::skipped) {
+    // Gameyfin refuses saves for a game it no longer has; a folder or WebDAV takes them.
+    let refused = context.unlisted && settings.save_backend == SaveBackend::Server;
+    if refused || watch.is_some_and(SyncWatch::skipped) {
         tracing::info!(
             game_id,
-            "the upload was skipped; the backup stays on this PC"
+            refused,
+            "not uploading; the backup stays on this PC"
         );
+        if refused {
+            state
+                .library()
+                .update_record(game_id, |r| r.saves.upload_pending = false)
+                .await;
+        }
         return Ok(SaveSyncState::LocalNewer {
             local_at: context.record_saves.last_backup_at.clone(),
         });
@@ -3093,10 +3105,16 @@ pub async fn retry_pending_uploads(app: AppHandle) {
         let state = app.state::<AppState>();
         let account = state.account.read().await;
         let settings = state.settings();
-        if settings.has_session() && settings.save_sync_enabled && settings.sync_saves_on_exit {
+        // Known to be out of reach: scanning now would only keep the game from starting.
+        let out_of_reach = settings.save_backend == SaveBackend::Server && state.is_unreachable();
+        if settings.has_session()
+            && settings.save_sync_enabled
+            && settings.sync_saves_on_exit
+            && !out_of_reach
+        {
             for game_id in state.library().pending_uploads() {
                 // Mid-session saves are not finished; the exit uploads them anyway.
-                let Some(_claim) = state.library().claim(
+                let Some(claim) = state.library().claim_in_background(
                     game_id,
                     crate::library_state::Activity::preparing("Retrying save upload"),
                 ) else {
@@ -3105,7 +3123,12 @@ pub async fn retry_pending_uploads(app: AppHandle) {
                 if !state.library().record(game_id).saves.upload_pending {
                     continue;
                 }
-                match do_backup(&app, &state, game_id, false, None).await {
+                // Told both ways, or Play would look ready and do nothing.
+                crate::ipc::notify_state(&app, game_id);
+                let retried = do_backup(&app, &state, game_id, false, None).await;
+                drop(claim);
+                crate::ipc::notify(&app);
+                match retried {
                     Ok(next) => {
                         tracing::info!(game_id, ?next, "uploaded a save left from playing offline");
                         if save_sync::needs_attention(&next) {

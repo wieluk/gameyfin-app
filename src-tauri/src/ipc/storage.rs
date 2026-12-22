@@ -20,10 +20,12 @@ pub struct DiskItem {
     category: String,
     game_id: Option<i64>,
     path: String,
-    bytes: u64,
+    /// None when it could not be read.
+    bytes: Option<u64>,
 }
 
-fn usage(roots: Vec<String>) -> io::Result<Vec<DiskItem>> {
+/// One unreadable folder is reported as such, so the rest still shows.
+fn usage(roots: Vec<String>) -> Vec<DiskItem> {
     let mut items = vec![];
     for root in roots {
         let layout = InstallLayout::new(&root);
@@ -33,21 +35,19 @@ fn usage(roots: Vec<String>) -> io::Result<Vec<DiskItem>> {
             ("Prefixes", layout.prefixes_root()),
             ("Saves", layout.saves_root()),
         ] {
-            if !dir.try_exists()? || dir.is_symlink() {
+            if dir.is_symlink() {
                 continue;
             }
-            for entry in fs::read_dir(dir)? {
-                let path = entry?.path();
-                if path.is_symlink() {
-                    continue;
-                }
-                let bytes = if path.is_dir() {
-                    gameyfin_core::extract::directory_size(&path)?
-                } else {
-                    fs::metadata(&path)?.len()
+            let mut add = |path: &Path, game_id, measured: io::Result<u64>| {
+                let bytes = match measured {
+                    Ok(bytes) => Some(bytes),
+                    // Moved or finished while it was being measured.
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+                    Err(e) => {
+                        tracing::warn!(?path, "could not measure: {e}");
+                        None
+                    }
                 };
-                let game_id = InstallLayout::game_id_from_dir(&path)
-                    .or_else(|| path.file_stem()?.to_str()?.parse().ok());
                 items.push(DiskItem {
                     root: root.clone(),
                     category: category.into(),
@@ -55,17 +55,40 @@ fn usage(roots: Vec<String>) -> io::Result<Vec<DiskItem>> {
                     path: path.display().to_string(),
                     bytes,
                 });
+            };
+            let entries = match fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(e) => {
+                    add(&dir, None, Err(e));
+                    continue;
+                }
+            };
+            for path in entries.flatten().map(|entry| entry.path()) {
+                if path.is_symlink() {
+                    continue;
+                }
+                let measured = if path.is_dir() {
+                    gameyfin_core::extract::directory_size(&path)
+                } else {
+                    fs::metadata(&path).map(|meta| meta.len())
+                };
+                let game_id = InstallLayout::game_id_from_dir(&path)
+                    .or_else(|| path.file_stem()?.to_str()?.parse().ok());
+                add(&path, game_id, measured);
             }
         }
     }
     items.sort_by_key(|i| std::cmp::Reverse(i.bytes));
-    Ok(items)
+    items
 }
 
 #[tauri::command]
 pub async fn disk_usage(state: State<'_, AppState>) -> CommandResult<Vec<DiskItem>> {
     let roots = state.settings().library_roots();
-    blocking("Could not measure the games folders", move || usage(roots)).await
+    blocking("Could not measure the games folders", move || {
+        Ok::<_, std::convert::Infallible>(usage(roots))
+    })
+    .await
 }
 
 type Paths = Vec<(PathBuf, PathBuf)>;
@@ -328,6 +351,32 @@ mod tests {
         fs::remove_dir_all(base).unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_folder_does_not_hide_the_other_sizes() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let layout = InstallLayout::new(&base);
+        let (open, shut) = (layout.install_dir(1, "Open"), layout.install_dir(2, "Shut"));
+        fs::create_dir_all(&open).unwrap();
+        fs::create_dir_all(&shut).unwrap();
+        fs::write(open.join("game"), b"data").unwrap();
+        fs::write(layout.downloads_root(), b"not a folder").unwrap();
+        fs::set_permissions(&shut, fs::Permissions::from_mode(0o000)).unwrap();
+        // Root reads it anyway.
+        let readable = fs::read_dir(&shut).is_ok();
+        let items = usage(vec![base.display().to_string()]);
+        fs::set_permissions(&shut, fs::Permissions::from_mode(0o755)).unwrap();
+        let bytes = |path: &Path| {
+            let path = path.display().to_string();
+            items.iter().find(|i| i.path == path).unwrap().bytes
+        };
+        assert_eq!(bytes(&open), Some(4));
+        assert_eq!(bytes(&shut), readable.then_some(0));
+        assert_eq!(bytes(&layout.downloads_root()), None);
+        fs::remove_dir_all(base).unwrap();
+    }
+
     #[tokio::test]
     async fn moving_preserves_originals_until_commit_and_never_replaces_a_game() {
         let base = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
@@ -362,12 +411,11 @@ mod tests {
         assert_eq!(restored.record(1).install_dir.as_ref(), Some(new));
         assert_eq!(
             usage(vec![base.join("b").display().to_string()])
-                .unwrap()
                 .iter()
                 .find(|i| i.category == "Games")
                 .unwrap()
                 .bytes,
-            4
+            Some(4)
         );
         fs::remove_dir_all(base).unwrap();
     }

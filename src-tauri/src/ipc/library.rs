@@ -42,9 +42,10 @@ pub async fn list_entries(state: State<'_, AppState>) -> CommandResult<Vec<Libra
     if !settings.has_session() {
         return Err(CommandError::NotConnected);
     }
-    let mut games = match state.games().await {
-        Ok(games) => games,
-        Err(_) if state.client().is_none() || state.is_unreachable() => Vec::new(),
+    // Without any list, nothing says a game is gone from the server.
+    let (mut games, listed) = match state.games().await {
+        Ok(games) => (games, true),
+        Err(_) if state.client().is_none() || state.is_unreachable() => (Vec::new(), false),
         Err(e) => return Err(e.into()),
     };
     let library = state.library();
@@ -88,7 +89,7 @@ pub async fn list_entries(state: State<'_, AppState>) -> CommandResult<Vec<Libra
                         minutes_played: record.minutes_played,
                         last_played_at: record.last_played_at.clone(),
                         archive_present: record.existing_archive().is_some(),
-                        local_only: (!catalog.contains(&game.id)).then_some(true),
+                        local_only: (listed && !catalog.contains(&game.id)).then_some(true),
                         state: match queued.iter().position(|job| job.id == game.id) {
                             Some(i) if !library.is_busy(game.id) => {
                                 GameState::Queued { position: i + 1 }

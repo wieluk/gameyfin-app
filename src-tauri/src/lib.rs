@@ -333,6 +333,8 @@ pub fn run() {
             ipc::session::add_library_root,
             ipc::session::remove_library_root,
             ipc::session::set_default_library_root,
+            ipc::session::previous_servers,
+            ipc::session::keep_library,
             ipc::session::list_libraries,
             ipc::library::list_entries,
             ipc::queue::start_download,

@@ -13,7 +13,8 @@ export function withMember(ids: number[], id: number, present: boolean) {
 
 export function useCollections() {
   const { data: account } = useStatus();
-  const key = "gameyfin.collections." + JSON.stringify([account?.serverUrl, account?.username]);
+  // By library rather than address, so the lists stay when the server moves.
+  const key = `gameyfin.collections.${account?.profile ?? 0}`;
   const [local, setLocal] = useState(() => readStored<Collection[]>(key, []));
   const [filter, setFilter] = useState("");
   const action = useAction();

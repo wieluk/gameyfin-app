@@ -96,7 +96,7 @@ pub async fn set_shortcut(
     enabled: bool,
 ) -> CommandResult<()> {
     let home = home()?;
-    let title = state.game(game_id).await?.title;
+    let title = state.game_or_local(game_id).await?.0.title;
     let icon_path = gameyfin_core::icon::path_for(&state.config_dir().join(ICON_DIR), game_id);
 
     if !enabled {
@@ -231,7 +231,7 @@ pub async fn set_steam_shortcut(
     enabled: bool,
 ) -> CommandResult<String> {
     let home = home()?;
-    let game = state.game(game_id).await?;
+    let (game, _) = state.game_or_local(game_id).await?;
     let mut shortcut = steam_shortcut_for(game_id, &game.title)?;
     shortcut
         .launch_options

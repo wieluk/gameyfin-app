@@ -393,8 +393,10 @@ function LibraryStep({ onDone, onBack }: { onDone: () => void; onBack: () => voi
   const [device, setDevice] = useState("");
   const [error, setError] = useState<string | null>(null);
   const action = useAction();
+  const [previous, setPrevious] = useState<string[]>([]);
 
   useEffect(() => {
+    backend.previousServers().then(setPrevious).catch(() => undefined);
     // Only as a starting point: a suggestion that arrives late must not overwrite
     // whatever the user has started typing. A folder chosen before comes first.
     backend
@@ -420,9 +422,33 @@ function LibraryStep({ onDone, onBack }: { onDone: () => void; onBack: () => voi
     if (done) onDone();
   }
 
+  async function keep(server: string) {
+    setError(null);
+    const done = await action.run(async () => {
+      await backend.keepLibrary(server);
+      return true;
+    });
+    if (done) onDone();
+  }
+
   return (
     <div className="flex flex-col gap-3">
       <BackLink onClick={onBack} />
+
+      {previous.length > 0 && (
+        <section className="flex flex-col gap-2 rounded-lg border border-primary/30 bg-primary/10 px-3 py-3">
+          <h2 className="text-sm font-medium text-foreground">Did your server's address change?</h2>
+          <p className="text-xs text-foreground/70">
+            Keep the installed games, playtime and settings from an earlier address. Only do this if
+            it is the same server. Otherwise choose a new games folder below.
+          </p>
+          {previous.map((server) => (
+            <Button key={server} disabled={action.busy} onClick={() => void keep(server)}>
+              <span className="min-w-0 truncate">Keep the library from {server}</span>
+            </Button>
+          ))}
+        </section>
+      )}
       <label className="text-xs font-medium text-foreground/60" htmlFor="library-root">
         Games folder
       </label>
@@ -466,7 +492,7 @@ function LibraryStep({ onDone, onBack }: { onDone: () => void; onBack: () => voi
         Shown beside saves synced from this PC, so you can tell your machines apart.
       </p>
 
-      {error && <Alert>{error}</Alert>}
+      {(error ?? action.error) && <Alert>{error ?? action.error}</Alert>}
 
       <Button
         variant="primary"

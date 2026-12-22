@@ -458,15 +458,29 @@ impl AppState {
             .ok_or_else(|| CommandError::msg("That game is no longer in the library."))
     }
 
+    /// The server's entry, else what this PC recorded of a game the server no longer lists,
+    /// with `true` for the latter.
+    pub async fn game_or_local(&self, game_id: i64) -> CommandResult<(Game, bool)> {
+        if let Some(game) = self.games().await?.into_iter().find(|g| g.id == game_id) {
+            return Ok((game, false));
+        }
+        self.library()
+            .record(game_id)
+            .local_game(game_id)
+            .map(|game| (game, true))
+            .ok_or_else(|| CommandError::msg("That game is no longer in the library."))
+    }
+
     /// A game's title for messages, never failing.
     pub async fn title(&self, game_id: i64) -> String {
         self.game(game_id)
             .await
             .map(|g| g.title)
             .unwrap_or_else(|_| {
-                self.library()
-                    .record(game_id)
-                    .title
+                let record = self.library().record(game_id);
+                let title = record.title.clone();
+                title
+                    .or_else(|| record.local_game(game_id).map(|game| game.title))
                     .unwrap_or_else(|| format!("Game {game_id}"))
             })
     }
@@ -1142,6 +1156,31 @@ mod tests {
         assert!(settings.select_profile("two", "user"));
         state.load_profile(&settings).await;
         assert_eq!(state.library().record(42).minutes_played, 17);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_game_the_server_dropped_is_still_known_here() {
+        let state = AppState::default();
+        let listed = |id, title: &str| Game {
+            id,
+            title: title.into(),
+            ..Default::default()
+        };
+        let base = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let dir = gameyfin_core::InstallLayout::new(&base).install_dir(2, "Gone");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("game.exe"), b"data").unwrap();
+        *write(&state.catalog) = Some((Instant::now(), vec![listed(1, "Here")]));
+        let record = |r: &mut crate::library_state::GameRecord| r.install_dir = Some(dir);
+        state.library().update_record(2, record).await;
+
+        let (here, unlisted) = state.game_or_local(1).await.unwrap();
+        assert_eq!((here.title.as_str(), unlisted), ("Here", false));
+        let (gone, unlisted) = state.game_or_local(2).await.unwrap();
+        assert_eq!((gone.title.as_str(), unlisted), ("Gone", true));
+        assert_eq!(state.title(2).await, "Gone");
+        assert!(state.game_or_local(3).await.is_err());
         std::fs::remove_dir_all(base).unwrap();
     }
 

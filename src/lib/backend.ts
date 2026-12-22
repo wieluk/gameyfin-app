@@ -171,6 +171,10 @@ export const backend = {
   updateSettings: (patch: SettingsPatch) => invoke<void>("update_settings", { patch }),
   /** Preferences back to defaults; server, games folders and save location stay. */
   resetSettings: () => invoke<void>("reset_settings"),
+  /** Earlier addresses of the signed-in username, while this one has no library yet. */
+  previousServers: () => invoke<string[]>("previous_servers"),
+  /** Opens the library of an earlier address from this one too. */
+  keepLibrary: (server: string) => invoke<void>("keep_library", { server }),
   suggestLibraryRoot: () => invoke<string>("suggest_library_root"),
   listLibraryRoots: () => invoke<LibraryRoot[]>("list_library_roots"),
   addLibraryRoot: (path: string) => invoke<void>("add_library_root", { path }),

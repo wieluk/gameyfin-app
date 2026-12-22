@@ -93,7 +93,7 @@ export function App() {
           onComplete={onConnected}
         />
       ) : (
-        <Shell key={JSON.stringify([status.data?.serverUrl, status.data?.username])} onSignedOut={() => void queryClient.invalidateQueries({ queryKey: keys.status })} />
+        <Shell key={JSON.stringify([status.data?.serverUrl, status.data?.username, status.data?.profile])} onSignedOut={() => void queryClient.invalidateQueries({ queryKey: keys.status })} />
       )}
     </div>
   );
