@@ -20,6 +20,8 @@ pub fn http_client() -> reqwest::ClientBuilder {
     static PROVIDER: std::sync::Once = std::sync::Once::new();
     PROVIDER.call_once(|| {
         // An error only means one is installed already, which serves as well.
+        // Deprecated for lacking post-quantum keys; the alternative adds a C library to every build.
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
     reqwest::Client::builder()

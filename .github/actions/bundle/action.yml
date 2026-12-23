@@ -14,11 +14,11 @@ inputs:
 runs:
   using: composite
   steps:
-    - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+    - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
       with:
         node-version: 26
         cache: npm
-    - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+    - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
     # A tag run can only restore a cache saved on main, so one saved anywhere else is wasted.
     - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       with:
@@ -51,7 +51,7 @@ runs:
       shell: bash
       run: echo '{"bundle":{"createUpdaterArtifacts":false}}' > pr-build.json
 
-    - uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1
+    - uses: tauri-apps/tauri-action@2bdb93444bec41549fade7826d20ae1631b599eb # v1
       env:
         GITHUB_TOKEN: ${{ inputs.github-token }}
         TAURI_SIGNING_PRIVATE_KEY: ${{ inputs.signing-key }}

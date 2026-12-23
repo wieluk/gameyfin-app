@@ -42,7 +42,7 @@ inotify = "0.11"
 # UnRAR itself: Windows has no RAR tool to fall back on, and its tar.exe fails on many archives.
 unrar = "0.5.8"
 # Reads where Steam is installed, which only the registry knows, and tracks what a game starts.
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_System_JobObjects",
