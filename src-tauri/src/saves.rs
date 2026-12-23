@@ -52,6 +52,7 @@ struct GameContext {
     prefix_dir: PathBuf,
     record_saves: LocalSaveState,
     installed_at: Option<String>,
+    installed: bool,
     /// The user mapped the folders and takes saves from any system.
     any_platform: bool,
     redirects: Vec<Redirect>,
@@ -62,6 +63,11 @@ struct GameContext {
 }
 
 impl GameContext {
+    /// Neither installed nor ever matched or synced, so this PC knows nothing of its saves.
+    fn untouched(&self) -> bool {
+        !self.installed && self.record_saves == LocalSaveState::default()
+    }
+
     /// The title Ludusavi knows this game by here, which hand-set folders have to go under too.
     fn save_title(&self) -> &str {
         self.record_saves
@@ -160,6 +166,7 @@ async fn context(state: &AppState, game_id: i64) -> CommandResult<GameContext> {
         prefix_dir,
         record_saves: record.saves.clone(),
         installed_at: record.installed_at.clone(),
+        installed: record.is_installed(),
         any_platform: record.save_restore_strategy == SaveRestoreStrategy::CrossOs,
         redirects: record
             .save_redirects
@@ -877,6 +884,10 @@ async fn standing(app: &AppHandle, state: &AppState, game_id: i64) -> CommandRes
         return Ok(Standing::Settled(SaveSyncState::Off));
     }
     let context = context(state, game_id).await?;
+    // Asked before the search by title, which costs seconds for a game that is only looked at.
+    if context.untouched() && holds_nothing(state, &context, &settings).await {
+        return Ok(Standing::Settled(SaveSyncState::NeverSynced));
+    }
     let title = match resolve_saves(app, state, &context).await?.require_title() {
         Ok(title) => title,
         Err(unmatched) => return Ok(Standing::Settled(unmatched)),
@@ -896,6 +907,14 @@ async fn standing(app: &AppHandle, state: &AppState, game_id: i64) -> CommandRes
         title,
         versions,
     })
+}
+
+/// Whether the store has no version of a game. False when it could not be asked.
+async fn holds_nothing(state: &AppState, context: &GameContext, settings: &Settings) -> bool {
+    let Ok(sync) = sync_for(state, context, settings).await else {
+        return false;
+    };
+    matches!(sync.versions(context.game_id).await, Ok(versions) if versions.is_empty())
 }
 
 /// Local change by the record of the last backup: cheap, and wrong once the record is.
@@ -1304,7 +1323,7 @@ async fn overview(state: &AppState, scope: SaveScope) -> CommandResult<Vec<SaveO
     let (mut games, catalog) = match state.games().await {
         Ok(games) => {
             let ids: HashSet<i64> = games.iter().map(|g| g.id).collect();
-            (games, Some(ids))
+            (games.to_vec(), Some(ids))
         }
         Err(e) => {
             tracing::warn!("could not list the library, showing the saves of local games: {e}");
@@ -2281,7 +2300,7 @@ pub async fn scan_this_pc(
     let library = state.library();
     let mut by_recorded_title: HashMap<String, i64> = HashMap::new();
     let mut by_title: HashMap<String, i64> = HashMap::new();
-    for game in &games {
+    for game in games.iter() {
         if let Some(title) = library.record(game.id).saves.ludusavi_title {
             by_recorded_title.insert(title, game.id);
         }
@@ -3154,6 +3173,32 @@ mod tests {
         assert!(removed.installed && removed.title == "Hades");
         assert!(!removed.local_only, "a folder takes its saves");
         assert_eq!(rows.len(), 2);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn only_an_untouched_game_with_an_empty_store_skips_the_title_search() {
+        let (base, store, state) = offline_with_a_save_folder("untouched").await;
+        state.list_for_test(vec![gameyfin_api::Game {
+            id: 3,
+            title: "Tunic".into(),
+            ..Default::default()
+        }]);
+        assert!(!context(&state, 1).await.unwrap().untouched(), "installed");
+        let game = context(&state, 3).await.unwrap();
+        assert!(game.untouched());
+        assert!(holds_nothing(&state, &game, &state.settings()).await);
+
+        // A store that cannot be read says nothing about what it holds.
+        std::fs::write(store.join("3"), b"damaged").unwrap();
+        assert!(!holds_nothing(&state, &game, &state.settings()).await);
+
+        let matched = |r: &mut GameRecord| r.saves.match_attempted = true;
+        state.library().update_record(3, matched).await;
+        assert!(
+            !context(&state, 3).await.unwrap().untouched(),
+            "searched before"
+        );
         std::fs::remove_dir_all(base).unwrap();
     }
 

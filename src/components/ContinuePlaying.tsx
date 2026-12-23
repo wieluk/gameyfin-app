@@ -32,7 +32,7 @@ export function ContinuePlaying({ entries, onPlay }: {entries: LibraryEntry[]; o
         title={entry.game.title}
         className="recent-card flex min-w-45 max-w-72 flex-1 items-center gap-3 rounded-xl border border-default-200 bg-content1 pr-3 text-left hover:border-primary/60">
         <span className="h-16 w-12 shrink-0 overflow-hidden rounded-l-xl">
-          <CoverArt url={entry.coverUrl} title={entry.game.title} />
+          <CoverArt url={entry.coverUrl} title={entry.game.title} sizes="48px" />
         </span>
         <span className="min-w-0 flex-1">
           <span className="block truncate text-sm font-medium">{entry.game.title}</span>

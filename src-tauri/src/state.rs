@@ -23,7 +23,7 @@ const USER_AGENT: &str = concat!("Gameyfin-App/", env!("CARGO_PKG_VERSION"));
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct CachedCatalog {
-    pub games: Vec<Game>,
+    pub games: Arc<Vec<Game>>,
     pub libraries: Vec<Library>,
     /// Where the next delta sync starts, on a server that has one.
     pub games_synced_at: Option<String>,
@@ -130,10 +130,11 @@ pub struct AppState {
     /// Stops two launches downloading the same runtime into the same directory.
     runtime_lock: tokio::sync::Mutex<()>,
     /// Freshness cache: `list_entries` runs several times a second during a transfer.
-    catalog: RwLock<Option<(Instant, Vec<Game>)>>,
+    catalog: RwLock<Option<(Instant, Arc<Vec<Game>>)>>,
     /// No expiry on purpose: stale titles beat an empty library when the server is down.
     offline_catalog: RwLock<CachedCatalog>,
-    catalog_writer: tokio::sync::Mutex<()>,
+    /// Held while `catalog.json` is written. True once a sync point of this run is in it.
+    catalog_writer: tokio::sync::Mutex<bool>,
     /// Held while the catalogue is fetched, so callers arriving together share one request.
     catalog_fetch: tokio::sync::Mutex<()>,
     unreachable: AtomicBool,
@@ -326,7 +327,7 @@ impl AppState {
     }
 
     /// Fresh cache, else the server, else the offline mirror when the server is unreachable.
-    pub async fn games(&self) -> gameyfin_api::ApiResult<Vec<Game>> {
+    pub async fn games(&self) -> gameyfin_api::ApiResult<Arc<Vec<Game>>> {
         if let Some(games) = self.fresh_games() {
             return Ok(games);
         }
@@ -354,7 +355,11 @@ impl AppState {
         match client.game_catalog(previous.as_ref()).await {
             Ok(catalog) => {
                 self.set_reachable(true);
-                let games = catalog.games;
+                // An unchanged list keeps its allocation, so nothing holds the library twice.
+                let games = previous
+                    .map(|p| p.games)
+                    .filter(|known| *known == catalog.games)
+                    .unwrap_or(catalog.games);
                 *write(&self.catalog) = Some((Instant::now(), games.clone()));
                 self.remember(|cached| {
                     cached.games = games.clone();
@@ -378,7 +383,7 @@ impl AppState {
         }
     }
 
-    fn fresh_games(&self) -> Option<Vec<Game>> {
+    fn fresh_games(&self) -> Option<Arc<Vec<Game>>> {
         const TTL: Duration = Duration::from_secs(30);
         read(&self.catalog)
             .as_ref()
@@ -386,7 +391,7 @@ impl AppState {
             .map(|(_, games)| games.clone())
     }
 
-    fn stale_games(&self) -> Option<Vec<Game>> {
+    fn stale_games(&self) -> Option<Arc<Vec<Game>>> {
         read(&self.catalog)
             .as_ref()
             .map(|(_, games)| games.clone())
@@ -419,16 +424,17 @@ impl AppState {
     pub async fn game(&self, game_id: i64) -> CommandResult<Game> {
         self.games()
             .await?
-            .into_iter()
+            .iter()
             .find(|g| g.id == game_id)
+            .cloned()
             .ok_or_else(|| CommandError::msg("That game is no longer in the library."))
     }
 
     /// The server's entry, else what this PC recorded, with `true` once the server dropped it.
     pub async fn game_or_local(&self, game_id: i64) -> CommandResult<(Game, bool)> {
         let missing = match self.games().await {
-            Ok(games) => match games.into_iter().find(|g| g.id == game_id) {
-                Some(game) => return Ok((game, false)),
+            Ok(games) => match games.iter().find(|g| g.id == game_id) {
+                Some(game) => return Ok((game.clone(), false)),
                 None => None,
             },
             Err(e) => Some(e),
@@ -452,7 +458,7 @@ impl AppState {
             .unwrap_or_else(|| format!("Game {game_id}"))
     }
 
-    fn cached_games(&self) -> Option<Vec<Game>> {
+    fn cached_games(&self) -> Option<Arc<Vec<Game>>> {
         let games = read(&self.offline_catalog).games.clone();
         (!games.is_empty()).then_some(games)
     }
@@ -460,6 +466,7 @@ impl AppState {
     /// Compiled exactly where its only users are, the tests in `saves.rs`.
     #[cfg(all(test, not(windows)))]
     pub fn list_for_test(&self, games: Vec<Game>) {
+        let games = Arc::new(games);
         *write(&self.catalog) = Some((Instant::now(), games.clone()));
         write(&self.offline_catalog).games = games;
     }
@@ -471,26 +478,33 @@ impl AppState {
 
     /// Updates the offline mirror, writing it out only when something changed.
     async fn remember(&self, change: impl FnOnce(&mut CachedCatalog)) {
-        let _writer = self.catalog_writer.lock().await;
+        let mut sync_point_written = self.catalog_writer.lock().await;
+        let new_sync_point;
         let snapshot = {
             let mut cached = write(&self.offline_catalog);
-            let before = cached.clone();
+            let mut before = cached.clone();
             change(&mut cached);
+            new_sync_point = before.games_synced_at != cached.games_synced_at;
+            // A later one alone is not worth the write: the one on disk starts a complete delta.
+            if *sync_point_written {
+                before.games_synced_at.clone_from(&cached.games_synced_at);
+            }
             (before != *cached).then(|| cached.clone())
         };
         let (Some(snapshot), Some(dir)) = (snapshot, self.config_dir.get()) else {
             return;
         };
-        if let Err(e) = crate::persist::write_json(&dir.join(CATALOG_FILE), &snapshot, false).await
-        {
-            tracing::warn!("could not cache the catalogue: {e}");
+        match crate::persist::write_json(&dir.join(CATALOG_FILE), &snapshot, false).await {
+            Ok(()) => *sync_point_written |= new_sync_point,
+            Err(e) => tracing::warn!("could not cache the catalogue: {e}"),
         }
     }
 
     /// Drops the catalogue in memory and on disk, so one account's titles never outlive it.
     pub async fn forget_catalog(&self) {
         let _fetching = self.catalog_fetch.lock().await;
-        let _writer = self.catalog_writer.lock().await;
+        let mut sync_point_written = self.catalog_writer.lock().await;
+        *sync_point_written = false;
         *write(&self.catalog) = None;
         // Current, or the next start would fetch the whole library again.
         *write(&self.offline_catalog) = CachedCatalog {
@@ -1078,7 +1092,7 @@ mod tests {
         assert!(state.games().await.is_err());
 
         state
-            .remember(|c| c.games = vec![a_game(1, "Celeste")])
+            .remember(|c| c.games = vec![a_game(1, "Celeste")].into())
             .await;
 
         assert!(state.has_cached_catalog());
@@ -1145,7 +1159,7 @@ mod tests {
         let dir = gameyfin_core::InstallLayout::new(&base).install_dir(2, "Gone");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("game.exe"), b"data").unwrap();
-        *write(&state.catalog) = Some((Instant::now(), vec![listed(1, "Here")]));
+        *write(&state.catalog) = Some((Instant::now(), vec![listed(1, "Here")].into()));
         let record = |r: &mut crate::library_state::GameRecord| r.install_dir = Some(dir);
         state.library().update_record(2, record).await;
 
@@ -1246,7 +1260,7 @@ mod tests {
         assert!(state.games().await.is_err());
 
         state
-            .remember(|c| c.games = vec![a_game(1, "Celeste")])
+            .remember(|c| c.games = vec![a_game(1, "Celeste")].into())
             .await;
         assert_eq!(state.games().await.unwrap()[0].title, "Celeste");
         // The server answered, so it is not offline, and the failure is not retried at once.
@@ -1308,7 +1322,9 @@ mod tests {
         let dir = scratch("catalog");
         let state = AppState::default();
         state.set_config_dir(dir.clone());
-        state.remember(|c| c.games = vec![a_game(4, "Hades")]).await;
+        state
+            .remember(|c| c.games = vec![a_game(4, "Hades")].into())
+            .await;
         state
             .remember(|c| c.libraries = vec![shelf(1, "Main")])
             .await;
@@ -1317,6 +1333,41 @@ mod tests {
         reloaded.restore(dir.clone()).await;
         assert_eq!(reloaded.games().await.unwrap()[0].title, "Hades");
         assert_eq!(reloaded.libraries().await.unwrap()[0].name, "Main");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn only_the_first_sync_point_of_a_run_is_written_on_its_own() {
+        let dir = scratch("catalog-sync-point");
+        let state = AppState::default();
+        state.set_config_dir(dir.clone());
+        let file = dir.join(CATALOG_FILE);
+        let on_disk = || std::fs::read_to_string(&file).unwrap();
+
+        state
+            .remember(|c| c.games = vec![a_game(4, "Hades")].into())
+            .await;
+        state
+            .remember(|c| c.games_synced_at = Some("T1".into()))
+            .await;
+        assert!(
+            on_disk().contains("T1"),
+            "spares the next start a long delta"
+        );
+        state
+            .remember(|c| c.games_synced_at = Some("T2".into()))
+            .await;
+        assert!(on_disk().contains("T1"));
+        assert_eq!(
+            read(&state.offline_catalog).games_synced_at.as_deref(),
+            Some("T2")
+        );
+
+        state.remember(|c| c.games = Default::default()).await;
+        assert!(
+            on_disk().contains("T2"),
+            "written along with the next change"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1353,7 +1404,9 @@ mod tests {
         let dir = scratch("forget");
         let state = AppState::default();
         state.set_config_dir(dir.clone());
-        state.remember(|c| c.games = vec![a_game(2, "Tunic")]).await;
+        state
+            .remember(|c| c.games = vec![a_game(2, "Tunic")].into())
+            .await;
         assert!(dir.join(CATALOG_FILE).exists());
 
         state.forget_catalog().await;

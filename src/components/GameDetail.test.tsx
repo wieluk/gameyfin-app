@@ -62,3 +62,21 @@ it("keeps the save versions folded, even when a newer save waits", async () => {
   fireEvent.click(toggle);
   expect(screen.getByText("stored versions")).toBeTruthy();
 });
+
+it("asks for the save versions only when the section shows", async () => {
+  show(testEntry({ kind: "not-installed" }));
+  await waitFor(() => expect(backend.saveState).toHaveBeenCalled());
+  await Promise.resolve();
+  expect(backend.listSaveVersions).not.toHaveBeenCalled();
+});
+
+it("shows scaled photos, and the full size once opened", () => {
+  show({ ...testEntry({ kind: "not-installed" }), screenshotUrls: ["/shot.jpg"] });
+  const photo = screen.getByAltText(/photo$/);
+  expect(photo.getAttribute("srcset")).toContain("/shot.jpg?w=480 480w");
+  expect(photo.getAttribute("loading")).toBe("lazy");
+  fireEvent.click(photo);
+  const full = screen.getByRole("dialog", { name: "Photo" }).querySelector("img")!;
+  expect(full.getAttribute("src")).toBe("/shot.jpg");
+  expect(full.hasAttribute("srcset")).toBe(false);
+});

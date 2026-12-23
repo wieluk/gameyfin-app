@@ -391,7 +391,7 @@ impl GameyfinClient {
             if games.len() as u64 == total {
                 return Ok(GameCatalog {
                     synced_at: newest_update(&games).or_else(|| previous.synced_at.clone()),
-                    games,
+                    games: games.into(),
                 });
             }
             tracing::debug!(
@@ -404,7 +404,7 @@ impl GameyfinClient {
         let games: Vec<Game> = games.into_iter().map(Game::from).collect();
         Ok(GameCatalog {
             synced_at: newest_update(&games),
-            games,
+            games: games.into(),
         })
     }
 
@@ -590,7 +590,8 @@ mod tests {
                     serde_json::from_value::<GameV1>(game_v1(2, "Hades", "2026-10-02T10:00:00Z"))
                         .unwrap(),
                 ),
-            ],
+            ]
+            .into(),
             synced_at: Some("2026-10-02T10:00:00Z".into()),
         };
         let delta = server
@@ -618,7 +619,7 @@ mod tests {
             Game::from(serde_json::from_value::<GameV1>(game_v1(id, title, previous_at)).unwrap())
         };
         GameCatalog {
-            games: vec![game(1, "Celeste"), game(2, "Gone")],
+            games: vec![game(1, "Celeste"), game(2, "Gone")].into(),
             synced_at: Some(previous_at.into()),
         }
     }
@@ -687,7 +688,7 @@ mod tests {
         )
         .unwrap();
         let previous = GameCatalog {
-            games: vec![hilla],
+            games: vec![hilla].into(),
             synced_at: Some("2026-10-01T10:00:00Z".into()),
         };
         let mut v1 = game_v1(1, "Celeste", "2026-10-01T10:00:00Z");

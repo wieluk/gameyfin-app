@@ -44,7 +44,7 @@ pub async fn list_entries(state: State<'_, AppState>) -> CommandResult<Vec<Libra
     }
     // Without any list, nothing says a game is gone from the server.
     let (mut games, listed) = match state.games().await {
-        Ok(games) => (games, true),
+        Ok(games) => (games.to_vec(), true),
         Err(_) if state.client().is_none() || state.is_unreachable() => (Vec::new(), false),
         Err(e) => return Err(e.into()),
     };
@@ -224,7 +224,7 @@ pub(super) async fn begin_download(
                     },
                 );
                 if throttle.ready() {
-                    notify(&app);
+                    notify_state(&app, game_id);
                 }
             }
         };

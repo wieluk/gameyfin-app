@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Arc;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -36,7 +37,7 @@ impl Listing {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct GameCatalog {
-    pub games: Vec<Game>,
+    pub games: Arc<Vec<Game>>,
     /// The server's time at that sync, passed back as `since`. None from `getAll`.
     pub synced_at: Option<String>,
 }
@@ -88,7 +89,7 @@ impl GameyfinClient {
             return self.apply_sync(previous, sync).await;
         }
         Ok(GameCatalog {
-            games: self.get_all("GameEndpoint").await?,
+            games: Arc::new(self.get_all("GameEndpoint").await?),
             synced_at: None,
         })
     }
@@ -136,7 +137,7 @@ impl GameyfinClient {
             _ => merged(&[], changed, |_| false),
         };
         Ok(GameCatalog {
-            games,
+            games: games.into(),
             synced_at: Some(sync.server_time),
         })
     }
@@ -166,8 +167,6 @@ impl GameyfinClient {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use super::*;
     use crate::auth::DeviceTokenAuth;
 
@@ -238,7 +237,7 @@ mod tests {
             .await;
 
         let previous = GameCatalog {
-            games: vec![game(1, "Celeste"), game(2, "Hades")],
+            games: vec![game(1, "Celeste"), game(2, "Hades")].into(),
             synced_at: Some("2026-10-22T10:00:00Z".into()),
         };
         let catalog = client(&server).game_catalog(Some(&previous)).await.unwrap();

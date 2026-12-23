@@ -357,8 +357,8 @@ pub async fn list_prefixes(state: State<'_, AppState>) -> CommandResult<Vec<Pref
         .games()
         .await
         .unwrap_or_default()
-        .into_iter()
-        .map(|g| (g.id, g.title))
+        .iter()
+        .map(|g| (g.id, g.title.clone()))
         .collect();
 
     let mut entries = off_thread(move || {

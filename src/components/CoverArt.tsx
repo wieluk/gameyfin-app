@@ -1,4 +1,5 @@
 import { memo, useState } from "react";
+import { scaledSrcSet } from "@/lib/artwork";
 
 // Keep the same landscape on the shelf, the recent strip and the game header.
 const PALETTES = [
@@ -64,17 +65,15 @@ const Landscape = memo(function Landscape({ title, shape }: { title: string; sha
   );
 });
 
-export function CoverArt({ url, title, sizes, srcSet, banner, lazy }: {
+export function CoverArt({ url, title, sizes, shape = "thumb" }: {
   url?: string | null;
   title: string;
+  /** The widest it is drawn, as an `<img sizes>` value. With it a scaled copy loads, and only in view. */
   sizes?: string;
-  srcSet?: string;
-  /** Drawn across the wide header of a game's page. */
-  banner?: boolean;
-  lazy?: boolean;
+  shape?: Shape;
 }) {
   const [failed, setFailed] = useState<string | null>(null);
-  if (!url || url === failed) return <Landscape title={title} shape={banner ? "banner" : sizes ? "poster" : "thumb"} />;
-  return <img alt="" src={url} sizes={sizes} srcSet={srcSet} className="size-full object-cover"
-    loading={lazy || sizes ? "lazy" : undefined} onError={() => setFailed(url)} />;
+  if (!url || url === failed) return <Landscape title={title} shape={shape} />;
+  return <img alt="" src={url} sizes={sizes} srcSet={sizes && scaledSrcSet(url)} className="size-full object-cover"
+    loading={sizes ? "lazy" : undefined} onError={() => setFailed(url)} />;
 }

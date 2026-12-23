@@ -37,8 +37,8 @@ pub fn handle(
     });
 }
 
-/// Cover widths for the grid. The page picks the smallest at least as wide as the card.
-const THUMBNAIL_WIDTHS: [u32; 6] = [320, 480, 640, 960, 1280, 1920];
+/// Widths artwork is scaled to. The page picks the smallest at least as wide as it is drawn.
+const THUMBNAIL_WIDTHS: [u32; 7] = [160, 320, 480, 640, 960, 1280, 1920];
 
 /// The `w` a request asks for, if it is one of [`THUMBNAIL_WIDTHS`].
 fn thumbnail_width(query: Option<&str>) -> Option<u32> {
@@ -217,6 +217,7 @@ mod tests {
 
     #[test]
     fn only_known_thumbnail_widths_are_honoured() {
+        assert_eq!(thumbnail_width(Some("w=160")), Some(160));
         assert_eq!(thumbnail_width(Some("w=480")), Some(480));
         assert_eq!(thumbnail_width(Some("x=1&w=1280")), Some(1280));
         assert_eq!(thumbnail_width(Some("w=481")), None);

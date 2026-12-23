@@ -57,8 +57,7 @@ export const GameCard = memo(function GameCard({
         className="relative aspect-2/3 cursor-pointer overflow-hidden rounded-xl bg-default-200 shadow-xs ring-1 ring-default-300/40 group-hover:-translate-y-1 focus:outline-hidden focus-visible:ring-2 focus-visible:ring-primary"
         style={coverUrl ? blurhashBackground(game.cover?.blurhash) : undefined}
       >
-        <CoverArt title={game.title} url={coverUrl} sizes={coverSizes}
-          srcSet={coverUrl ? coverSrcSet(coverUrl) : undefined} />
+        <CoverArt shape="poster" title={game.title} url={coverUrl} sizes={coverSizes} />
 
         <StateBadge entry={entry} />
 
@@ -97,14 +96,6 @@ export const GameCard = memo(function GameCard({
     </article>
   );
 });
-
-/** Widths the backend scales covers to, so no full-size cover is decoded for a small tile. */
-const COVER_WIDTHS = [320, 480, 640, 960, 1280, 1920];
-
-function coverSrcSet(url: string): string {
-  const separator = url.includes("?") ? "&" : "?";
-  return COVER_WIDTHS.map((width) => `${url}${separator}w=${width} ${width}w`).join(", ");
-}
 
 /** Progress along the bottom of the cover. No blur or animated width, which would repaint it all along. */
 function Strip({

@@ -20,6 +20,7 @@ import { useDismissOnEscape } from "@/lib/useDismiss";
 import { usePadScope } from "@/lib/usePadScope";
 import { Summary } from "@/components/Summary";
 import { blurhashBackground } from "@/lib/blurhash";
+import { scaledSrcSet } from "@/lib/artwork";
 
 /** Game details as a dialog over the library, so the grid keeps its scroll and filters. */
 export function GameDetail({
@@ -162,7 +163,7 @@ function Header({ entry, onClose }: { entry: LibraryEntry; onClose: () => void }
       className={`relative shrink-0 bg-default-200 ${art ? "h-52" : "h-32"}`}
       style={art ? blurhashBackground(artHash) : undefined}
     >
-      <CoverArt banner url={art} title={entry.game.title} />
+      <CoverArt shape="banner" url={art} title={entry.game.title} />
       <div className="absolute inset-0 bg-linear-to-t from-content1 via-content1/70 to-transparent" />
 
       <div className="absolute right-3 top-3 flex gap-1.5">
@@ -336,10 +337,14 @@ function Photos({ urls, title }: { urls: string[]; title: string }) {
             className="shrink-0 overflow-hidden rounded-lg border border-default-200 transition-transform hover:scale-[1.02]"
           >
             <img
+              // Before `src`, or a browser that acts on each attribute fetches the full size too.
+              loading="lazy"
+              sizes="420px"
+              srcSet={scaledSrcSet(url)}
               src={url}
               alt={`${title} photo`}
-              loading="lazy"
-              className="h-44 w-auto object-cover"
+              // The ratio holds the place until it loads, else every photo counts as in view.
+              className="h-44 w-auto object-cover [aspect-ratio:auto_16/9]"
             />
           </button>
         ))}

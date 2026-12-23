@@ -33,10 +33,13 @@ export function GameSaves({ entry }: { entry: LibraryEntry }) {
   // What the last press achieved, which the state does not tell apart from finding nothing.
   const [outcome, setOutcome] = useState<Outcome | null>(null);
   const [open, setOpen] = useState(false);
+  // A first backup starts in the Saves tab: a line about none on every page would be noise.
+  const shown = state !== null && SHOWN_STATES.includes(state.kind);
   // The same query the list runs, read here only for the count on the toggle.
   const versions = useQuery({
     queryKey: keys.saveVersions(gameId),
     queryFn: () => backend.listSaveVersions(gameId),
+    enabled: shown,
   });
 
   // Numbered, so a slow answer for the previous game cannot overwrite a newer one.
@@ -68,8 +71,7 @@ export function GameSaves({ entry }: { entry: LibraryEntry }) {
     });
   }
 
-  // A first backup starts in the Saves tab: a line about none on every page would be noise.
-  if (!state || !SHOWN_STATES.includes(state.kind)) return null;
+  if (!shown) return null;
 
   const summary = describe(state);
   const count = versions.data?.length;

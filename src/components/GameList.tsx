@@ -80,7 +80,7 @@ export function ListFilters<T extends string>({
 export const GameThumb = memo(function GameThumb({ title, url }: { title: string; url?: string | null }) {
   return (
     <span className="block h-12 w-10 shrink-0 overflow-hidden rounded-md">
-      <CoverArt title={title} url={url} lazy />
+      <CoverArt title={title} url={url} sizes="40px" />
     </span>
   );
 });
