@@ -33,7 +33,6 @@ export function Sidebar({
     { to: "/downloads", label: "Downloads", icon: "download", badge: downloadCount || undefined },
     { to: "/installed", label: "Installed", icon: "installed" },
     { to: "/saves", label: "Saves", icon: "cloud", badge: conflictCount || undefined },
-    { to: "/storage", label: "Storage", icon: "drive" },
     { to: "/settings", label: "Settings", icon: "settings" },
   ];
 

@@ -511,6 +511,8 @@ pub struct LibraryRoot {
     pub path: String,
     pub is_default: bool,
     pub free_bytes: Option<u64>,
+    /// The whole drive's size.
+    pub total_bytes: Option<u64>,
     pub exists: bool,
 }
 
@@ -524,13 +526,15 @@ pub async fn list_library_roots(state: State<'_, AppState>) -> CommandResult<Vec
                 .enumerate()
                 .map(|(index, path)| {
                     let dir = PathBuf::from(&path);
+                    // An unmounted drive reports nothing, not its mount point's space.
+                    let space = dir
+                        .exists()
+                        .then(|| gameyfin_core::download::disk_space(&dir))
+                        .flatten();
                     LibraryRoot {
                         is_default: index == 0,
-                        // An unmounted drive reports nothing, not its mount point's space.
-                        free_bytes: dir
-                            .exists()
-                            .then(|| gameyfin_core::download::available_space(&dir))
-                            .flatten(),
+                        free_bytes: space.map(|s| s.available),
+                        total_bytes: space.map(|s| s.total),
                         exists: dir.is_dir(),
                         path,
                     }

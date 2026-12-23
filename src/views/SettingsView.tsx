@@ -7,19 +7,20 @@ import { AccountSection } from "./settings/AccountSection";
 import { AboutSection } from "./settings/AboutSection";
 import {
   CompatibilitySection,
-  PrefixSection,
   ProtonSection,
   UmuSection,
 } from "./settings/compatibility";
 import { DiagnosticsSection } from "./settings/diagnostics";
 import { AppearanceSection, GamepadSection, NotificationSection, WindowSection } from "./settings/interface";
-import { AutomationSection, RootsSection } from "./settings/library";
+import { AutomationSection } from "./settings/library";
 import { MigrationSection, SaveToolSection, SavesSection } from "./settings/saves";
+import { StorageSection } from "./settings/storage";
 
 /** Which pane of Settings is showing. */
 type TabId =
   | "account"
   | "library"
+  | "storage"
   | "interface"
   | "compatibility"
   | "saves"
@@ -32,6 +33,7 @@ const TAB_KEY = "gameyfin.settings.tab";
 const TABS: Array<{ id: TabId; label: string; hideOnWindows?: boolean }> = [
   { id: "account", label: "Account" },
   { id: "library", label: "Library" },
+  { id: "storage", label: "Storage" },
   { id: "interface", label: "Interface" },
   // Nothing to configure here on Windows, which runs its own programs.
   { id: "compatibility", label: "Compatibility", hideOnWindows: true },
@@ -95,12 +97,8 @@ export function SettingsView({ onSignedOut }: { onSignedOut: () => void }) {
       <div key={tab} className={PANEL_BODY}>
         <div className="mx-auto flex max-w-3xl flex-col gap-5">
           {tab === "account" && <AccountSection onSignedOut={onSignedOut} />}
-          {tab === "library" && (
-            <>
-              <RootsSection />
-              <AutomationSection />
-            </>
-          )}
+          {tab === "library" && <AutomationSection />}
+          {tab === "storage" && <StorageSection />}
           {tab === "interface" && (
             <>
               <AppearanceSection />
@@ -114,7 +112,6 @@ export function SettingsView({ onSignedOut }: { onSignedOut: () => void }) {
               <ProtonSection />
               <UmuSection />
               <CompatibilitySection />
-              <PrefixSection />
             </>
           )}
           {tab === "saves" && (

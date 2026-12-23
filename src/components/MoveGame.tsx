@@ -45,7 +45,7 @@ export function MoveGame({ entry }: { entry: LibraryEntry }) {
           <span className="min-w-0 flex-1 break-all">{r.path}</span>
           <span className="text-foreground/65">{!r.exists ? "Unavailable" : r.freeBytes === null ? "" : formatBytes(r.freeBytes) + " free"}</span>
         </label>)}
-        {!other.length && <Button onClick={() => navigate("/settings?tab=library")}>Add a games folder in Settings</Button>}
+        {!other.length && <Button onClick={() => navigate("/settings?tab=storage")}>Add a games folder in Settings</Button>}
         {action.busy && progress && <div role="status" className="space-y-1 text-xs">
           <progress className="w-full accent-primary" value={progress.receivedBytes} max={progress.totalBytes || 1} />
           <p>{formatBytes(progress.receivedBytes)} of {formatBytes(progress.totalBytes)} copied</p>

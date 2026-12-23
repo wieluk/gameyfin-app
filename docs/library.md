@@ -151,10 +151,16 @@ with the original game ID.
 
 ## Storage
 
-**Storage** shows free space and the size of games, downloads, prefixes and local save
-backups in each games folder. Select a category under the bar to see its largest folders.
-**Delete** on a finished download asks for confirmation before removing the archive and
-unpacked files. **Refresh** measures the folders again.
+**Settings, Storage** shows how full each drive is and what Gameyfin keeps on it: games,
+downloads, prefixes and local save backups. **Measure again** updates the sizes.
+
+- **Can be deleted** lists what no installed game needs: downloads of games that are already
+  installed, and [prefixes](playing.md#prefixes) of games that are not. Delete them one by one
+  or with **Delete all**. A prefix can hold save files, which go with it.
+- **Games by size** adds up everything a game keeps, largest first. Select a game to see each
+  folder, and to move it, uninstall it or delete its download.
+
+When a drive is too full for a download, **Free up space** opens this page.
 
 Choose **Move** here or in the game's options under **Installed**. Select a second games
 folder with room for a full copy. Gameyfin copies the installation, compatibility prefix
@@ -164,7 +170,7 @@ may need their paths updated. Only installations in managed games folders can mo
 
 ## Games folders
 
-**Settings, Library, Games folders** lists every folder Gameyfin uses, with free space.
+**Settings, Storage, Games folders** lists every folder Gameyfin uses, with free space.
 Add one on another drive, pick the default, or stop using one. A missing folder, such as an
 unplugged drive, is flagged and its games return once it is back.
 

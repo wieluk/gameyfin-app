@@ -38,7 +38,7 @@ with **Wine settings**, **Registry**, **Browse C:**, **Winetricks** and **Delete
 Compatibility settings exist on Linux only. A deleted prefix is rebuilt on next launch, but
 anything the game kept inside it is gone, including saves that were not backed up.
 Uninstalling a game offers to delete its prefix too. Prefixes kept that way are listed under
-**Settings, Compatibility, Leftover prefixes**.
+**Settings, Storage, Can be deleted**.
 
 ### Winetricks
 

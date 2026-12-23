@@ -11,11 +11,33 @@ export function withMember(ids: number[], id: number, present: boolean) {
   return present ? [...new Set([...ids, id])] : ids.filter(n => n !== id);
 }
 
+/** Lists kept under the address, as test builds before 0.10 did, join the library's own once. */
+export function readLocalLists(key: string, server?: string | null, username?: string | null): Collection[] {
+  const current = readStored<Collection[]>(key, []);
+  const old = "gameyfin.collections." + JSON.stringify([server, username]);
+  const earlier = readStored<Collection[]>(old, []);
+  if (!earlier.length) return current;
+  const merged = [...current];
+  for (const list of earlier) {
+    const at = merged.findIndex(c => c.id === list.id);
+    if (at < 0) merged.push(list);
+    else merged[at] = { ...merged[at], gameIds: [...new Set([...(merged[at].gameIds ?? []), ...(list.gameIds ?? [])])] };
+  }
+  try {
+    localStorage.setItem(key, JSON.stringify(merged));
+    // Only once they are safe, and so a list deleted later does not come back.
+    localStorage.removeItem(old);
+  } catch {
+    // Kept where they are, for the next start.
+  }
+  return merged;
+}
+
 export function useCollections() {
   const { data: account } = useStatus();
   // By library rather than address, so the lists stay when the server moves.
   const key = `gameyfin.collections.${account?.profile ?? 0}`;
-  const [local, setLocal] = useState(() => readStored<Collection[]>(key, []));
+  const [local, setLocal] = useState(() => readLocalLists(key, account?.serverUrl, account?.username));
   const [filter, setFilter] = useState("");
   const action = useAction();
   const remote = useQuery({

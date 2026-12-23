@@ -10,4 +10,8 @@ sizeBytes: number, remotePlatform: SavePlatform | null,
 /**
  * Whether anything has ever identified this game, so a row can offer to look.
  */
-identified: boolean, };
+identified: boolean, 
+/**
+ * The server removed the game and refuses its saves, so backups stay on this PC.
+ */
+localOnly: boolean, };

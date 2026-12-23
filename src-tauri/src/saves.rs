@@ -1319,11 +1319,41 @@ pub struct SaveOverviewRow {
     pub remote_platform: Option<SavePlatform>,
     /// Whether anything has ever identified this game, so a row can offer to look.
     pub identified: bool,
+    /// The server removed the game and refuses its saves, so backups stay on this PC.
+    pub local_only: bool,
 }
 
 /// How many games are asked about at once. The store is a server or a share, so this is
 /// about not opening a hundred connections rather than about local work.
 const OVERVIEW_CONCURRENCY: usize = 8;
+
+/// A game the Saves list shows, before its stored versions are known.
+struct Listed {
+    id: i64,
+    title: String,
+    installed: bool,
+    /// Removed from the server, which then refuses its saves.
+    refused: bool,
+}
+
+impl Listed {
+    /// A row for a game whose stored versions are not known.
+    fn unread(self, state: SaveSyncState) -> SaveOverviewRow {
+        SaveOverviewRow {
+            game_id: self.id,
+            title: self.title,
+            installed: self.installed,
+            state,
+            versions: 0,
+            newest_at: None,
+            newest_device: None,
+            size_bytes: 0,
+            remote_platform: None,
+            identified: false,
+            local_only: self.refused,
+        }
+    }
+}
 
 /// Every game's save status in one pass. Never runs the helper, so a large library costs only
 /// cheap store listings, asked in parallel.
@@ -1332,54 +1362,74 @@ pub async fn save_overview(
     state: State<'_, AppState>,
     scope: SaveScope,
 ) -> CommandResult<Vec<SaveOverviewRow>> {
+    overview(&state, scope).await
+}
+
+async fn overview(state: &AppState, scope: SaveScope) -> CommandResult<Vec<SaveOverviewRow>> {
     let settings = state.settings();
     let library = state.library();
 
-    let mut rows = Vec::new();
-    let mut wanted = Vec::new();
-    for game in state.games().await? {
-        let installed = library.record(game.id).is_installed();
-        if scope == SaveScope::Installed && !installed {
-            continue;
+    // Without a list, the games on this PC still show, as they do in the library.
+    let (mut games, catalog) = match state.games().await {
+        Ok(games) => {
+            let ids: HashSet<i64> = games.iter().map(|g| g.id).collect();
+            (games, Some(ids))
         }
-        wanted.push((game.id, game.title.clone(), installed));
-    }
+        Err(e) => {
+            tracing::warn!("could not list the library, showing the saves of local games: {e}");
+            (Vec::new(), None)
+        }
+    };
+    games.extend(library.local_games(&catalog.clone().unwrap_or_default()));
+    let wanted: Vec<Listed> = games
+        .into_iter()
+        .map(|game| Listed {
+            id: game.id,
+            title: game.title,
+            installed: library.record(game.id).is_installed(),
+            refused: settings.save_backend == SaveBackend::Server
+                && catalog.as_ref().is_some_and(|ids| !ids.contains(&game.id)),
+        })
+        .filter(|game| scope != SaveScope::Installed || game.installed)
+        .collect();
 
     if !settings.save_sync_enabled {
         return Ok(wanted
             .into_iter()
             // Nothing is listed with sync off, so no uninstalled game is known to have saves.
-            .filter(|(_, _, installed)| scope != SaveScope::WithSaves || *installed)
-            .map(|(game_id, title, installed)| SaveOverviewRow {
-                game_id,
-                title,
-                installed,
-                state: SaveSyncState::Off,
-                versions: 0,
-                newest_at: None,
-                newest_device: None,
-                size_bytes: 0,
-                remote_platform: None,
-                identified: false,
-            })
+            .filter(|game| scope != SaveScope::WithSaves || game.installed)
+            .map(|game| game.unread(SaveSyncState::Off))
             .collect());
     }
 
-    let store: Arc<dyn SaveStore> = Arc::from(store_for(&state, &settings).await?);
+    let unread = |e: &gameyfin_api::ApiError| format!("Could not check the stored saves: {e}");
+    let store: Arc<dyn SaveStore> = Arc::from(store_for(state, &settings).await?);
     // Every store can say which games it holds anything for in one listing, so most of the
     // library needs no request at all. An empty or failed answer means "ask about all of them".
+    let mut unanswered = None;
     let held: Option<HashSet<i64>> = match store.games().await {
         Ok(games) if !games.is_empty() => Some(games.into_iter().collect()),
-        _ => None,
+        Ok(_) => None,
+        Err(e) => {
+            // Asking about every game in turn would only wait for the same answer again.
+            if e.is_unreachable() || e.is_auth() {
+                unanswered = Some(unread(&e));
+            }
+            None
+        }
     };
 
-    let mut listings: HashMap<i64, Vec<SaveVersion>> = HashMap::new();
+    let mut listings: HashMap<i64, Result<Vec<SaveVersion>, String>> = HashMap::new();
     let mut unavailable: Option<SaveSyncState> = None;
     let semaphore = Arc::new(tokio::sync::Semaphore::new(OVERVIEW_CONCURRENCY));
     let mut tasks = tokio::task::JoinSet::new();
-    for (game_id, ..) in &wanted {
-        let game_id = *game_id;
-        if held.as_ref().is_some_and(|held| !held.contains(&game_id)) {
+    for game in &wanted {
+        let game_id = game.id;
+        if game.refused || held.as_ref().is_some_and(|held| !held.contains(&game_id)) {
+            continue;
+        }
+        if let Some(message) = &unanswered {
+            listings.insert(game_id, Err(message.clone()));
             continue;
         }
         let (store, semaphore) = (store.clone(), semaphore.clone());
@@ -1394,7 +1444,7 @@ pub async fn save_overview(
         };
         match listed {
             Ok(versions) => {
-                listings.insert(game_id, versions);
+                listings.insert(game_id, Ok(versions));
             }
             // Both mean the whole store cannot answer, so the rest of the sweep is pointless.
             Err(gameyfin_api::ApiError::SaveSyncDisabled) => {
@@ -1406,48 +1456,53 @@ pub async fn save_overview(
                 tasks.abort_all();
             }
             Err(e) => {
-                tracing::debug!(game_id, error = %e, "could not list saves");
-                listings.remove(&game_id);
+                tracing::warn!(game_id, error = %e, "could not list saves");
+                listings.insert(game_id, Err(unread(&e)));
             }
         }
     }
 
-    for (game_id, title, installed) in wanted {
-        let listed = listings.remove(&game_id).unwrap_or_default();
-        if scope == SaveScope::WithSaves && !installed && listed.is_empty() {
+    let mut rows = Vec::new();
+    for game in wanted {
+        let listed = listings.remove(&game.id).unwrap_or_else(|| Ok(Vec::new()));
+        let has_saves = match &listed {
+            Ok(versions) => !versions.is_empty(),
+            Err(_) => held.is_some(),
+        };
+        if scope == SaveScope::WithSaves && !game.installed && !has_saves {
             continue;
         }
-        if let Some(state) = unavailable.clone() {
-            rows.push(SaveOverviewRow {
-                game_id,
-                title,
-                installed,
-                state,
-                versions: 0,
-                newest_at: None,
-                newest_device: None,
-                size_bytes: 0,
-                remote_platform: None,
-                identified: false,
-            });
+        if let (Some(state), false) = (&unavailable, game.refused) {
+            rows.push(game.unread(state.clone()));
             continue;
         }
-        let versions = listed;
+        let versions = match listed {
+            Ok(versions) => versions,
+            // Said as it is: shown as "not backed up", it would invite a needless upload.
+            Err(message) => {
+                rows.push(game.unread(SaveSyncState::Failed { message }));
+                continue;
+            }
+        };
         let newest = versions.first();
-        let context = context(&state, game_id).await?;
+        let context = context(state, game.id).await?;
+        let saves = &context.record_saves;
         let staged = staged_hash(&context).await;
-        let local_changed = match (&staged, &context.record_saves.last_backup_hash) {
+        let local_changed = match (&staged, &saves.last_backup_hash) {
             (Some(current), Some(synced)) => current != synced,
             (Some(_), None) => true,
             _ => false,
         };
+        let sync_state = if game.refused && staged.is_some() {
+            // Never uploaded, so the backup on this PC is as far as it gets.
+            SaveSyncState::LocalNewer {
+                local_at: saves.last_backup_at.clone(),
+            }
+        } else {
+            save_sync::decide(saves, &versions, local_changed, &context.here(&settings))
+        };
         rows.push(SaveOverviewRow {
-            state: save_sync::decide(
-                &context.record_saves,
-                &versions,
-                local_changed,
-                &context.here(&settings),
-            ),
+            state: sync_state,
             versions: versions.len() as u32,
             newest_at: newest.and_then(|v| v.created_at.clone()),
             newest_device: newest.and_then(|v| v.device_name.clone()),
@@ -1457,11 +1512,11 @@ pub async fn save_overview(
                     .parse::<SavePlatform>()
                     .unwrap_or(SavePlatform::Unknown)
             }),
-            identified: context.record_saves.ludusavi_title.is_some()
-                || !context.record_saves.custom_paths.is_empty(),
-            game_id,
-            title,
-            installed,
+            identified: saves.ludusavi_title.is_some() || !saves.custom_paths.is_empty(),
+            game_id: game.id,
+            title: game.title,
+            installed: game.installed,
+            local_only: game.refused,
         });
     }
     Ok(rows)
@@ -3192,6 +3247,75 @@ mod tests {
 
     fn scan(json: &str) -> ApiOutput<ScanGame> {
         serde_json::from_str(json).unwrap()
+    }
+
+    /// Two installed games, the save folder as the store, and no catalogue: a start offline.
+    async fn offline_with_a_save_folder(name: &str) -> (PathBuf, PathBuf, AppState) {
+        let base = scratch(name);
+        let store = base.join("store");
+        std::fs::create_dir_all(&store).unwrap();
+        let state = AppState::default();
+        state.set_config_dir(base.join("config"));
+        crate::state::write_settings_for_test(&state, |s| {
+            s.set_library_roots(vec![base.display().to_string()]);
+            s.save_sync_enabled = true;
+            s.save_backend = SaveBackend::Folder;
+            s.save_folder = Some(store.display().to_string());
+        });
+        for (id, title) in [(1, "Celeste"), (2, "Hades")] {
+            let dir = InstallLayout::new(&base).install_dir(id, title);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("game.exe"), b"data").unwrap();
+            let install = |r: &mut GameRecord| r.install_dir = Some(dir);
+            state.library().update_record(id, install).await;
+        }
+        (base, store, state)
+    }
+
+    #[tokio::test]
+    async fn installed_games_can_be_backed_up_without_any_catalogue() {
+        let (base, _, state) = offline_with_a_save_folder("offline-overview").await;
+        let game = context(&state, 1).await.unwrap();
+        assert_eq!((game.title.as_str(), game.unlisted), ("Celeste", false));
+
+        let mut rows = overview(&state, SaveScope::Installed).await.unwrap();
+        rows.sort_by_key(|row| row.game_id);
+        let shown: Vec<_> = rows
+            .iter()
+            .map(|r| (r.title.as_str(), r.installed, r.local_only))
+            .collect();
+        assert_eq!(shown, [("Celeste", true, false), ("Hades", true, false)]);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_installed_game_the_server_removed_stays_in_the_list() {
+        let (base, _, state) = offline_with_a_save_folder("removed-overview").await;
+        state.list_for_test(vec![gameyfin_api::Game {
+            id: 1,
+            title: "Celeste".into(),
+            ..Default::default()
+        }]);
+        assert!(context(&state, 2).await.unwrap().unlisted);
+        let rows = overview(&state, SaveScope::Installed).await.unwrap();
+        let removed = rows.iter().find(|row| row.game_id == 2).unwrap();
+        assert!(removed.installed && removed.title == "Hades");
+        assert!(!removed.local_only, "a folder takes its saves");
+        assert_eq!(rows.len(), 2);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failed_lookup_is_not_shown_as_a_missing_backup() {
+        let (base, store, state) = offline_with_a_save_folder("failed-lookup").await;
+        // Listed by the store, but not a folder that can be read.
+        std::fs::write(store.join("1"), b"damaged").unwrap();
+        let rows = overview(&state, SaveScope::Installed).await.unwrap();
+        let of = |id| rows.iter().find(|row| row.game_id == id).unwrap();
+        assert!(matches!(&of(1).state, SaveSyncState::Failed { message }
+            if message.starts_with("Could not check the stored saves")));
+        assert_eq!(of(2).state, SaveSyncState::NeverSynced);
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

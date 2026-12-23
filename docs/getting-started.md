@@ -65,7 +65,7 @@ Everything lives in a `Gameyfin` folder inside the games folder you chose:
 Because the game id is in the folder name, Gameyfin can find your games again after a
 reinstall. Use **Rescan folders** in Installed or Downloads.
 
-You can add more games folders, for example on a second drive, in **Settings, Library**.
+You can add more games folders, for example on a second drive, in **Settings, Storage**.
 
 The Flatpak reaches your home folder and drives under `/mnt`, `/media` and `/run/media`. For a
 folder anywhere else, allow it first and restart Gameyfin:

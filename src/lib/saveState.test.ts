@@ -128,6 +128,12 @@ group("attention", () => {
     expect(attentionSummary([remote])).toEqual([]);
   });
 
+  it("asks nothing for a backup the server refuses, or a game that is not here", () => {
+    const refused = { ...row({ kind: "local-newer", localAt: null }), localOnly: true };
+    expect(attentionSummary([refused, row({ kind: "failed", message: "x" }, false)])).toEqual([]);
+    expect(backsUp(refused)).toBe(true);
+  });
+
   it("names each kind of problem once, with its count", () => {
     expect(attentionSummary([inSync, newer, failed, unknown, row({ kind: "failed", message: "x" })])).toEqual([
       { label: "Review", count: 1 },

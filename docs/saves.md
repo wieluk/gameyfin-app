@@ -81,7 +81,8 @@ Each game shows one line saying where it stands:
 | Not sure which game this is | No certain database match. | **Choose game**, or **Set folders**. |
 | Nothing saved yet, or the saves are not where the game keeps them | Recognised, but no files found. | Play first, or **Set folders**. |
 | Not backed up yet | Never synced on this PC. | **Back up**. |
-| An error in red | The last backup or restore failed, for the reason shown. | Fix the cause, then **Try again**. |
+| Backed up on this PC only | The server removed the game and refuses its saves. | Nothing, or keep saves in a folder or on WebDAV. |
+| An error in red | The last backup or restore failed, or the stored saves could not be checked, for the reason shown. | Fix the cause, then **Try again**. |
 
 **Show** picks the list: **Installed** (the default), **With saves** adds games with stored saves
 that are not installed here, and **All games** lists your whole library. A save can only be

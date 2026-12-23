@@ -10,7 +10,7 @@ import { PrefixOptions } from "@/components/PrefixOptions";
 import { LaunchAtEndHint, SetupPicker } from "@/components/SetupList";
 import { ShortcutOptions } from "@/components/ShortcutOptions";
 import { TransferProgress } from "@/components/TransferProgress";
-import { UninstallDialog, type UninstallOptions } from "@/components/UninstallDialog";
+import { useUninstall } from "@/components/useUninstall";
 import { AssignDialog, UntrackedFolders } from "@/components/UntrackedFolders";
 import { Button, IconButton, Switch, ViewHeader } from "@/components/ui";
 import { installedFiles, isInstalled } from "@/lib/actions";
@@ -22,7 +22,6 @@ import type { LibraryEntry } from "@/types";
 import { Empty } from "@/components/Empty";
 import { keys, useEntries } from "@/lib/queries";
 import { useRescanOnOpen } from "@/lib/rescan";
-import { usePreloaded } from "@/lib/usePreloaded";
 import { PANEL_BODY } from "@/lib/ui";
 
 /** Games actually present on this machine and ready to play. */
@@ -99,8 +98,6 @@ const InstalledRow = memo(function InstalledRow({ entry, focused }: { entry: Lib
     if (focused) row.current?.scrollIntoView({ block: "start", behavior: "smooth" });
   }, [focused]);
   const [error, setError] = useState<string | null>(null);
-  // The uninstaller is looked for first, so the dialog opens knowing what it will run.
-  const uninstallPrompt = usePreloaded((gameId: number) => backend.findUninstaller(gameId));
   const queryClient = useQueryClient();
 
   // Awaited, so a failure shows an error instead of looking like nothing happened.
@@ -113,6 +110,7 @@ const InstalledRow = memo(function InstalledRow({ entry, focused }: { entry: Lib
     }
   }
 
+  const uninstall = useUninstall(run);
   const play = () => run(() => backend.launch(entry.game.id));
   const runSetup = (setup: string) => run(() => backend.installSetups(entry.game.id, [setup]));
   // Rerun through the shell so Windows shows its consent dialog: the setup it refused, or the game.
@@ -122,27 +120,6 @@ const InstalledRow = memo(function InstalledRow({ entry, focused }: { entry: Lib
       else await backend.runSetupElevated(entry.game.id);
       await queryClient.invalidateQueries({ queryKey: keys.entries });
     });
-
-  function uninstall(options: UninstallOptions) {
-    uninstallPrompt.close();
-    // The uninstaller (chosen in the dialog) runs first to clear registry entries and shortcuts.
-    return run(async () => {
-      try {
-        await backend.uninstall(
-          entry.game.id,
-          options.runUninstaller,
-          options.uninstaller,
-          options.deletePrefix,
-        );
-      } finally {
-        // Also on failure: the game can be gone while its prefix could not be deleted.
-        await Promise.all([
-          queryClient.invalidateQueries({ queryKey: keys.entries }),
-          queryClient.invalidateQueries({ queryKey: keys.prefixes }),
-        ]);
-      }
-    });
-  }
 
   const stop = () =>
     run(async () => {
@@ -343,20 +320,11 @@ const InstalledRow = memo(function InstalledRow({ entry, focused }: { entry: Lib
           current={executable ?? null}
           setups={setups}
           stagingSetups={stagingSetups}
-          onUninstall={() => void run(() => uninstallPrompt.open(entry.game.id))}
+          onUninstall={() => uninstall.ask(entry)}
         />
       )}
 
-      {uninstallPrompt.opened && (
-        <UninstallDialog
-          gameId={entry.game.id}
-          title={entry.game.title}
-          detected={uninstallPrompt.opened.data}
-          installDir={path}
-          onConfirm={(options) => void uninstall(options)}
-          onCancel={uninstallPrompt.close}
-        />
-      )}
+      {uninstall.dialog}
     </article>
   );
 });

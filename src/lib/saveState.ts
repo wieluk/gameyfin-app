@@ -139,10 +139,10 @@ export function outcomeOf(state: SaveSyncState): { text: string; ok: boolean } {
 }
 
 /** What a row in the Saves list needs to sort and summarise it. */
-type Listed = { state: SaveSyncState; installed: boolean };
+type Listed = { state: SaveSyncState; installed: boolean; localOnly?: boolean };
 
 /** How soon a row needs the user, lowest first. A row needing nothing sorts last. */
-function attentionRank({ state, installed }: Listed): number {
+function attentionRank({ state, installed, localOnly }: Listed): number {
   switch (state.kind) {
     case "conflict":
       return 0;
@@ -151,10 +151,12 @@ function attentionRank({ state, installed }: Listed): number {
     case "unmatched":
       return 2;
     case "failed":
-      return 3;
+      return installed ? 3 : 6;
     case "remote-newer":
       return installed ? 4 : 6;
     case "local-newer":
+      // The server refuses these, so a backup on this PC is all there is to do.
+      return installed && !localOnly ? 5 : 6;
     case "never-synced":
       return installed ? 5 : 6;
     default:

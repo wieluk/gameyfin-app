@@ -622,6 +622,8 @@ impl Settings {
             .enumerate()
             .filter(|(i, p)| *i != self.active_profile && !p.server.is_empty())
             .filter(|(_, p)| Some(&p.username) == self.username.as_ref())
+            // A setup left before choosing a folder has no library to keep.
+            .filter(|(_, p)| !p.roots.is_empty())
             .map(|(_, p)| p.server.clone())
             .collect()
     }
@@ -843,6 +845,11 @@ mod tests {
         assert!(s.previous_servers().is_empty());
         assert!(sign_in(&mut s, "https://domain", "sam"));
         assert_eq!(s.previous_servers(), ["http://lan"]);
+        // Left again before a games folder was chosen, so there is nothing at that address.
+        assert!(sign_in(&mut s, "https://other", "sam"));
+        assert_eq!(s.previous_servers(), ["http://lan"]);
+        assert!(s.keep_library("https://domain").is_err());
+        assert!(sign_in(&mut s, "https://domain", "sam"));
         assert!(s.keep_library("http://other").is_err());
 
         s.keep_library("http://lan").unwrap();

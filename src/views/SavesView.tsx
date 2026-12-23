@@ -503,7 +503,10 @@ function SaveRow({
   onOpenFolder: () => void;
 }) {
   const state = row.state;
-  const summary = describe(state);
+  const summary =
+    row.localOnly && state.kind === "local-newer"
+      ? { text: "Backed up on this PC only. Your server no longer has this game.", tone: "text-foreground/50" }
+      : describe(state);
 
   return (
     <div className="rounded-xl border border-default-200 bg-content1">

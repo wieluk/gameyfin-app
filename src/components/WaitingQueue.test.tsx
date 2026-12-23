@@ -74,6 +74,24 @@ describe("WaitingQueue", () => {
     expect(onChange).toHaveBeenCalledExactlyOnceWith("after", 1, 3);
   });
 
+  it("scrolls at an edge only once the row is pulled towards it", async () => {
+    const [, , last] = grips();
+    const viewport = screen.getByRole("group", { name: "Waiting downloads" }).parentElement!;
+    // jsdom does not scroll, so the position is only kept.
+    Object.defineProperty(viewport, "scrollTop", { value: 0, writable: true });
+    viewport.setAttribute("data-download-scroll", "");
+    viewport.getBoundingClientRect = () => ({ left: 0, right: 400, top: 0, bottom: 150 }) as DOMRect;
+    const frames = () => new Promise((done) => setTimeout(done, 80));
+
+    fireEvent.pointerDown(last, at(130));
+    fireEvent.pointerMove(last, at(133));
+    await frames();
+    expect(viewport.scrollTop).toBe(0);
+    fireEvent.pointerMove(last, at(145));
+    await frames();
+    expect(viewport.scrollTop).toBeGreaterThan(0);
+  });
+
   it("lets Escape call the drag off", () => {
     const [first] = grips();
     fireEvent.pointerDown(first, at(10));

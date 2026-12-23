@@ -6,7 +6,11 @@ import { Button } from "./ui";
 
 type Change = "up" | "down" | "remove" | "before" | "after";
 /** `grab` is how far below the row's top edge it was picked up. */
-type Drag = { id: number; pointer: number; x: number; y: number; grab: number };
+type Drag = { id: number; pointer: number; x: number; y: number; grab: number; startY: number; free: boolean };
+
+/** How close to an edge the list scrolls, and how far a row picked up there must go first. */
+const EDGE = 44;
+const PULL = 12;
 
 export function WaitingQueue({ entries, onChange }: {
   entries: LibraryEntry[];
@@ -59,8 +63,10 @@ export function WaitingQueue({ entries, onChange }: {
       const point = drag.current;
       if (!point || !viewport) return;
       const box = viewport.getBoundingClientRect();
-      const distance = point.y < box.top + 44 ? -9 : point.y > box.bottom - 44 ? 9 : 0;
-      if (distance && point.x >= box.left && point.x <= box.right) {
+      const distance = point.y < box.top + EDGE ? -9 : point.y > box.bottom - EDGE ? 9 : 0;
+      // A row picked up at the edge scrolls nothing until it is pulled towards it.
+      if (!distance || (point.y - point.startY) * Math.sign(distance) >= PULL) point.free = true;
+      if (distance && point.free && point.x >= box.left && point.x <= box.right) {
         viewport.scrollTop += distance;
         follow();
       }
@@ -124,7 +130,7 @@ export function WaitingQueue({ entries, onChange }: {
                   e.preventDefault();
                   e.currentTarget.setPointerCapture(e.pointerId);
                   const grab = e.clientY - e.currentTarget.closest("article")!.getBoundingClientRect().top;
-                  drag.current = { id: game.id, pointer: e.pointerId, x: e.clientX, y: e.clientY, grab };
+                  drag.current = { id: game.id, pointer: e.pointerId, x: e.clientX, y: e.clientY, grab, startY: e.clientY, free: false };
                   setGap(null);
                   setShift(0);
                   setSource(game.id);

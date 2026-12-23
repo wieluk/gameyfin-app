@@ -2,19 +2,16 @@ import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 
 import { Alert } from "@/components/Alert";
-import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { TransferProgress } from "@/components/TransferProgress";
 import { Button, FormField, Select, SwitchField } from "@/components/ui";
-import { isInstalled } from "@/lib/actions";
 import { backend } from "@/lib/backend";
 import { formatBytes, formatRelative } from "@/lib/format";
-import { keys, useAppSettings, useEntries, useInvalidate, useProtonStatus } from "@/lib/queries";
+import { keys, useAppSettings, useInvalidate, useProtonStatus } from "@/lib/queries";
 import { useAction } from "@/lib/useAction";
 import { useTauriEvent } from "@/lib/useTauriEvent";
 import { HINT } from "@/lib/ui";
 import type { InstalledProton } from "@/bindings/InstalledProton";
 import type { InstallerMemoryLimit } from "@/bindings/InstallerMemoryLimit";
-import type { PrefixEntry } from "@/bindings/PrefixEntry";
 import type { ProtonFamily } from "@/bindings/ProtonFamily";
 import type { ProtonRelease } from "@/bindings/ProtonRelease";
 import type { TransferProgress as Transfer } from "@/bindings/TransferProgress";
@@ -302,72 +299,6 @@ export function CompatibilitySection() {
         </Select>
       </FormField>
       <SaveError error={error} />
-    </Section>
-  );
-}
-
-/** Prefixes of games no longer installed. An installed game's prefix is in its own options. */
-export function PrefixSection() {
-  const action = useAction();
-  const [confirming, setConfirming] = useState<PrefixEntry | null>(null);
-  const prefixes = useQuery({ queryKey: keys.prefixes, queryFn: () => backend.listPrefixes() });
-  const entries = useEntries();
-
-  const installed = new Set((entries.data ?? []).filter(isInstalled).map((e) => e.game.id));
-  const rows = (prefixes.data ?? []).filter((prefix) => !installed.has(prefix.gameId));
-
-  return (
-    <Section title="Leftover prefixes" help="prefixes">
-      {rows.length === 0 ? (
-        <p className="text-[0.6875rem] text-foreground/45">
-          {prefixes.isLoading ? "…" : "None. Every prefix belongs to an installed game."}
-        </p>
-      ) : (
-        <div className="flex flex-col gap-2">
-          {rows.map((prefix) => (
-            <div
-              key={prefix.gameId}
-              className="flex items-center justify-between gap-3 rounded-lg border border-default-200 bg-content2 px-2.5 py-1.5"
-            >
-              <span className="min-w-0 truncate text-xs text-foreground" title={prefix.path}>
-                {prefix.title ?? `Game ${prefix.gameId}`}, {formatBytes(prefix.bytes)}
-              </span>
-              <Button size="sm" variant="destructive" onClick={() => setConfirming(prefix)}>
-                Delete
-              </Button>
-            </div>
-          ))}
-        </div>
-      )}
-
-      <SaveError error={action.error} />
-
-      <p className={HINT}>
-        Left behind by games that are no longer installed. An installed game&rsquo;s prefix is
-        in its options under Installed.
-      </p>
-
-      {confirming && (
-        <ConfirmDialog
-          title={`Delete the prefix for ${confirming.title ?? `game ${confirming.gameId}`}?`}
-          body={
-            <>
-              Anything the game saved <em>inside</em> the prefix is removed with it, which for
-              some Windows games includes save files.
-            </>
-          }
-          confirmLabel="Delete the prefix"
-          onConfirm={() => {
-            const target = confirming;
-            setConfirming(null);
-            void action.run(async () => {
-              await backend.deletePrefix(target.gameId, target.path);
-              await prefixes.refetch();
-            });
-          }}
-          onCancel={() => setConfirming(null)}
-        />
-      )}
     </Section>
   );
 }

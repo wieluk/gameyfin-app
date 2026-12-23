@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
+import { useNavigate } from "react-router-dom";
 
 import { Icon } from "@/components/Icon";
 import { Button } from "@/components/ui";
@@ -34,6 +35,7 @@ export function RootChooser({
 }) {
   const roots = useLibraryRoots();
   const [selected, setSelected] = useState<string | null>(null);
+  const navigate = useNavigate();
 
   // Preselect where the last download went; nearly always right for this one too.
   useEffect(() => {
@@ -88,6 +90,18 @@ export function RootChooser({
         </div>
 
         <div className="mt-4 flex justify-end gap-2">
+          {(roots.data ?? []).some((root) => tooSmall(root, requiredBytes)) && (
+            <Button
+              icon="drive"
+              className="mr-auto"
+              onClick={() => {
+                onCancel();
+                navigate("/settings?tab=storage");
+              }}
+            >
+              Free up space
+            </Button>
+          )}
           <Button variant="ghost" onClick={onCancel}>
             Cancel
           </Button>
@@ -98,6 +112,11 @@ export function RootChooser({
       </div>
     </div>
   );
+}
+
+/** Called out rather than disabled: the size is only the server's estimate. */
+function tooSmall(root: LibraryRoot, requiredBytes?: number): boolean {
+  return requiredBytes !== undefined && root.freeBytes !== null && root.freeBytes < requiredBytes;
 }
 
 function RootOption({
@@ -111,10 +130,6 @@ function RootOption({
   selected: boolean;
   onSelect: () => void;
 }) {
-  // Called out rather than disabled: the size is only the server's estimate.
-  const tooSmall =
-    requiredBytes !== undefined && root.freeBytes !== null && root.freeBytes < requiredBytes;
-
   return (
     <button
       type="button"
@@ -143,7 +158,7 @@ function RootOption({
           {root.isDefault ? " (default)" : ""}
         </span>
       </span>
-      {tooSmall && (
+      {tooSmall(root, requiredBytes) && (
         <span className="shrink-0 rounded-sm bg-danger/15 px-1.5 py-0.5 text-[0.625rem] text-danger">
           Not enough room
         </span>

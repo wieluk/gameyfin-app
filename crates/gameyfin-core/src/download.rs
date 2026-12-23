@@ -177,8 +177,18 @@ fn percent_decode(value: &str) -> String {
 }
 
 /// Space available on the filesystem holding `path`, when it can be determined.
-#[cfg(unix)]
 pub fn available_space(path: &Path) -> Option<u64> {
+    disk_space(path).map(|space| space.available)
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct DiskSpace {
+    pub available: u64,
+    pub total: u64,
+}
+
+#[cfg(unix)]
+pub fn disk_space(path: &Path) -> Option<DiskSpace> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
@@ -198,12 +208,15 @@ pub fn available_space(path: &Path) -> Option<u64> {
         if statvfs(c_path.as_ptr(), &mut stat) != 0 {
             return None;
         }
-        Some(stat.f_bavail.saturating_mul(stat.f_frsize))
+        Some(DiskSpace {
+            available: stat.f_bavail.saturating_mul(stat.f_frsize),
+            total: stat.f_blocks.saturating_mul(stat.f_frsize),
+        })
     }
 }
 
 #[cfg(windows)]
-pub fn available_space(path: &Path) -> Option<u64> {
+pub fn disk_space(path: &Path) -> Option<DiskSpace> {
     use std::os::windows::ffi::OsStrExt;
 
     // Walk up to the nearest existing ancestor: the target directory may not exist yet.
@@ -216,18 +229,21 @@ pub fn available_space(path: &Path) -> Option<u64> {
     }
 
     let wide: Vec<u16> = probe.as_os_str().encode_wide().chain(Some(0)).collect();
-    let mut free_to_caller: u64 = 0;
+    let mut space = DiskSpace {
+        available: 0,
+        total: 0,
+    };
 
-    // SAFETY: `wide` is NUL-terminated; out-param read only after success, and null is allowed for the totals we skip.
+    // SAFETY: `wide` is NUL-terminated; out-params read only after success, and null is allowed for the one we skip.
     let ok = unsafe {
         GetDiskFreeSpaceExW(
             wide.as_ptr(),
-            &mut free_to_caller,
-            std::ptr::null_mut(),
+            &mut space.available,
+            &mut space.total,
             std::ptr::null_mut(),
         )
     };
-    (ok != 0).then_some(free_to_caller)
+    (ok != 0).then_some(space)
 }
 
 #[cfg(windows)]
@@ -241,7 +257,7 @@ extern "system" {
 }
 
 #[cfg(not(any(unix, windows)))]
-pub fn available_space(_path: &Path) -> Option<u64> {
+pub fn disk_space(_path: &Path) -> Option<DiskSpace> {
     // Callers treat `None` as "unknown" and skip the preflight rather than blocking.
     None
 }
@@ -1092,8 +1108,9 @@ mod tests {
 
     #[test]
     fn available_space_is_reported_for_a_real_directory() {
-        let space = available_space(&std::env::temp_dir());
-        assert!(space.is_some_and(|s| s > 0), "expected a positive figure");
+        let space = disk_space(&std::env::temp_dir()).unwrap();
+        assert!(space.available > 0, "expected a positive figure");
+        assert!(space.total >= space.available);
     }
 
     #[test]

@@ -114,7 +114,7 @@ const answers: Record<string, unknown> = {
   collections: [],
   disk_usage: [],
   get_settings: settings,
-  list_library_roots: [{ path: "/games", isDefault: true, freeBytes: 512 * 1024 ** 3, exists: true }],
+  list_library_roots: [{ path: "/games", isDefault: true, freeBytes: 512 * 1024 ** 3, totalBytes: 1000 * 1024 ** 3, exists: true }],
   download_providers: [],
   list_executables: [],
   list_setups: [],

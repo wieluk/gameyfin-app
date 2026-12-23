@@ -12,6 +12,7 @@ export const keys = {
   serverVersion: ["server-version"] as const,
   settings: ["app-settings"] as const,
   libraryRoots: ["library-roots"] as const,
+  diskUsage: ["disk-usage"] as const,
   installPlan: (gameId: number) => ["install-plan", gameId] as const,
   setups: (gameId: number) => ["setups", gameId] as const,
   untracked: ["untracked-folders"] as const,

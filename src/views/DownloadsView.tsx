@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
+import { useNavigate } from "react-router-dom";
 import { Alert } from "@/components/Alert";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { WaitingQueue } from "@/components/WaitingQueue";
@@ -13,6 +14,7 @@ import { Button, Select, ViewHeader } from "@/components/ui";
 import { isInDownloads, needsChooser, primaryAction } from "@/lib/actions";
 import { backend } from "@/lib/backend";
 import { formatBytes, formatEta, formatInstallProgress, formatSpeed } from "@/lib/format";
+import { outOfSpace } from "@/lib/diskUsage";
 import { messageOf } from "@/lib/errors";
 import type { LibraryEntry } from "@/types";
 import { Empty } from "@/components/Empty";
@@ -231,6 +233,7 @@ function DownloadRow({
 }) {
   const { game, state } = entry;
   const action = primaryAction(state);
+  const navigate = useNavigate();
   // A plain "Retry install" would fail in exactly the same way, so when Windows asked
   // for administrator rights that is the button offered instead.
   const needsElevation = state.kind === "failed" && Boolean(state.elevationRequired);
@@ -363,6 +366,11 @@ function DownloadRow({
           <Button icon="folder" onClick={() => onOpenFolder(game.id)}>
             Open folder
           </Button>
+          {state.kind === "failed" && outOfSpace(state.message) && (
+            <Button icon="drive" onClick={() => navigate("/settings?tab=storage")}>
+              Free up space
+            </Button>
+          )}
           <Button variant="destructive" className="ml-auto" onClick={() => onDelete(entry)}>
             Delete
           </Button>

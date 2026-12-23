@@ -459,16 +459,20 @@ impl AppState {
     }
 
     /// The server's entry, else what this PC recorded of a game the server no longer lists,
-    /// with `true` for the latter.
+    /// with `true` for the latter. Without any list nothing says it is gone, so that is `false`.
     pub async fn game_or_local(&self, game_id: i64) -> CommandResult<(Game, bool)> {
-        if let Some(game) = self.games().await?.into_iter().find(|g| g.id == game_id) {
-            return Ok((game, false));
+        let missing = match self.games().await {
+            Ok(games) => match games.into_iter().find(|g| g.id == game_id) {
+                Some(game) => return Ok((game, false)),
+                None => None,
+            },
+            Err(e) => Some(e),
+        };
+        match (self.library().record(game_id).local_game(game_id), missing) {
+            (Some(game), missing) => Ok((game, missing.is_none())),
+            (None, Some(e)) => Err(e.into()),
+            (None, None) => Err(CommandError::msg("That game is no longer in the library.")),
         }
-        self.library()
-            .record(game_id)
-            .local_game(game_id)
-            .map(|game| (game, true))
-            .ok_or_else(|| CommandError::msg("That game is no longer in the library."))
     }
 
     /// A game's title for messages, never failing.
@@ -488,6 +492,12 @@ impl AppState {
     fn cached_games(&self) -> Option<Vec<Game>> {
         let games = read(&self.offline_catalog).games.clone();
         (!games.is_empty()).then_some(games)
+    }
+
+    #[cfg(test)]
+    pub fn list_for_test(&self, games: Vec<Game>) {
+        *write(&self.catalog) = Some((Instant::now(), games.clone()));
+        write(&self.offline_catalog).games = games;
     }
 
     #[cfg(test)]
@@ -1180,6 +1190,13 @@ mod tests {
         let (gone, unlisted) = state.game_or_local(2).await.unwrap();
         assert_eq!((gone.title.as_str(), unlisted), ("Gone", true));
         assert_eq!(state.title(2).await, "Gone");
+        assert!(state.game_or_local(3).await.is_err());
+
+        // Started offline with nothing cached: an install is still known, and not called removed.
+        *write(&state.catalog) = None;
+        assert!(state.games().await.is_err());
+        let (offline, unlisted) = state.game_or_local(2).await.unwrap();
+        assert_eq!((offline.title.as_str(), unlisted), ("Gone", false));
         assert!(state.game_or_local(3).await.is_err());
         std::fs::remove_dir_all(base).unwrap();
     }

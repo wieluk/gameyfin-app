@@ -1,8 +1,13 @@
 use thiserror::Error;
 
+/// In the unit the app shows sizes in.
+fn gib(bytes: &u64) -> String {
+    format!("{:.1} GB", *bytes as f64 / (1u64 << 30) as f64)
+}
+
 #[derive(Debug, Error)]
 pub enum CoreError {
-    #[error("not enough space on {path}: need {needed} bytes, {available} available")]
+    #[error("not enough space on {path}: needs {}, {} free", gib(.needed), gib(.available))]
     InsufficientSpace {
         path: String,
         needed: u64,

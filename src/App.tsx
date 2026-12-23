@@ -21,7 +21,6 @@ import { useCouch } from "@/state/couch";
 import type { LibraryEntry } from "@/types";
 import { DownloadsView } from "@/views/DownloadsView";
 import { InstalledView } from "@/views/InstalledView";
-import { StorageView } from "@/views/StorageView";
 import { LibraryView } from "@/views/LibraryView";
 import { SavesView, countNeedingAttention, useSaveOverview } from "@/views/SavesView";
 import { SettingsView } from "@/views/SettingsView";
@@ -164,7 +163,6 @@ function Shell({ onSignedOut }: { onSignedOut: () => void }) {
           <Route path="/" element={<LibraryView />} />
           <Route path="/downloads" element={<DownloadsView />} />
           <Route path="/installed" element={<InstalledView />} />
-          <Route path="/storage" element={<StorageView />} />
           <Route path="/saves" element={<SavesView />} />
           <Route path="/settings" element={<SettingsView onSignedOut={onSignedOut} />} />
         </Routes>
