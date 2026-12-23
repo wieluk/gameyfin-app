@@ -72,7 +72,6 @@ jobs:
       pull-requests: read
     uses: ./.github/workflows/ci.yml
 
-  # Two jobs rather than a matrix, so the flatpak can start from the deb without waiting on Windows.
   bundle-linux:
     name: bundle (ubuntu-24.04)
     permissions:
@@ -136,10 +135,11 @@ jobs:
     name: flatpak
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    # Waits for `test` as well, since a tagged run publishes the repository from here.
-    needs: [test, bundle-linux]
+    # A tagged run publishes the repository from here, and Flatpak installs update from it at once.
+    # So it waits for the tests and for Windows, or half a release could go out.
+    needs: [test, bundle-linux, bundle-windows]
     # Explicit, since the default skips this whenever `test` was skipped, as on a pull request.
-    if: ${{ !cancelled() && needs.bundle-linux.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.test.result) }}
+    if: ${{ !cancelled() && needs.bundle-linux.result == 'success' && needs.bundle-windows.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.test.result) }}
     # gh-pages is shared with the docs deploy in docs.yml; one writer at a time.
     concurrency:
       group: ${{ startsWith(github.ref, 'refs/tags/') && 'gh-pages' || format('flatpak-{0}', github.run_id) }}
