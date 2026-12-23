@@ -76,4 +76,4 @@ cross-built; `.github/workflows/release.yml` builds each platform on its own run
 
 ## Licence
 
-MIT
+[MIT](LICENSE). The packages also carry [other software](licenses/README.md).

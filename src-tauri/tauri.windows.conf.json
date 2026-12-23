@@ -1,0 +1,8 @@
+{
+  "bundle": {
+    "resources": {
+      "../LICENSE": "LICENSE.txt",
+      "../licenses/*": "licenses/"
+    }
+  }
+}

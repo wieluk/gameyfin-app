@@ -3,6 +3,20 @@
     "externalBin": [
       "binaries/ludusavi",
       "binaries/umu-run"
-    ]
+    ],
+    "linux": {
+      "deb": {
+        "files": {
+          "/usr/share/doc/gameyfin-app/LICENSE": "../LICENSE",
+          "/usr/share/doc/gameyfin-app/licenses": "../licenses"
+        }
+      },
+      "rpm": {
+        "files": {
+          "/usr/share/doc/gameyfin-app/LICENSE": "../LICENSE",
+          "/usr/share/doc/gameyfin-app/licenses": "../licenses"
+        }
+      }
+    }
   }
 }

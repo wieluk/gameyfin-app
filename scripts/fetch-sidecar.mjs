@@ -22,17 +22,11 @@ import { fileURLToPath } from "node:url";
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const OUT_DIR = join(ROOT, "src-tauri", "binaries");
 
-/** The pinned helpers. `sha256` is the archive's: after a bump, run this and copy its hash. */
+/** The pinned helpers, whose licences are in `licenses/`. `sha256` is the archive's: after a bump, run this and copy its hash. */
 const SIDECARS = {
   ludusavi: {
     // renovate: datasource=github-releases depName=mtkennerly/ludusavi
     version: "0.31.0",
-    license: [
-      "LUDUSAVI-LICENSE.txt",
-      (v) =>
-        `Ludusavi v${v}. MIT License. Copyright (c) 2020 Matthew T. Kennerly\n` +
-        `https://github.com/mtkennerly/ludusavi/blob/master/LICENSE\n`,
-    ],
     url: (v, asset) => `https://github.com/mtkennerly/ludusavi/releases/download/v${v}/${asset}`,
     targets: {
       "linux-x64": {
@@ -58,13 +52,6 @@ const SIDECARS = {
   umu: {
     // renovate: datasource=github-releases depName=Open-Wine-Components/umu-launcher
     version: "1.4.4",
-    license: [
-      "UMU-LICENSE.txt",
-      (v) =>
-        `umu-launcher ${v}. GNU General Public License v3.0, shipped unmodified.\n` +
-        `Source: https://github.com/Open-Wine-Components/umu-launcher/tree/${v}\n` +
-        `Licence: https://github.com/Open-Wine-Components/umu-launcher/blob/${v}/LICENSE\n`,
-    ],
     url: (v, asset) =>
       `https://github.com/Open-Wine-Components/umu-launcher/releases/download/${v}/${asset}`,
     // A Python zipapp, so one download serves every architecture Tauri can target.
@@ -152,8 +139,6 @@ async function fetchSidecar(name, sidecar) {
   rmSync(tmpDir, { recursive: true, force: true });
 
   writeFileSync(marker, `${version}\n`);
-  const [licenseName, licenseText] = sidecar.license;
-  writeFileSync(join(OUT_DIR, licenseName), licenseText(version));
   console.log(`${name} ${version} installed at ${binary}`);
 }
 
