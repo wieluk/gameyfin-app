@@ -46,6 +46,8 @@ need a newer server:
 | ![Library](assets/screenshots/library.png) | ![Game details](assets/screenshots/game-details.png) |
 | **Saves** | **Installed games** |
 | ![Saves](assets/screenshots/saves.png) | ![Installed games](assets/screenshots/installed.png) |
+| **Downloads** | **Proton and launch settings** |
+| ![Downloads](assets/screenshots/downloads.png) | ![Proton and launch settings](assets/screenshots/proton.png) |
 
 ## Install
 
