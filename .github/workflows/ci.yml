@@ -69,6 +69,32 @@ jobs:
       - run: npm test
       - run: npx vite build
 
+  # Every page and dialog in a real browser, on fixture data. No server and no Rust build.
+  ui:
+    needs: changes
+    if: needs.changes.outputs.app == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 26
+          cache: npm
+      - run: npm ci
+      - run: npx playwright-core install --with-deps chromium-headless-shell
+      - run: npm run test:e2e
+        env:
+          E2E_SCREENSHOTS: ui-screenshots
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: failure()
+        with:
+          name: ui-screenshots
+          path: ui-screenshots
+          retention-days: 7
+
   rust:
     name: rust (${{ matrix.os }})
     needs: changes
@@ -128,7 +154,7 @@ jobs:
   result:
     name: CI result
     if: always()
-    needs: [changes, frontend, rust]
+    needs: [changes, frontend, ui, rust]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

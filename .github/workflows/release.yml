@@ -14,6 +14,10 @@ on:
       - "src-tauri/tauri*.json"
       - "src-tauri/icons/**"
       - "flatpak/**"
+      - "LICENSE"
+      - "licenses/**"
+      - "e2e/smoke.e2e.mjs"
+      - "e2e/lib/**"
       - "scripts/fetch-sidecar.mjs"
       - "scripts/build-flatpak.mjs"
       - "Cargo.lock"
@@ -93,6 +97,16 @@ jobs:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           signing-key: ${{ github.event_name != 'pull_request' && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
           signing-key-password: ${{ github.event_name != 'pull_request' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
+
+      # Installs the deb as a user would and opens it. A package that does not start fails here,
+      # so the release stays a draft.
+      - name: Start the packaged app
+        run: |
+          sudo apt-get install -y ./target/release/bundle/deb/*.deb webkit2gtk-driver xvfb dbus-daemon
+          xvfb-run -a dbus-run-session -- npm run test:package
+      - name: Show what the app printed
+        if: failure()
+        run: cat /tmp/gameyfin-smoke.log || true
 
       # The flatpak job repackages this deb rather than building the app again.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

@@ -68,6 +68,7 @@ npm run dev              # frontend only, with fixture data
 npm run fetch-sidecars   # bundled helpers, needed for the Rust tests
 npm run tauri dev        # the full app
 npm run verify           # typecheck, tests, docs checks and clippy
+npm run test:e2e         # the interface in Chromium, on fixture data
 npm run package          # installers for this platform, into build/
 ```
 
