@@ -15,7 +15,7 @@ import type { InstallerMemoryLimit } from "@/bindings/InstallerMemoryLimit";
 import type { ProtonFamily } from "@/bindings/ProtonFamily";
 import type { ProtonRelease } from "@/bindings/ProtonRelease";
 import type { TransferProgress as Transfer } from "@/bindings/TransferProgress";
-import { Row, SaveError, Section, useSettingSaver } from "./controls";
+import { ActionError, Facts, Row, Section, useSettingSaver } from "./controls";
 
 /** Proton, which runs Windows games, and the 32-bit support installers need. */
 export function ProtonSection() {
@@ -57,9 +57,11 @@ export function ProtonSection() {
       <div className="flex flex-col gap-1.5">
         <BuildRow
           label="UMU-Proton"
-          hint="What every game runs on, unless it picks another build."
+          hint="What every game runs on, unless it picks another build. Downloads on the first launch."
           installed={installedOf("umu-proton")}
           latest={proton?.latestUmu}
+          loading={!proton}
+          download={busy === "umu-proton" ? { progress } : undefined}
           disabled={busy !== null}
           onDownload={() => void run("umu-proton", () => backend.installProton("umu-proton"))}
         />
@@ -68,6 +70,8 @@ export function ProtonSection() {
           hint="Optional. Adds media codecs some cutscenes need."
           installed={installedOf("ge-proton")}
           latest={proton?.latestGe}
+          loading={!proton}
+          download={busy === "ge-proton" ? { progress } : undefined}
           disabled={busy !== null}
           onDownload={() => void run("ge-proton", () => backend.installProton("ge-proton"))}
           onRemove={(name) => void run("ge-proton", () => backend.removeProton(name))}
@@ -77,6 +81,8 @@ export function ProtonSection() {
           hint="Optional. Often the first to carry a fix for a new game."
           installed={installedOf("proton-cachyos")}
           latest={proton?.latestCachyos}
+          loading={!proton}
+          download={busy === "proton-cachyos" ? { progress } : undefined}
           disabled={busy !== null}
           onDownload={() =>
             void run("proton-cachyos", () => backend.installProton("proton-cachyos"))
@@ -84,15 +90,6 @@ export function ProtonSection() {
           onRemove={(name) => void run("proton-cachyos", () => backend.removeProton(name))}
         />
       </div>
-      {downloading && (
-        <TransferProgress
-          receivedBytes={progress?.receivedBytes ?? 0}
-          totalBytes={progress?.totalBytes ?? 0}
-          bytesPerSecond={progress?.bytesPerSecond}
-          label={progress ? undefined : "Starting download…"}
-        />
-      )}
-
       <Row
         label="32-bit programs"
         value={
@@ -128,10 +125,10 @@ export function ProtonSection() {
         </div>
       )}
       {i386Result && <p className="text-[0.6875rem] text-success-600">{i386Result}</p>}
-      <SaveError error={action.error} />
+      <ActionError error={action.error} />
       <p className={HINT}>
         Windows games run in Valve&rsquo;s Steam Runtime with Proton, the way Steam runs them.
-        UMU-Proton downloads on the first launch, and a newer build replaces the old one.
+        A newer build replaces the old one.
       </p>
     </Section>
   );
@@ -143,6 +140,8 @@ function BuildRow({
   hint,
   installed,
   latest,
+  loading,
+  download,
   disabled,
   onDownload,
   onRemove,
@@ -150,36 +149,62 @@ function BuildRow({
   label: string;
   hint: string;
   installed: InstalledProton | undefined;
+  /** Null when the release feed could not be read, which is not "up to date". */
   latest: ProtonRelease | null | undefined;
+  loading: boolean;
+  /** Set while this family downloads, with no progress until the first report. */
+  download?: { progress: Transfer | null };
   disabled: boolean;
   onDownload: () => void;
   onRemove?: (name: string) => void;
 }) {
   // A build's folder can carry a prefix or an architecture suffix its tag lacks.
   const outdated = Boolean(installed && latest && !installed.name.includes(latest.tag));
+  const state = loading
+    ? "Checking…"
+    : `${installed?.name ?? "Not installed"}, ${
+        !latest ? "could not check for a newer build" : outdated ? "update available" : installed ? "up to date" : ""
+      }`.replace(/, $/, "");
   return (
-    <div className="flex items-center justify-between gap-2 rounded-lg border border-default-200 bg-content2 px-2.5 py-1.5">
-      <div className="min-w-0">
-        <p className="truncate text-xs text-foreground">{installed?.name ?? label}</p>
-        <p className="text-[0.6875rem] text-foreground/45">{hint}</p>
+    <div className="rounded-lg border border-default-200 bg-content2 px-3 py-2">
+      <div className="flex items-center justify-between gap-3">
+        <div className="min-w-0">
+          <p className="text-xs">
+            <span className="font-medium text-foreground">{label}</span>
+            <span className={`ml-2 ${outdated ? "text-primary" : installed ? "text-success" : "text-foreground/65"}`}>
+              {state}
+            </span>
+          </p>
+          <p className={HINT}>{hint}</p>
+        </div>
+        <div className="flex shrink-0 gap-1.5">
+          {latest && (!installed || outdated) && (
+            <Button size="sm" disabled={disabled} onClick={onDownload}>
+              {installed ? "Update" : "Download"} ({formatBytes(latest.sizeBytes)})
+            </Button>
+          )}
+          {installed && onRemove && (
+            <Button
+              size="sm"
+              variant="destructive"
+              disabled={disabled}
+              onClick={() => onRemove(installed.name)}
+            >
+              Remove
+            </Button>
+          )}
+        </div>
       </div>
-      <div className="flex shrink-0 gap-1.5">
-        {latest && (!installed || outdated) && (
-          <Button size="sm" disabled={disabled} onClick={onDownload}>
-            {installed ? `Update to ${latest.tag}` : `Download (${formatBytes(latest.sizeBytes)})`}
-          </Button>
-        )}
-        {installed && onRemove && (
-          <Button
-            size="sm"
-            variant="destructive"
-            disabled={disabled}
-            onClick={() => onRemove(installed.name)}
-          >
-            Remove
-          </Button>
-        )}
-      </div>
+      {download && (
+        <div className="mt-2">
+          <TransferProgress
+            receivedBytes={download.progress?.receivedBytes}
+            totalBytes={download.progress?.totalBytes}
+            bytesPerSecond={download.progress?.bytesPerSecond}
+            label={download.progress ? undefined : "Starting download…"}
+          />
+        </div>
+      )}
     </div>
   );
 }
@@ -187,7 +212,7 @@ function BuildRow({
 /** Per-title Proton fixes. */
 export function UmuSection() {
   const settings = useAppSettings();
-  const { save, error: saveError } = useSettingSaver();
+  const save = useSettingSaver();
   const action = useAction();
   const status = useQuery({ queryKey: keys.umu, queryFn: () => backend.umuStatus() });
   const age = status.data?.ageSeconds;
@@ -201,27 +226,28 @@ export function UmuSection() {
 
   return (
     <Section title="Game fixes" help="windowsGames">
-      <Row
-        label="Known games"
-        value={
-          status.isLoading
-            ? "…"
-            : status.data?.entries
-              ? `${status.data.entries.toLocaleString()} titles`
-              : "Not downloaded yet"
-        }
-        tone={status.data?.entries ? "good" : undefined}
-      />
-      <Row
-        label="Updated"
-        value={
-          status.isLoading
-            ? "…"
-            : age == null
-              ? "Never"
-              : formatRelative(new Date(Date.now() - age * 1000).toISOString())
-        }
-      />
+      <Facts>
+        <Row
+          label="Known games"
+          value={
+            status.isLoading
+              ? "…"
+              : status.data?.entries
+                ? `${status.data.entries.toLocaleString()} titles`
+                : "Not downloaded yet"
+          }
+        />
+        <Row
+          label="Updated"
+          value={
+            status.isLoading
+              ? "…"
+              : age == null
+                ? "Never"
+                : formatRelative(new Date(Date.now() - age * 1000).toISOString())
+          }
+        />
+      </Facts>
       <SwitchField
         label="Apply per-title Proton fixes"
         hint="Passes each game's id to Proton so per-title workarounds apply. Matched by Steam AppID where your server knows one, by title otherwise."
@@ -234,12 +260,12 @@ export function UmuSection() {
         checked={settings.data?.umuAutoUpdate ?? true}
         onChange={(next) => save({ umuAutoUpdate: next })}
       />
-      <div className="pt-1">
+      <div>
         <Button disabled={action.busy} onClick={() => void refresh()}>
           {action.busy ? "Downloading…" : "Update now"}
         </Button>
       </div>
-      <SaveError error={action.error ?? saveError} />
+      <ActionError error={action.error} />
       <p className={HINT}>
         A game not in the list runs as it would with fixes off. Its options under Installed can
         name a fix by hand.
@@ -257,7 +283,7 @@ function gigabytes(mib: number): string {
 
 export function CompatibilitySection() {
   const settings = useAppSettings();
-  const { save, error } = useSettingSaver();
+  const save = useSettingSaver();
   const memory = useQuery({
     queryKey: keys.memory,
     queryFn: () => backend.memoryInfo(),
@@ -276,7 +302,7 @@ export function CompatibilitySection() {
   }
 
   return (
-    <Section title="Compatibility" help="windowsGames">
+    <Section title="Installers" help="windowsGames">
       <FormField
         label="Installer memory limit"
         htmlFor="installer-memory"
@@ -298,7 +324,6 @@ export function CompatibilitySection() {
           <option value="off">No limit</option>
         </Select>
       </FormField>
-      <SaveError error={error} />
     </Section>
   );
 }

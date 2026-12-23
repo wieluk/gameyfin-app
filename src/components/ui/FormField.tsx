@@ -16,7 +16,7 @@ export function FormField({
 }) {
   return (
     <div className={`flex flex-col gap-1 ${className}`}>
-      <label htmlFor={htmlFor} className="text-xs text-foreground/55">
+      <label htmlFor={htmlFor} className="text-xs text-foreground/85">
         {label}
       </label>
       {children}

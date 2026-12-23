@@ -12,7 +12,7 @@ import { HINT } from "@/lib/ui";
 import type { MigrationSummary } from "@/bindings/MigrationSummary";
 import type { SaveBackend } from "@/types";
 import { VersionSection, type VersionTool } from "./VersionSection";
-import { Row, SaveError, Section, useSettingSaver } from "./controls";
+import { ActionError, Row, Section, useSettingSaver } from "./controls";
 
 /** The three places saves can live, as the user sees them named. */
 const BACKEND_LABELS: Record<SaveBackend, string> = {
@@ -26,7 +26,7 @@ const BACKENDS = Object.keys(BACKEND_LABELS) as SaveBackend[];
 /** Save sync, on from the start against the Gameyfin server. */
 export function SavesSection() {
   const settings = useAppSettings();
-  const { save, error } = useSettingSaver();
+  const save = useSettingSaver();
   const test = useAction();
   const [result, setResult] = useState<string | null>(null);
 
@@ -85,8 +85,8 @@ export function SavesSection() {
               onChange={() => update({ saveBackend: id })}
             />
             <span>
-              <span className="block text-xs text-foreground/80">{BACKEND_LABELS[id]}</span>
-              <span className="mt-0.5 block text-[0.6875rem] leading-relaxed text-foreground/45">
+              <span className="block text-xs text-foreground/85">{BACKEND_LABELS[id]}</span>
+              <span className="mt-0.5 block text-[0.6875rem] leading-relaxed text-foreground/65">
                 {hint}
               </span>
             </span>
@@ -98,7 +98,7 @@ export function SavesSection() {
       {active === "webdav" && <WebDavFields onChanged={() => setResult(null)} />}
 
       {/* Directly under the location, since that is what it checks. */}
-      <div className="mt-3 flex items-center gap-3">
+      <div className="flex items-center gap-3">
         <Button
           onClick={() => void test.run(async () => setResult(await backend.testSaveStore()))}
           disabled={test.busy}
@@ -108,10 +108,9 @@ export function SavesSection() {
         {result && <span className="text-xs text-success-600">{result}</span>}
         {test.error && <span className="text-xs text-danger">{test.error}</span>}
       </div>
-      <SaveError error={error} />
 
       {active !== "server" && (
-        <div className="mt-3">
+        <div>
           <TextField
             label="Versions to keep per game"
             type="number"
@@ -128,7 +127,7 @@ export function SavesSection() {
 /** The folder a folder store uses. Shared by the location picker and copying saves across. */
 function FolderFields({ onChanged }: { onChanged?: () => void }) {
   const settings = useAppSettings();
-  const { save, error } = useSettingSaver();
+  const save = useSettingSaver();
   const folder = settings.data?.saveFolder ?? "";
 
   async function browse() {
@@ -139,7 +138,7 @@ function FolderFields({ onChanged }: { onChanged?: () => void }) {
   }
 
   return (
-    <div className="mt-3 flex flex-col gap-2">
+    <div className="flex flex-col gap-2">
       <div className="flex items-center gap-2">
         <TextInput mono placeholder="No folder chosen" readOnly value={folder} />
         <Button onClick={() => void browse()}>Browse…</Button>
@@ -149,7 +148,6 @@ function FolderFields({ onChanged }: { onChanged?: () => void }) {
       {!isWindows && (
         <p className={HINT}>In the Flatpak build the folder has to be inside your home directory.</p>
       )}
-      <SaveError error={error} />
     </div>
   );
 }
@@ -157,7 +155,7 @@ function FolderFields({ onChanged }: { onChanged?: () => void }) {
 /** A WebDAV share's address and sign-in. Shared by the location picker and copying saves. */
 function WebDavFields({ onChanged }: { onChanged?: () => void }) {
   const settings = useAppSettings();
-  const { save, error } = useSettingSaver();
+  const save = useSettingSaver();
   const data = settings.data;
 
   function update(patch: Parameters<typeof save>[0]) {
@@ -166,7 +164,7 @@ function WebDavFields({ onChanged }: { onChanged?: () => void }) {
   }
 
   return (
-    <div className="mt-3 flex flex-col gap-2">
+    <div className="flex flex-col gap-2">
       <TextField
         label="Address"
         placeholder="https://cloud.example.com/remote.php/dav/files/me/saves"
@@ -190,7 +188,6 @@ function WebDavFields({ onChanged }: { onChanged?: () => void }) {
         again once saved. Use an app password rather than your account password if your
         server offers one.
       </p>
-      <SaveError error={error} />
     </div>
   );
 }
@@ -222,6 +219,7 @@ export function MigrationSection() {
   const [from, setFrom] = useState<SaveBackend>(sources[0]);
   // The place just switched away from, which is where a copy is usually wanted from.
   const [switchedFrom, setSwitchedFrom] = useState<SaveBackend | null>(null);
+  const [open, setOpen] = useState(false);
   const [allVersions, setAllVersions] = useState(false);
   const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
   const [summary, setSummary] = useState<MigrationSummary | null>(null);
@@ -247,6 +245,8 @@ export function MigrationSection() {
   useTauriEvent<{ done: number; total: number }>("save-migration-progress", setProgress, busy);
 
   async function run() {
+    // Stays open once used, since the summary outlives the offer that opened it.
+    setOpen(true);
     setSummary(null);
     setProgress(null);
     const result = await migration.run(() => backend.migrateSaves(from, allVersions));
@@ -258,91 +258,101 @@ export function MigrationSection() {
   }
 
   const ready = isSetUp(active, data) && isSetUp(from, data);
+  const missing = !isSetUp(active, data)
+    ? "Set up where saves are kept, above, before copying into it."
+    : from === "folder"
+      ? "Choose the folder to copy from first."
+      : "Enter the address of the WebDAV share to copy from first.";
 
   return (
     <Section title="Copy saves here" help="moveSaves">
       <p className={HINT}>
-        Copies into {PLACE[active]}, where saves are kept now. Nothing is removed from the
+        Copies your saves from another place into {PLACE[active]}. Nothing is removed from the
         place you copy from, and a second run only copies what is missing.
       </p>
 
-      {switchedFrom && (
-        <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border border-primary/30 bg-primary/5 px-3 py-2 text-xs">
-          <span className="min-w-0 flex-1">
-            You switched from {PLACE[switchedFrom]}. Copy your saves from there, so they are
-            here too?
-          </span>
-          <Button size="sm" variant="ghost" onClick={() => setSwitchedFrom(null)}>
-            Not now
-          </Button>
+      {/* Rarely needed, so folded until asked for or until a switch of place suggests it. */}
+      {!open && !switchedFrom ? (
+        <div>
+          <Button aria-expanded={false} onClick={() => setOpen(true)}>Copy saves here…</Button>
         </div>
-      )}
+      ) : (
+        <>
+          {switchedFrom && (
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border border-primary/30 bg-primary/5 px-3 py-2 text-xs">
+              <span className="min-w-0 flex-1">
+                You switched from {PLACE[switchedFrom]}. Copy your saves from there, so they are
+                here too?
+              </span>
+              <Button size="sm" variant="ghost" onClick={() => setSwitchedFrom(null)}>
+                Not now
+              </Button>
+            </div>
+          )}
 
-      <FormField className="pt-2" label="Copy from" htmlFor="migrate-from">
-        <Select
-          id="migrate-from"
-          value={from}
-          disabled={busy}
-          onChange={(e) => {
-            setFrom(e.target.value as SaveBackend);
-            setSummary(null);
-          }}
-        >
-          {sources.map((place) => (
-            <option key={place} value={place}>
-              {BACKEND_LABELS[place]}
-            </option>
-          ))}
-        </Select>
-      </FormField>
-      {/* The source is set up right here, without making it the place saves are kept. */}
-      {from === "folder" && <FolderFields />}
-      {from === "webdav" && <WebDavFields />}
+          <FormField label="Copy from" htmlFor="migrate-from">
+            <Select
+              id="migrate-from"
+              value={from}
+              disabled={busy}
+              onChange={(e) => {
+                setFrom(e.target.value as SaveBackend);
+                setSummary(null);
+              }}
+            >
+              {sources.map((place) => (
+                <option key={place} value={place}>
+                  {BACKEND_LABELS[place]}
+                </option>
+              ))}
+            </Select>
+          </FormField>
+          {/* The source is set up right here, without making it the place saves are kept. */}
+          {from === "folder" && <FolderFields />}
+          {from === "webdav" && <WebDavFields />}
 
-      <div className="pt-2">
-        <SwitchField
-          label="Copy every version"
-          hint="Off by default, which copies only each game's newest save."
-          checked={allVersions}
-          onChange={setAllVersions}
-        />
-      </div>
+          <SwitchField
+            label="Copy every version"
+            hint="Off by default, which copies only each game's newest save."
+            checked={allVersions}
+            onChange={setAllVersions}
+          />
 
-      <div className="flex flex-wrap items-center gap-3 pt-1">
-        <Button variant="primary" disabled={busy || !ready} onClick={() => void run()}>
-          {busy ? "Copying…" : "Copy saves"}
-        </Button>
-        {busy && progress && (
-          <span className="text-xs text-foreground/55">
-            {progress.done} of {progress.total} games
-          </span>
-        )}
-      </div>
+          <div className="flex flex-wrap items-center gap-3">
+            <Button variant="primary" disabled={busy || !ready} onClick={() => void run()}>
+              {busy ? "Copying…" : "Copy saves"}
+            </Button>
+            {busy && progress && (
+              <span className="text-xs text-foreground/65">
+                {progress.done} of {progress.total} games
+              </span>
+            )}
+          </div>
 
-      {!isSetUp(active, data) && (
-        <p className={HINT}>Set up where saves are kept, above, before copying into it.</p>
-      )}
+          {!ready && <p className={HINT}>{missing}</p>}
 
-      <SaveError error={migration.error} />
+          <ActionError error={migration.error} />
 
-      {summary && summary.games === 0 && (
-        <p className="pt-1 text-xs text-foreground/60">Nothing to copy: no saves were found there.</p>
-      )}
-      {summary && summary.games > 0 && (
-        <div className="flex flex-col gap-1 pt-1">
-          <p className={`text-xs ${summary.failed > 0 ? "text-warning-600" : "text-success-600"}`}>
-            {summary.copied} copied from {summary.games} game
-            {summary.games === 1 ? "" : "s"}
-            {summary.copied > 0 ? ` (${formatBytes(summary.bytes)})` : ""}
-            {summary.skipped > 0 ? `, ${summary.skipped} already here` : ""}
-            {summary.failed > 0 ? `, ${summary.failed} failed` : ""}
-          </p>
-          {summary.problems.map((problem) => (
-            <p key={problem} className="text-[0.6875rem] leading-relaxed text-danger">
-              {problem}
-            </p>
-          ))}
-        </div>
+          {summary && summary.games === 0 && (
+            <p className="pt-1 text-xs text-foreground/65">Nothing to copy: no saves were found there.</p>
+          )}
+          {summary && summary.games > 0 && (
+            <div className="flex flex-col gap-1 pt-1">
+              <p className={`text-xs ${summary.failed > 0 ? "text-warning-600" : "text-success-600"}`}>
+                {summary.copied} copied from {summary.games} game
+                {summary.games === 1 ? "" : "s"}
+                {summary.copied > 0 ? ` (${formatBytes(summary.bytes)})` : ""}
+                {summary.skipped > 0 ? `, ${summary.skipped} already here` : ""}
+                {summary.failed > 0 ? `, ${summary.failed} failed` : ""}
+              </p>
+              {summary.problems.map((problem) => (
+                <p key={problem} className="text-[0.6875rem] leading-relaxed text-danger">
+                  {problem}
+                </p>
+              ))}
+            </div>
+          )}
+        </>
       )}
     </Section>
   );
@@ -351,7 +361,7 @@ export function MigrationSection() {
 /** Ludusavi, which finds and packs the save files. One ships with the app. */
 export function SaveToolSection() {
   const settings = useAppSettings();
-  const { save, error } = useSettingSaver();
+  const save = useSettingSaver();
   const invalidate = useInvalidate();
   const manifest = useAction();
 
@@ -398,7 +408,7 @@ export function SaveToolSection() {
         touched either way.
       </p>
 
-      <div className="mt-2 flex flex-col gap-2 border-t border-default-200 pt-3">
+      <div className="flex flex-col gap-4 border-t border-default-200/60 pt-4">
         <Row
           label="Game database"
           value={
@@ -418,7 +428,7 @@ export function SaveToolSection() {
           checked={settings.data?.saveManifestAutoUpdate ?? true}
           onChange={(next) => save({ saveManifestAutoUpdate: next })}
         />
-        <SaveError error={manifest.error ?? error} />
+        <ActionError error={manifest.error} />
         <p className={HINT}>
           This is the list of where games keep their saves, and it is updated far more
           often than Ludusavi itself. Update it when a game of yours is not recognised. A
@@ -433,7 +443,7 @@ export function SaveToolSection() {
 /** What this machine is called beside its saves. */
 export function DeviceNameField() {
   const settings = useAppSettings();
-  const { save, error } = useSettingSaver();
+  const save = useSettingSaver();
   const detected = useQuery({
     queryKey: ["detected-device-name"],
     queryFn: () => backend.detectedDeviceName(),
@@ -441,18 +451,17 @@ export function DeviceNameField() {
   });
 
   return (
-    <>
+    <div className="flex flex-col gap-1">
       <TextField
         label="This device's name"
         value={settings.data?.deviceName ?? ""}
         placeholder={detected.data ?? "This PC"}
         onCommit={(value) => void save({ deviceName: value })}
       />
-      <SaveError error={error} />
-      <p className={`pt-1 ${HINT}`}>
+      <p className={HINT}>
         Shown beside every save this machine uploads, so you can tell which one a save came
         from. Leave it empty to use the name the system reports.
       </p>
-    </>
+    </div>
   );
 }

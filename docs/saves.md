@@ -220,7 +220,7 @@ you only set them once.
 
 ## Move saves
 
-**Settings, Saves, Move saves** copies saves between the server, a folder and WebDAV, for
+**Settings, Saves, Copy saves here** copies saves between the server, a folder and WebDAV, for
 example when switching location.
 
 - Nothing is deleted from the source, so running it again is safe and only copies what is

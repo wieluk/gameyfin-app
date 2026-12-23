@@ -1,29 +1,33 @@
+import { createContext, useContext } from "react";
+
 import { Alert } from "@/components/Alert";
 import { HelpButton } from "@/components/HelpButton";
-import { Icon } from "@/components/Icon";
 import { Button } from "@/components/ui";
 import { backend } from "@/lib/backend";
+import { messageOf } from "@/lib/errors";
 import { useSettingsUpdate } from "@/lib/queries";
-import { useAction } from "@/lib/useAction";
 import type { HelpTopic } from "@/lib/help";
 import type { SettingsPatch } from "@/types";
 
-/**
- * Save a settings change and keep whatever went wrong. Every control in Settings needs
- * both, and a dropped rejection makes a refused value look like a no-op.
- */
+/** Shows a refused save, or clears it. Settings keeps it in sight wherever the pane is scrolled. */
+export const ReportSaveError = createContext<(error: string | null) => void>(() => {});
+
+/** Saves a settings change and reports a refusal, which would otherwise look like a no-op. */
 export function useSettingSaver() {
   const update = useSettingsUpdate();
-  const action = useAction();
-  return {
-    save: (patch: SettingsPatch) => action.run(() => update(patch)),
-    busy: action.busy,
-    error: action.error,
+  const report = useContext(ReportSaveError);
+  return async (patch: SettingsPatch) => {
+    try {
+      await update(patch);
+      report(null);
+    } catch (e) {
+      report(messageOf(e));
+    }
   };
 }
 
-/** The error line a settings section shows under its controls. */
-export function SaveError({ error }: { error: string | null }) {
+/** The error line for an action of a section, such as a download or a connection test. */
+export function ActionError({ error }: { error: string | null }) {
   return error ? <Alert inline>{error}</Alert> : null;
 }
 
@@ -39,8 +43,8 @@ export function Section({
 }) {
   return (
     <section className="rounded-xl border border-default-200 bg-content1 p-4">
-      <h2 className="mb-3 flex items-center gap-2 text-xs font-semibold uppercase tracking-wide text-foreground/45">
-        <Icon name="settings" className="h-3.5 w-3.5" />
+      {/* One height with or without the help button, so every heading sits alike. */}
+      <h2 className="mb-2 flex min-h-7 items-center gap-2 text-xs font-semibold uppercase tracking-wide text-foreground/65">
         {title}
         {help && (
           <span className="ml-auto normal-case">
@@ -48,10 +52,19 @@ export function Section({
           </span>
         )}
       </h2>
-      <div className="flex flex-col gap-2">{children}</div>
+      <div className="flex flex-col gap-4">{children}</div>
     </section>
   );
 }
+
+/** A few `Row`s that belong together, closer than separate settings. */
+export function Facts({ children }: { children: React.ReactNode }) {
+  return <div className="flex flex-col gap-1.5">{children}</div>;
+}
+
+type Tone = "good" | "bad" | "new";
+
+const TONES: Record<Tone, string> = { good: "text-success", bad: "text-danger", new: "text-primary" };
 
 export function Row({
   label,
@@ -60,14 +73,13 @@ export function Row({
 }: {
   label: string;
   value: string;
-  tone?: "good" | "bad";
+  /** `new` is for something to fetch, which is no problem. */
+  tone?: Tone;
 }) {
-  const colour =
-    tone === "good" ? "text-success" : tone === "bad" ? "text-danger" : "text-foreground";
   return (
-    <div className="flex items-baseline justify-between gap-4 text-sm">
-      <span className="shrink-0 text-foreground/55">{label}</span>
-      <span className={`truncate ${colour}`} title={value}>
+    <div className="flex items-baseline justify-between gap-4 text-xs">
+      <span className="shrink-0 text-foreground/65">{label}</span>
+      <span className={`min-w-0 text-right wrap-anywhere ${tone ? TONES[tone] : "text-foreground"}`}>
         {value}
       </span>
     </div>
@@ -88,7 +100,7 @@ export function PathRow({
 }) {
   return (
     <div>
-      <p className="text-xs text-foreground/55">{label}</p>
+      <p className="text-xs text-foreground/85">{label}</p>
       <div className="mt-1 flex items-start gap-2">
         <code className="min-w-0 flex-1 break-all rounded-lg border border-default-200 bg-content2 px-3 py-1.5 font-mono text-[0.6875rem] text-foreground/70">
           {path ?? "…"}
@@ -105,7 +117,7 @@ export function PathRow({
           </Button>
         )}
       </div>
-      <p className="mt-1 text-[0.6875rem] text-foreground/45">{hint}</p>
+      <p className="mt-1 text-[0.6875rem] text-foreground/65">{hint}</p>
     </div>
   );
 }

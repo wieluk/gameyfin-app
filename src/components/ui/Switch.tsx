@@ -110,18 +110,19 @@ function SwitchRow({
   disabled: boolean;
 }) {
   return (
-    <div className={`flex items-start justify-between gap-4 ${disabled ? "opacity-45" : ""}`}>
+    // Tall enough on a touch screen that the tap areas of two rows never overlap.
+    <div className={`flex min-h-(--hit-size) items-start justify-between gap-4 ${disabled ? "opacity-45" : ""}`}>
       <div className="min-w-0">
         <label
           htmlFor={id}
-          className={`block text-xs text-foreground/80 ${
+          className={`block text-xs text-foreground/85 ${
             disabled ? "cursor-not-allowed" : "cursor-pointer"
           }`}
         >
           {label}
         </label>
         {hint && (
-          <p id={`${id}-hint`} className="mt-0.5 text-[0.6875rem] leading-relaxed text-foreground/45">
+          <p id={`${id}-hint`} className="mt-0.5 text-[0.6875rem] leading-relaxed text-foreground/65">
             {hint}
           </p>
         )}

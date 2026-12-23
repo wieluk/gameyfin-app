@@ -77,7 +77,7 @@ export function TextField({
 
   return (
     <label className="flex flex-col gap-1">
-      <span className="text-xs text-foreground/55">{label}</span>
+      <span className="text-xs text-foreground/85">{label}</span>
       <TextInput
         type={type}
         mono={mono}

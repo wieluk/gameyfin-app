@@ -3,7 +3,7 @@ import { Button } from "@/components/ui";
 import { backend } from "@/lib/backend";
 import { useServerVersion, useStatus } from "@/lib/queries";
 import { useAction } from "@/lib/useAction";
-import { Row, Section } from "./controls";
+import { Facts, Row, Section } from "./controls";
 import { DeviceNameField } from "./saves";
 
 export function AccountSection({ onSignedOut }: { onSignedOut: () => void }) {
@@ -30,17 +30,17 @@ export function AccountSection({ onSignedOut }: { onSignedOut: () => void }) {
         : "None stored";
 
   return (
-    <Section title="Account" help="account">
-      <Row label="Server" value={status.data?.serverUrl ?? "Not configured"} />
-      {/* Absent on servers that do not report it, where a row would only raise questions. */}
-      {serverVersion.data && <Row label="Server version" value={serverVersion.data} />}
-      <Row label="Signed in as" value={status.data?.username ?? "Not signed in"} />
-      <Row label="Status" value={connection.value} tone={connection.tone} />
-      <Row label="Sign-in" value={login} />
-      <div className="pt-2">
-        <DeviceNameField />
-      </div>
-      <div className="pt-1">
+    <Section title="Server and sign-in" help="account">
+      <Facts>
+        <Row label="Server" value={status.data?.serverUrl ?? "Not configured"} />
+        {/* Absent on servers that do not report it, where a row would only raise questions. */}
+        {serverVersion.data && <Row label="Server version" value={serverVersion.data} />}
+        <Row label="Signed in as" value={status.data?.username ?? "Not signed in"} />
+        <Row label="Status" value={connection.value} tone={connection.tone} />
+        <Row label="Sign-in" value={login} />
+      </Facts>
+      <DeviceNameField />
+      <div>
         <Button
           variant="destructive"
           disabled={signOut.busy}

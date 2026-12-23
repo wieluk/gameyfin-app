@@ -1,12 +1,11 @@
-import { PathRow, Section } from "./controls";
+import { PathRow, Section, useSettingSaver } from "./controls";
 import { Alert } from "@/components/Alert";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { Button, FormField, Select } from "@/components/ui";
 import { backend } from "@/lib/backend";
 import type { LogLevel } from "@/bindings/LogLevel";
-import { messageOf } from "@/lib/errors";
 import { formatBytes } from "@/lib/format";
-import { keys, useAppSettings, useInvalidate, useSettingsUpdate } from "@/lib/queries";
+import { keys, useAppSettings, useInvalidate } from "@/lib/queries";
 import { useAction } from "@/lib/useAction";
 import { useQuery } from "@tanstack/react-query";
 import { useState } from "react";
@@ -22,11 +21,10 @@ const LOG_LEVELS = [
 export function DiagnosticsSection() {
   const logs = useQuery({ queryKey: ["log-dir"], queryFn: () => backend.logDirectory() });
   const settings = useAppSettings();
-  const save = useSettingsUpdate();
+  const save = useSettingSaver();
   const cacheSize = useQuery({ queryKey: ["image-cache"], queryFn: () => backend.imageCacheSize() });
   const configDir = useQuery({ queryKey: ["config-dir"], queryFn: () => backend.configDirectory() });
   const [level, setLevel] = useState<LogLevel | null>(null);
-  const [levelError, setLevelError] = useState<string | null>(null);
 
   const reset = useAction();
   const invalidate = useInvalidate();
@@ -46,19 +44,13 @@ export function DiagnosticsSection() {
 
   async function change(next: LogLevel) {
     setLevel(next);
-    setLevelError(null);
-    try {
-      await save({ logLevel: next });
-    } catch (e) {
-      setLevelError(messageOf(e));
-    } finally {
-      // The stored value is the truth once the save has been attempted.
-      setLevel(null);
-    }
+    await save({ logLevel: next });
+    // The stored value is the truth once the save has been attempted.
+    setLevel(null);
   }
 
   return (
-    <Section title="Diagnostics" help="troubleshooting">
+    <Section title="Logs and app data" help="troubleshooting">
       <FormField
         label="Log detail"
         htmlFor="log-level"
@@ -76,12 +68,11 @@ export function DiagnosticsSection() {
           ))}
         </Select>
       </FormField>
-      {levelError && <Alert inline>{levelError}</Alert>}
 
-      <div className="mt-2 flex items-center justify-between gap-4">
+      <div className="flex items-center justify-between gap-4">
         <div className="min-w-0">
-          <p className="text-xs text-foreground/55">Artwork cache</p>
-          <p className="text-[0.6875rem] text-foreground/45">
+          <p className="text-xs text-foreground/85">Artwork cache</p>
+          <p className="text-[0.6875rem] text-foreground/65">
             {cacheSize.data === undefined
               ? "…"
               : `${formatBytes(cacheSize.data)}, cleans itself as it grows`}
@@ -109,10 +100,10 @@ export function DiagnosticsSection() {
         path={logs.data}
       />
 
-      <div className="mt-2 flex items-center justify-between gap-4 border-t border-default-200/60 pt-3">
+      <div className="flex items-center justify-between gap-4 border-t border-default-200/60 pt-4">
         <div className="min-w-0">
-          <p className="text-xs text-foreground/55">Reset settings</p>
-          <p className="text-[0.6875rem] text-foreground/45">
+          <p className="text-xs text-foreground/85">Reset settings</p>
+          <p className="text-[0.6875rem] text-foreground/65">
             Server, games folders, save location and per-game options stay.
           </p>
         </div>

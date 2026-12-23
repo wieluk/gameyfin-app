@@ -136,6 +136,16 @@ html[data-pad-focus="true"] :focus {
   animation: pad-hold 700ms linear forwards;
 }
 
+/* Work of unknown length: a moving piece, since a full bar reads as finished. */
+.progress-unknown { width: 30%; animation: progress-unknown 1.6s ease-in-out infinite alternate; }
+@keyframes progress-unknown {
+  from { transform: translateX(0); }
+  to { transform: translateX(233%); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .progress-unknown { animation: none; }
+}
+
 @keyframes pad-hold {
   from { transform: scaleX(0); }
   to { transform: scaleX(1); }

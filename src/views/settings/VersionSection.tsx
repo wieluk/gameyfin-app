@@ -1,10 +1,11 @@
-import { Row, Section } from "./controls";
+import { Facts, Row, Section } from "./controls";
 import { Alert } from "@/components/Alert";
 import { Button, FormField, Select } from "@/components/ui";
 import { useTauriEvent } from "@/lib/useTauriEvent";
-import type { TransferProgress } from "@/bindings/TransferProgress";
+import type { TransferProgress as Transfer } from "@/bindings/TransferProgress";
+import { TransferProgress } from "@/components/TransferProgress";
 import { messageOf } from "@/lib/errors";
-import { formatBytes, formatSpeed } from "@/lib/format";
+import { formatBytes } from "@/lib/format";
 import { useState } from "react";
 
 /** What a downloadable helper looks like to the section below. */
@@ -51,14 +52,14 @@ export interface VersionTool {
 /** Install, update, remove and pin a helper the app downloads for itself. */
 export function VersionSection({ tool, children }: { tool: VersionTool; children?: React.ReactNode }) {
   const [busy, setBusy] = useState<"install" | "remove" | null>(null);
-  const [progress, setProgress] = useState<TransferProgress | null>(null);
+  const [progress, setProgress] = useState<Transfer | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [chosen, setChosen] = useState("");
 
   const info = tool.info;
 
   // Subscribed only while a download is running.
-  useTauriEvent<TransferProgress>(tool.progressEvent, setProgress, busy === "install");
+  useTauriEvent<Transfer>(tool.progressEvent, setProgress, busy === "install");
 
   async function run(action: "install" | "remove", version?: string) {
     setBusy(action);
@@ -84,48 +85,39 @@ export function VersionSection({ tool, children }: { tool: VersionTool; children
 
   return (
     <Section title={tool.title}>
-      <Row
-        label="Installed"
-        value={
-          info?.version
-            ? info.builtIn
-              ? `${info.label ?? info.version} (bundled)`
-              : (info.label ?? info.version)
-            : "Not installed"
-        }
-        tone={info?.version ? "good" : undefined}
-      />
-      <Row
-        label="Latest available"
-        value={
-          tool.loading
-            ? "Checking…"
-            : (latestName ?? "Could not check, no connection")
-        }
-        tone={info?.updatable ? "bad" : undefined}
-      />
+      <Facts>
+        <Row
+          label="Installed"
+          value={
+            info?.version
+              ? info.builtIn
+                ? `${info.label ?? info.version} (bundled)`
+                : (info.label ?? info.version)
+              : "Not installed"
+          }
+          tone={info?.version ? "good" : undefined}
+        />
+        <Row
+          label="Latest available"
+          value={
+            tool.loading
+              ? "Checking…"
+              : (latestName ?? "Could not check, no connection")
+          }
+          tone={info?.updatable ? "new" : undefined}
+        />
+      </Facts>
 
       {busy === "install" && (
-        <div className="flex flex-col gap-1 pt-1">
-          <div className="h-1.5 w-full overflow-hidden rounded-full bg-default-200">
-            <div
-              className="h-full bg-primary"
-              style={{
-                width: progress?.totalBytes
-                  ? `${Math.round((progress.receivedBytes / progress.totalBytes) * 100)}%`
-                  : "0%",
-              }}
-            />
-          </div>
-          <p className="text-[0.6875rem] text-foreground/45">
-            {progress
-              ? `${formatBytes(progress.receivedBytes)} of ${formatBytes(progress.totalBytes)} at ${formatSpeed(progress.bytesPerSecond)}`
-              : "Starting download…"}
-          </p>
-        </div>
+        <TransferProgress
+          receivedBytes={progress?.receivedBytes}
+          totalBytes={progress?.totalBytes}
+          bytesPerSecond={progress?.bytesPerSecond}
+          label={progress ? undefined : "Starting download…"}
+        />
       )}
 
-      <div className="flex flex-wrap gap-2 pt-1">
+      <div className="flex flex-wrap gap-2">
         <Button variant="primary" disabled={busy !== null} onClick={() => void run("install")}>
           {busy === "install"
             ? "Downloading…"
@@ -156,7 +148,6 @@ export function VersionSection({ tool, children }: { tool: VersionTool; children
 
       {hasChoices && (
         <FormField
-          className="pt-2"
           label="Version"
           htmlFor={`${tool.id}-version`}
           hint={

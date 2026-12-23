@@ -279,6 +279,12 @@ export const backend = {
   /** Checks the configured location answers. Returns a sentence to show the user. */
   testSaveStore: () => invoke<string>("test_save_store"),
 
+  /** The running version, without asking anyone for the newest. */
+  async appVersion(): Promise<string> {
+    if (isMockBackend) return "0.0.0-dev";
+    const { getVersion } = await import("@tauri-apps/api/app");
+    return getVersion();
+  },
   updateStatus: (force = false) => invoke<UpdateStatus>("update_status", { force }),
   /** Returns what to tell the user; what happens next differs by package format. */
   installUpdate: () => invoke<UpdateOutcome>("install_update"),

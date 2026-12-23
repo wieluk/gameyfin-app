@@ -3,11 +3,11 @@ import { useState } from "react";
 import { FormField, SwitchField, TextArea, TextInput } from "@/components/ui";
 import { isWindows } from "@/lib/platform";
 import { useAppSettings } from "@/lib/queries";
-import { SaveError, Section, useSettingSaver } from "./controls";
+import { Section, useSettingSaver } from "./controls";
 
 export function AutomationSection() {
   const settings = useAppSettings();
-  const { save, error } = useSettingSaver();
+  const save = useSettingSaver();
   const [password, setPassword] = useState<string | null>(null);
   const [ignored, setIgnored] = useState<string | null>(null);
 
@@ -27,53 +27,50 @@ export function AutomationSection() {
         hint="Unpack archives as soon as they download."
         checked={settings.data?.autoExtract ?? true}
         onChange={(next) => save({ autoExtract: next })}
+      />
+      {/* Not under the switch above: these two apply when you extract by hand as well. */}
+      <SwitchField
+        label="Delete the archive after extracting"
+        hint="Remove the archive once its files are unpacked, also when you extract it yourself."
+        checked={settings.data?.deleteArchiveAfterExtract ?? true}
+        onChange={(next) => save({ deleteArchiveAfterExtract: next })}
+      />
+      <FormField
+        label="Archive password"
+        htmlFor="extraction-password"
+        hint="Tried on encrypted archives and kept in your settings file."
       >
-        <SwitchField
-          label="Delete the archive after extracting"
-          hint="Remove the archive once its files are unpacked."
-          checked={settings.data?.deleteArchiveAfterExtract ?? true}
-          onChange={(next) => save({ deleteArchiveAfterExtract: next })}
+        <TextInput
+          id="extraction-password"
+          type="password"
+          mono
+          value={password ?? ""}
+          onChange={(e) => setPassword(e.target.value)}
+          onBlur={() => {
+            if (password !== null) commit({ extractionPassword: password }, () => setPassword(null));
+          }}
+          onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()}
+          spellCheck={false}
+          placeholder={settings.data?.hasExtractionPassword ? "Saved, type to replace" : "None"}
         />
-        <FormField
-          label="Archive password"
-          htmlFor="extraction-password"
-          hint="Tried on encrypted archives and kept in your settings file."
-        >
-          <TextInput
-            id="extraction-password"
-            type="password"
-            mono
-            value={password ?? ""}
-            onChange={(e) => setPassword(e.target.value)}
-            onBlur={() => {
-              if (password !== null) commit({ extractionPassword: password }, () => setPassword(null));
-            }}
-            onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()}
-            spellCheck={false}
-            placeholder={settings.data?.hasExtractionPassword ? "Saved, type to replace" : "None"}
-          />
-        </FormField>
-      </SwitchField>
+      </FormField>
 
-      <div className="flex flex-col gap-2 pt-2">
+      <SwitchField
+        label="Install automatically when a download finishes"
+        hint="Install games when their download finishes, running Inno Setup and NSIS installers silently."
+        checked={autoInstall}
+        onChange={(next) => save({ autoInstall: next })}
+      />
+      {/* Wine's sound is switched off for the installer alone; Windows has no such switch. */}
+      {!isWindows && (
         <SwitchField
-          label="Install automatically when a download finishes"
-          hint="Install games when their download finishes, running Inno Setup and NSIS installers silently."
-          checked={autoInstall}
-          onChange={(next) => save({ autoInstall: next })}
+          label="Mute installers"
+          hint="Run Windows installers without sound, so a repack's music stays quiet. The game keeps its sound."
+          checked={settings.data?.muteInstallers ?? false}
+          onChange={(next) => save({ muteInstallers: next })}
         />
-        {/* Wine's sound is switched off for the installer alone; Windows has no such switch. */}
-        {!isWindows && (
-          <SwitchField
-            label="Mute installers"
-            hint="Run Windows installers without sound, so a repack's music stays quiet. The game keeps its sound."
-            checked={settings.data?.muteInstallers ?? false}
-            onChange={(next) => save({ muteInstallers: next })}
-          />
-        )}
-      </div>
+      )}
 
-      {/* Not under the switch above: these apply to an install started by hand as well. */}
       <SwitchField
         label="Delete the download after installing"
         hint="Remove the download once the game is installed."
@@ -113,8 +110,6 @@ export function AutomationSection() {
           spellCheck={false}
         />
       </FormField>
-
-      <SaveError error={error} />
     </Section>
   );
 }

@@ -81,8 +81,8 @@ export function UpdateProgressBar({ progress }: { progress: UpdateProgress | nul
     <span className="flex items-center gap-2">
       <span className="h-1.5 w-24 overflow-hidden rounded-full bg-default-200">
         <span
-          className={`block h-full rounded-full bg-primary ${done === null ? "animate-pulse" : ""}`}
-          style={{ width: done === null ? "100%" : `${Math.round(done)}%` }}
+          className={`block h-full rounded-full bg-primary ${done === null ? "progress-unknown" : ""}`}
+          style={done === null ? undefined : { width: `${Math.round(done)}%` }}
         />
       </span>
       <span className="text-foreground/70">

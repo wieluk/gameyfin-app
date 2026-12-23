@@ -25,7 +25,7 @@ export function ConfirmDialog({
         <Button variant="ghost" onClick={onCancel}>
           Cancel
         </Button>
-        <Button variant="danger" icon="close" autoFocus onClick={onConfirm}>
+        <Button variant="danger" autoFocus onClick={onConfirm}>
           {confirmLabel}
         </Button>
       </ModalFooter>

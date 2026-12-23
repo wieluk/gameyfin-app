@@ -17,7 +17,7 @@ import { formatBytes } from "@/lib/format";
 import { keys, useEntries, useInvalidate } from "@/lib/queries";
 import { useAction } from "@/lib/useAction";
 import { HINT } from "@/lib/ui";
-import { SaveError, Section } from "./controls";
+import { ActionError, Section } from "./controls";
 
 const COLORS: Record<string, string> = {
   Games: "bg-primary",
@@ -70,7 +70,7 @@ export function StorageSection() {
         measuring={scan.isFetching}
         onMeasure={() => void invalidate(keys.diskUsage, keys.libraryRoots)}
       />
-      <SaveError error={action.error ?? (scan.error ? messageOf(scan.error) : null)} />
+      <ActionError error={action.error ?? (scan.error ? messageOf(scan.error) : null)} />
 
       {leftovers.length > 0 && (
         <Section title="Can be deleted">
@@ -90,7 +90,7 @@ export function StorageSection() {
               <li key={item.path} className="flex items-center gap-3 py-2 text-xs">
                 <span className="min-w-0 flex-1" title={item.path}>
                   <span className="block truncate font-medium text-foreground">{titleOf(item)}</span>
-                  <span className="block text-foreground/55">
+                  <span className="block text-foreground/65">
                     {item.category === "Prefixes" ? "Prefix of a game that is not installed" : "Download of an installed game"}
                   </span>
                 </span>
@@ -191,7 +191,7 @@ function GameRow({ game, largest, busy, onOpen, onDelete, onUninstall }: {
     <li className="py-1">
       <button type="button" aria-expanded={open} onClick={() => setOpen(!open)}
         className="flex w-full items-center gap-3 rounded-lg px-2 py-1.5 text-left hover:bg-default-100">
-        <Icon name="chevron" className={`h-3.5 w-3.5 shrink-0 text-foreground/45 ${open ? "rotate-90" : ""}`} />
+        <Icon name="chevron" className={`h-3.5 w-3.5 shrink-0 text-foreground/65 ${open ? "rotate-90" : ""}`} />
         <span className="min-w-0 flex-1">
           <span className="flex items-baseline justify-between gap-3">
             <span className="truncate text-sm font-medium text-foreground">{game.title}</span>
@@ -216,7 +216,7 @@ function GameRow({ game, largest, busy, onOpen, onDelete, onUninstall }: {
                 <span className={`size-2 shrink-0 rounded-full ${COLORS[item.category]}`} />
                 <span className="min-w-0 flex-1">
                   <span className="block text-foreground/80">{categoryLabel(item.category)}</span>
-                  <span className="block truncate font-mono text-[0.6875rem] text-foreground/45" title={item.path}>{item.path}</span>
+                  <span className="block wrap-anywhere font-mono text-[0.6875rem] text-foreground/65">{item.path}</span>
                 </span>
                 <Size bytes={item.bytes} />
                 <Button size="sm" icon="folder" aria-label={`Open the folder of ${categoryLabel(item.category).toLowerCase()} of ${game.title}`}
@@ -288,13 +288,13 @@ function RootsSection({ roots, loading, items, measuring, onMeasure }: {
       {list.map((root) => (
         <div key={root.path} className="rounded-lg border border-default-200 bg-content2 p-3">
           <div className="flex flex-wrap items-center gap-2">
-            <Icon name="drive" className="h-4 w-4 shrink-0 text-foreground/55" />
-            <code className="min-w-40 flex-1 truncate font-mono text-xs text-foreground" title={root.path}>{root.path}</code>
+            <Icon name="drive" className="h-4 w-4 shrink-0 text-foreground/65" />
+            <code className="min-w-40 flex-1 wrap-anywhere font-mono text-xs text-foreground">{root.path}</code>
             {root.isDefault && (
               <span className="shrink-0 rounded-sm bg-primary/15 px-1.5 py-0.5 text-[0.625rem] text-primary">Default</span>
             )}
             <div className="flex flex-wrap gap-1.5">
-              {!root.isDefault && (
+              {!root.isDefault && root.exists && (
                 <Button size="sm" onClick={() => void run(() => backend.setDefaultLibraryRoot(root.path))}>Make default</Button>
               )}
               {root.exists && (
@@ -313,13 +313,13 @@ function RootsSection({ roots, loading, items, measuring, onMeasure }: {
         </div>
       ))}
 
-      <div className="flex flex-wrap gap-2 pt-1">
+      <div className="flex flex-wrap gap-2">
         <Button onClick={() => void add()}>Add a folder…</Button>
         <Button variant="ghost" icon="reset" disabled={measuring} onClick={onMeasure}>
           {measuring ? "Measuring…" : "Measure again"}
         </Button>
       </div>
-      <SaveError error={action.error} />
+      <ActionError error={action.error} />
       <p className={HINT}>With more than one folder you are asked which to use when a download starts.</p>
 
       {removing && (

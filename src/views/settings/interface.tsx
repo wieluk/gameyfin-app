@@ -8,11 +8,11 @@ import { useAction } from "@/lib/useAction";
 import { HINT } from "@/lib/ui";
 import { useCouch } from "@/state/couch";
 import type { Theme } from "@/types";
-import { Row, SaveError, Section, useSettingSaver } from "./controls";
+import { Row, ActionError, Section, useSettingSaver } from "./controls";
 
 export function AppearanceSection() {
   const settings = useAppSettings();
-  const { save, error } = useSettingSaver();
+  const save = useSettingSaver();
 
   return (
     <Section title="Appearance">
@@ -27,7 +27,6 @@ export function AppearanceSection() {
           <option value="system">Match my system</option>
         </Select>
       </FormField>
-      <SaveError error={error} />
       <GpuRendering />
     </Section>
   );
@@ -66,14 +65,14 @@ function GpuRendering() {
           <Button onClick={() => void action.run(() => backend.restartApp())}>Restart now</Button>
         </div>
       )}
-      <SaveError error={action.error} />
+      <ActionError error={action.error} />
     </>
   );
 }
 
 export function NotificationSection() {
   const settings = useAppSettings();
-  const { save, error } = useSettingSaver();
+  const save = useSettingSaver();
   const enabled = settings.data?.notifyEnabled ?? true;
 
   // Each kind, in the order they are listed under the main switch.
@@ -136,11 +135,10 @@ export function NotificationSection() {
           />
         ))}
       </SwitchField>
-      <p className={`${HINT} mt-1 border-t border-default-200/60 pt-2`}>
+      <p className={`${HINT} border-t border-default-200/60 pt-3`}>
         Held back while you are looking at the window, apart from failures and sign-outs. Every
         notification is also listed behind the bell in the title bar.
       </p>
-      <SaveError error={error} />
     </Section>
   );
 }
@@ -160,7 +158,7 @@ type NotifyKey =
 /** The tray, and what the close button does. */
 export function WindowSection() {
   const settings = useAppSettings();
-  const { save, error } = useSettingSaver();
+  const save = useSettingSaver();
   const autostart = settings.data?.autostart ?? false;
 
   return (
@@ -191,8 +189,7 @@ export function WindowSection() {
         checked={settings.data?.focusAfterGame ?? true}
         onChange={(next) => save({ focusAfterGame: next })}
       />
-      <SaveError error={error} />
-      <div className="pt-1">
+      <div>
         <Button variant="destructive" onClick={() => void backend.quitApp()}>
           Quit Gameyfin
         </Button>
@@ -206,7 +203,7 @@ export function GamepadSection() {
   const connected = useCouch((state) => state.connected);
   const name = useCouch((state) => state.name);
   const toggleHelp = useCouch((state) => state.toggleHelp);
-  const { save, error } = useSettingSaver();
+  const save = useSettingSaver();
 
   const stored = settings.data?.gamepadDeadzone ?? 0.25;
   // Dragging is local: saving per step would refetch under the thumb and snap it back.
@@ -233,7 +230,6 @@ export function GamepadSection() {
       />
 
       <FormField
-        className="pt-1"
         label={`Stick dead zone: ${Math.round(deadzone * 100)}%`}
         htmlFor="gamepad-deadzone"
         hint="How far a stick must move before it counts. Raise it if the selection drifts on its own."
@@ -252,9 +248,8 @@ export function GamepadSection() {
           className="w-full accent-primary"
         />
       </FormField>
-      <SaveError error={error} />
 
-      <div className="pt-1">
+      <div>
         <Button onClick={toggleHelp}>Show the button map</Button>
       </div>
     </Section>
