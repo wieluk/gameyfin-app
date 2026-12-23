@@ -30,7 +30,35 @@ jobs:
           path: site
           persist-credentials: false
       - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5
+        id: artifact
         with:
           path: site
-      - id: deployment
-        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5
+      # Not actions/deploy-pages: it names a deploy after the workflow's commit, and Pages skips a name
+      # it has seen. A release tagged on a commit whose docs were deployed never went online.
+      - name: Deploy the gh-pages commit
+        id: deployment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ steps.artifact.outputs.artifact_id }}
+        run: |
+          set -euo pipefail
+          version=$(git -C site rev-parse HEAD)
+          token=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL" | jq -r .value)
+          echo "::add-mask::$token"
+          created=$(gh api "repos/$GITHUB_REPOSITORY/pages/deployments" -F artifact_id="$ARTIFACT_ID" \
+            -f pages_build_version="$version" -f oidc_token="$token")
+          echo "page_url=$(jq -r .page_url <<< "$created")" >> "$GITHUB_OUTPUT"
+          echo "Deploying gh-pages $version"
+
+          for _ in $(seq 60); do
+            sleep 10
+            status=$(gh api "repos/$GITHUB_REPOSITORY/pages/deployments/$version" --jq .status || true)
+            echo "Status: $status"
+            case "$status" in
+              succeed) exit 0 ;;
+              deployment_failed | deployment_content_failed | deployment_cancelled | deployment_lost) break ;;
+            esac
+          done
+          echo "::error::GitHub Pages did not publish gh-pages $version."
+          exit 1
