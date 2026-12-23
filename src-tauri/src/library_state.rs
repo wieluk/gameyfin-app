@@ -455,7 +455,7 @@ impl Drop for Claim {
 impl LibraryState {
     pub async fn load(&self, config_dir: PathBuf) {
         let mut records: HashMap<i64, GameRecord> =
-            crate::persist::read_json_or_default(&config_dir.join(RECORDS_FILE)).await;
+            crate::persist::read_json_map(&config_dir.join(RECORDS_FILE)).await;
         // The record predates the server's answer about resuming, so ask the files.
         let mut moved = false;
         for partial in records
@@ -982,6 +982,29 @@ mod tests {
             } => elevation_required,
             other => panic!("expected failed, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn unreadable_records_are_kept_aside_and_cost_only_themselves() {
+        let dir = scratch("records-broken");
+        let (file, broken) = (dir.join(RECORDS_FILE), dir.join("library.json.broken"));
+        let text = r#"{"7":{"minutesPlayed":90},"8":{"minutesPlayed":"many"}}"#;
+        std::fs::write(&file, text).unwrap();
+
+        let state = LibraryState::default();
+        state.load(dir.clone()).await;
+        assert_eq!(state.record(7).minutes_played, 90);
+        assert_eq!(state.record(8).minutes_played, 0);
+        state.update_record(8, |r| r.minutes_played = 1).await;
+        assert_eq!(std::fs::read_to_string(&broken).unwrap(), text);
+
+        // Cut off part way, so nothing in it can be read.
+        std::fs::write(&file, &text[..30]).unwrap();
+        let state = LibraryState::default();
+        state.load(dir.clone()).await;
+        assert_eq!(state.record(7).minutes_played, 0);
+        assert_eq!(std::fs::read_to_string(&broken).unwrap(), text[..30]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]

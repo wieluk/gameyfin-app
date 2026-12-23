@@ -100,5 +100,9 @@ It also holds **This device's name**, shown beside every save this PC uploads, a
 - **Reset settings**: puts every setting back to its default. Your server, sign-in, games
   folders, save location and per-game options stay.
 
+If the settings or the library records cannot be read at startup, the unreadable file stays in
+**App data** with `.broken` at the end of its name. Attach it when reporting the problem, but not
+`settings.json.broken`: it holds your sign-in.
+
 Passwords for archives and WebDAV are stored in the settings file, readable only by your
 user account, but not encrypted.

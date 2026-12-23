@@ -1,5 +1,7 @@
 //! JSON files the app owns, written atomically: half a file would read as none.
 
+use std::collections::HashMap;
+use std::hash::Hash;
 use std::path::Path;
 
 use serde::de::DeserializeOwned;
@@ -25,6 +27,40 @@ pub async fn read_json_or_default<T: DeserializeOwned + Default>(path: &Path) ->
             T::default()
         }
     }
+}
+
+/// Copies a file that did not read to `<name>.broken`, before the next save overwrites it.
+async fn keep_broken(path: &Path) {
+    let mut kept = path.as_os_str().to_owned();
+    kept.push(".broken");
+    if let Err(e) = tokio::fs::copy(path, &kept).await {
+        tracing::warn!("could not keep a copy of {path:?}: {e}");
+    }
+}
+
+/// Reads a JSON map, leaving out entries that do not parse so one cannot cost all the others.
+pub async fn read_json_map<K, V>(path: &Path) -> HashMap<K, V>
+where
+    K: DeserializeOwned + Eq + Hash,
+    V: DeserializeOwned,
+{
+    let error = match read_json(path).await {
+        Ok(map) => return map.unwrap_or_default(),
+        Err(e) => e,
+    };
+    tracing::error!("could not read all of {path:?}, keeping a copy: {error}");
+    keep_broken(path).await;
+    let entries: serde_json::Map<String, serde_json::Value> = read_json_or_default(path).await;
+    entries
+        .into_iter()
+        .filter_map(|(key, value)| {
+            let one = serde_json::Map::from_iter([(key.clone(), value)]);
+            serde_json::from_value::<HashMap<K, V>>(one.into())
+                .inspect_err(|e| tracing::error!("lost the entry for {key}: {e}"))
+                .ok()
+        })
+        .flatten()
+        .collect()
 }
 
 /// Writes JSON through a sibling temp file and a rename. `private` limits it to the owner.
