@@ -284,12 +284,74 @@ fn is_link_mode(mode: u32) -> bool {
     mode & 0o170_000 == 0o120_000
 }
 
-/// Creates a file to unpack into, never writing through a link left at its path.
-pub(crate) fn create_file(path: &Path) -> std::io::Result<File> {
+/// Makes a folder below `destination`. A link in its way is replaced, never followed: an earlier
+/// archive may have left one, and later entries win as they do in tar.
+pub(crate) fn make_dir(destination: &Path, dir: &Path) -> std::io::Result<()> {
+    if let Ok(below) = dir.strip_prefix(destination) {
+        let mut step = destination.to_path_buf();
+        for part in below {
+            step.push(part);
+            if step.is_symlink() {
+                remove_link(&step)?;
+            }
+        }
+    }
+    std::fs::create_dir_all(dir)
+}
+
+/// Windows deletes a link to a folder as a folder.
+fn remove_link(link: &Path) -> std::io::Result<()> {
+    std::fs::remove_file(link).or_else(|e| std::fs::remove_dir(link).map_err(|_| e))
+}
+
+/// Creates a file to unpack into, with its folder, never writing through a link.
+pub(crate) fn create_file(destination: &Path, path: &Path) -> std::io::Result<File> {
+    if let Some(parent) = path.parent() {
+        make_dir(destination, parent)?;
+    }
     if path.is_symlink() {
-        std::fs::remove_file(path)?;
+        remove_link(path)?;
     }
     File::create(path)
+}
+
+/// Whether any step below `destination`, the last included, is a link.
+pub(crate) fn passes_a_link(destination: &Path, path: &Path) -> bool {
+    path.ancestors()
+        .take_while(|step| *step != destination)
+        .any(Path::is_symlink)
+}
+
+/// Readies a place to write to: a real folder, with nothing at its name.
+fn clear_way(destination: &Path, target: &Path) -> bool {
+    let folder = target.parent().unwrap_or(destination);
+    if let Err(e) = make_dir(destination, folder) {
+        tracing::warn!("could not make {}: {e}", folder.display());
+        return false;
+    }
+    let _ = std::fs::remove_file(target);
+    true
+}
+
+/// Takes `a/..` out of a link, leaving `..` only in front. Behind a folder that is itself a
+/// link, the system would climb from that link's target, out of reach of [`resolve_link`].
+fn tidy_link(link: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in link.components() {
+        match component {
+            Component::ParentDir
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) =>
+            {
+                out.pop();
+            }
+            Component::CurDir => {}
+            other => out.push(other),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        out.push(".");
+    }
+    out
 }
 
 /// Links, made last so no entry is written through one and Windows has something to copy.
@@ -331,7 +393,10 @@ impl Links {
 
     pub(crate) fn place(self, destination: &Path) {
         for (target, source) in self.hard {
-            let _ = std::fs::remove_file(&target);
+            if passes_a_link(destination, &source) || !clear_way(destination, &target) {
+                tracing::warn!("skipping link {}: unsafe", target.display());
+                continue;
+            }
             // The same bytes under a second name; a filesystem without links gets a copy.
             if std::fs::hard_link(&source, &target).is_err() {
                 if let Err(e) = std::fs::copy(&source, &target) {
@@ -350,8 +415,9 @@ impl Links {
                 );
                 continue;
             };
-            let _ = std::fs::remove_file(&target);
-            place_link(&link, &resolved, &target);
+            if clear_way(destination, &target) {
+                place_link(&tidy_link(&link), &resolved, &target);
+            }
         }
     }
 }
@@ -448,7 +514,7 @@ where
         };
 
         if entry.is_dir() {
-            std::fs::create_dir_all(&target)?;
+            make_dir(destination, &target)?;
         } else {
             let mode = entry.unix_mode();
             unpacker.file(target, &mut entry, mode, |written| {
@@ -502,7 +568,7 @@ where
                 return Ok(true);
             };
             if entry.is_directory() {
-                std::fs::create_dir_all(&target)?;
+                make_dir(destination, &target)?;
             } else {
                 // 7-Zip keeps the Unix mode in the high half, and says so with this flag.
                 const HAS_UNIX_MODE: u32 = 0x8000;
@@ -555,10 +621,7 @@ impl<'a> Unpacker<'a> {
         mode: Option<u32>,
         mut after_chunk: impl FnMut(u64) -> Result<(), E>,
     ) -> Result<(), E> {
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let mut out = create_file(&target)?;
+        let mut out = create_file(self.destination, &target)?;
         loop {
             let read = reader.read(&mut self.buffer)?;
             if read == 0 {
@@ -678,15 +741,12 @@ fn unpack_tar<'a, R: Read + 'a>(
 
         let kind = entry.header().entry_type();
         if kind.is_dir() {
-            std::fs::create_dir_all(&target)?;
+            make_dir(destination, &target)?;
         } else if kind.is_file() {
             // Without type bits, which a tar keeps elsewhere.
             let mode = entry.header().mode().ok().map(|mode| mode & 0o7777);
             unpacker.file(target, &mut entry, mode, |_| after_chunk(entries_done))?;
         } else if kind.is_symlink() || kind.is_hard_link() {
-            if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
             let Ok(Some(link)) = entry.link_name() else {
                 entries_done += 1;
                 continue;
@@ -808,13 +868,12 @@ fn unrar_into(archive: &Path, destination: &Path, password: Option<&str>) -> Cor
                 header.skip()
             }
             Some(target) if entry.is_directory() => {
-                std::fs::create_dir_all(&target)?;
+                make_dir(destination, &target)?;
                 header.skip()
             }
             Some(target) => {
-                if let Some(parent) = target.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
+                // UnRAR writes the file itself, and says so when the way there is not clear.
+                clear_way(destination, &target);
                 header.extract_to(&target)
             }
         }
@@ -958,6 +1017,9 @@ where
     // The compressed size stands in as a rough total.
     let expected = std::fs::metadata(archive).map(|m| m.len()).unwrap_or(0);
     let tool = tool.to_string();
+    // Links from an earlier archive go first, so the tool cannot write through one.
+    let root = destination.to_path_buf();
+    drop_links_leaving(&root, &root)?;
     with_sampled_progress(destination, expected, on_progress, move || {
         let output = command
             .output()
@@ -972,8 +1034,36 @@ where
                 "{tool} could not unpack the archive: {stderr}"
             )));
         }
-        Ok(())
+        drop_links_leaving(&root, &root)
     })
+}
+
+/// Removes links below `dir` that lead out of `root`, as an external tool may have made them.
+#[cfg(not(windows))]
+fn drop_links_leaving(root: &Path, dir: &Path) -> CoreResult<()> {
+    let real_root = root.canonicalize()?;
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.is_symlink() {
+            let inside = match path.canonicalize() {
+                Ok(real) => real.starts_with(&real_root),
+                // Dangling, so its text is all there is to go by.
+                Err(_) => std::fs::read_link(&path).is_ok_and(|link| {
+                    link == tidy_link(&link) && resolve_link(root, dir, &link).is_some()
+                }),
+            };
+            if !inside {
+                tracing::warn!(
+                    "removing link {}: it points outside the folder",
+                    path.display()
+                );
+                remove_link(&path)?;
+            }
+        } else if path.is_dir() {
+            drop_links_leaving(root, &path)?;
+        }
+    }
+    Ok(())
 }
 
 /// 7-Zip reads both formats. bsdtar and unar miss UDF, which most DVD-sized games use.
@@ -1465,6 +1555,162 @@ mod tests {
             std::fs::read_link(out.join("link")).unwrap(),
             Path::new("tool")
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    enum TarEntry {
+        File(&'static str),
+        Link(&'static str, &'static str),
+        Hard(&'static str, &'static str),
+    }
+
+    #[cfg(unix)]
+    fn tar_of(path: &Path, entries: &[TarEntry]) {
+        let mut tar = tar::Builder::new(File::create(path).unwrap());
+        for entry in entries {
+            let mut header = tar::Header::new_gnu();
+            header.set_mode(0o644);
+            header.set_size(0);
+            match entry {
+                TarEntry::File(name) => {
+                    header.set_size(3);
+                    tar.append_data(&mut header, name, &b"new"[..]).unwrap();
+                }
+                TarEntry::Link(name, to) => {
+                    header.set_entry_type(tar::EntryType::Symlink);
+                    tar.append_link(&mut header, name, to).unwrap();
+                }
+                TarEntry::Hard(name, to) => {
+                    header.set_entry_type(tar::EntryType::Link);
+                    tar.append_link(&mut header, name, to).unwrap();
+                }
+            }
+        }
+        tar.finish().unwrap();
+    }
+
+    /// Unpacks each archive over the last, then checks that nothing reached past `a/b/out`.
+    #[cfg(unix)]
+    fn unpack_all(name: &str, archives: &[&[TarEntry]]) -> (PathBuf, PathBuf) {
+        let dir = scratch(name);
+        let out = dir.join("a/b/out");
+        for entries in archives {
+            let archive = dir.join("game.tar");
+            tar_of(&archive, entries);
+            extract(&archive, &out, |_| {}).unwrap();
+            std::fs::remove_file(&archive).unwrap();
+        }
+        for (folder, only) in [
+            (&dir, "a"),
+            (&dir.join("a"), "b"),
+            (&dir.join("a/b"), "out"),
+        ] {
+            let names: Vec<_> = std::fs::read_dir(folder)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            assert_eq!(names, [only], "something was written outside");
+        }
+        (dir, out)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_chain_of_links_leads_outside() {
+        use TarEntry::{File, Hard, Link};
+        // `r` is the folder itself, so climbing from behind it would leave.
+        let climbs = || [Link("p/q/r", "../.."), Link("e", "p/q/r/../..")];
+        let archives: [&[&[TarEntry]]; 5] = [
+            &[&[Link("x", "."), Link("x/x/e", "../.."), File("e/f")]],
+            &[&climbs(), &[File("e/f")]],
+            // Made in one archive, climbed through by a link in the next.
+            &[&[Link("x", ".")], &[Link("x/x/e", "../..")], &[File("e/f")]],
+            // A relative link means another place under a name higher up.
+            &[
+                &[Link("p/q/l", "../..")],
+                &[Hard("e", "p/q/l")],
+                &[File("e/f")],
+            ],
+            &[&climbs(), &[Hard("copy", "e/secret")]],
+        ];
+        for (i, archives) in archives.iter().enumerate() {
+            let (dir, out) = unpack_all(&format!("chain{i}"), archives);
+            let real = out.canonicalize().unwrap();
+            for link in ["e", "x/x/e", "p/q/r"] {
+                if let Ok(target) = out.join(link).canonicalize() {
+                    assert!(target.starts_with(&real), "{i}: {link} leads to {target:?}");
+                }
+            }
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_later_archive_replaces_links_instead_of_writing_through_them() {
+        use TarEntry::{File, Link};
+        let (dir, out) = unpack_all(
+            "relink",
+            &[
+                &[File("old/a"), Link("lib", "old"), Link("f", "old/a")],
+                &[File("lib/b"), File("f")],
+            ],
+        );
+        assert!(!out.join("lib").is_symlink() && out.join("lib/b").is_file());
+        assert!(!out.join("old/b").exists());
+        assert!(!out.join("f").is_symlink());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn library_links_still_unpack_again_over_themselves() {
+        use TarEntry::{File, Link};
+        let tree = || {
+            [
+                File("lib/libfoo.so.1"),
+                Link("lib/libfoo.so", "libfoo.so.1"),
+                Link("lib64", "lib"),
+                Link("bin/lib", "../lib"),
+                Link("odd", "lib/../lib/libfoo.so.1"),
+            ]
+        };
+        let (dir, out) = unpack_all("liblinks", &[&tree(), &tree()]);
+        for name in [
+            "lib/libfoo.so",
+            "lib64/libfoo.so",
+            "bin/lib/libfoo.so",
+            "odd",
+        ] {
+            assert_eq!(std::fs::read(out.join(name)).unwrap(), b"new", "{name}");
+        }
+        assert!(out.join("lib64").is_symlink() && out.join("odd").is_symlink());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_an_external_tool_left_pointing_outside_are_removed() {
+        use std::os::unix::fs::symlink;
+        let dir = scratch("toollinks");
+        let out = dir.join("out");
+        std::fs::create_dir_all(out.join("sub")).unwrap();
+        std::fs::write(out.join("sub/file"), b"x").unwrap();
+        for (link, to) in [
+            ("sub/up", "../.."),
+            ("etc", "/etc"),
+            ("gone", "../missing"),
+            ("fine", "sub/file"),
+            ("later", "sub/missing"),
+        ] {
+            symlink(to, out.join(link)).unwrap();
+        }
+        drop_links_leaving(&out, &out).unwrap();
+        for gone in ["sub/up", "etc", "gone"] {
+            assert!(!out.join(gone).is_symlink(), "{gone}");
+        }
+        assert!(out.join("fine").is_symlink() && out.join("later").is_symlink());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

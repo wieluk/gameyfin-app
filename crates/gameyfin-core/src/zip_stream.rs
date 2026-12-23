@@ -10,7 +10,7 @@ use flate2::Crc;
 use crate::checkpoint::UnpackPoint;
 use crate::download::Cancel;
 use crate::error::{CoreError, CoreResult};
-use crate::extract::{create_file, safe_join, Links};
+use crate::extract::{create_file, make_dir, passes_a_link, safe_join, Links};
 
 const LOCAL_HEADER: u32 = 0x0403_4b50;
 const CENTRAL_HEADER: u32 = 0x0201_4b50;
@@ -112,15 +112,13 @@ pub fn extract_stream_from<R: Read>(
                 Box::new(std::io::sink())
             }
             Some(path) if is_dir => {
-                std::fs::create_dir_all(path)?;
+                make_dir(destination, path)?;
                 Box::new(std::io::sink())
             }
-            Some(path) => {
-                if let Some(parent) = path.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                Box::new(BufWriter::with_capacity(BUFFER, create_file(path)?))
-            }
+            Some(path) => Box::new(BufWriter::with_capacity(
+                BUFFER,
+                create_file(destination, path)?,
+            )),
         };
 
         let body = match (header.method, descriptor) {
@@ -335,7 +333,8 @@ fn finish_central_directory<R: Read>(input: &mut R, destination: &Path) -> CoreR
         let skip = u64::from(u16_at(&fixed, 26)) + u64::from(u16_at(&fixed, 28));
         std::io::copy(&mut input.by_ref().take(skip), &mut std::io::sink())?;
         // Worked out again rather than remembered, so entries unpacked before a resume count too.
-        let path = safe_join(destination, &String::from_utf8_lossy(&name)).filter(|p| p.is_file());
+        let path = safe_join(destination, &String::from_utf8_lossy(&name))
+            .filter(|p| p.is_file() && !passes_a_link(destination, p));
         if let Some(path) = path {
             links.file_or_link(path, unix_mode(fixed[1], u32_at(&fixed, 34)));
         }
