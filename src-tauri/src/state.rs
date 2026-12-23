@@ -494,7 +494,8 @@ impl AppState {
         (!games.is_empty()).then_some(games)
     }
 
-    #[cfg(test)]
+    /// Compiled exactly where its only users are, the tests in `saves.rs`.
+    #[cfg(all(test, not(windows)))]
     pub fn list_for_test(&self, games: Vec<Game>) {
         *write(&self.catalog) = Some((Instant::now(), games.clone()));
         write(&self.offline_catalog).games = games;
