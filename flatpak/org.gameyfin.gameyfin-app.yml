@@ -33,8 +33,9 @@ add-extensions:
     autoprune-unless: active-gl-driver
 
 finish-args:
-  # Wine, Proton and umu run on the host through `flatpak-spawn`. That escapes the sandbox, so it
-  # guards against accidents here, not against the games.
+  # Runs `flatpak` on the host: 32-bit support installs with one click, and so do updates and the
+  # restart after one. No portal can install an extension. It escapes the sandbox, which
+  # therefore guards against accidents, not against the games.
   - --talk-name=org.freedesktop.Flatpak
 
   # Talking to a Gameyfin server, and the webview's own IPC.
@@ -44,23 +45,24 @@ finish-args:
   # Not fallback-x11: Proton draws through X11, and fallback-x11 grants no socket at all
   # on a Wayland session, so a game starts with sound and no window.
   - --socket=x11
-  - --device=dri
 
   # Games need audio, controllers and the GPU.
   - --socket=pulseaudio
   - --device=all
+
+  # Wine sets a thread's debug registers through ptrace, which some DRM relies on. Without this,
+  # SetThreadContext is refused.
   - --allow=devel
 
   # Required for 32-bit Windows programs: without it seccomp blocks i386 and `modify_ldt`,
   # and every 32-bit executable (Inno Setup stubs, much of Unity) fails at CreateProcess.
   - --allow=multiarch
 
-  # Wine's fsync keeps its shared memory in /dev/shm, and umu's runtime lives in the host's
-  # ~/.local/share/umu, shared with other launchers.
+  # Wine's fsync keeps its shared memory in /dev/shm.
   - --allow=per-app-dev-shm
-  - --filesystem=xdg-data/umu:create
 
-  # The library root is chosen at runtime, so narrower access is not possible. Only mounted
+  # The library root is chosen at runtime, so narrower access is not possible. umu's runtime,
+  # shared with other launchers, and the saves Ludusavi reads are in `home` too. Only mounted
   # drives and Steam's own Flatpak sit outside `home`. The app refuses any other games folder.
   - --filesystem=home
   - --filesystem=/run/media
@@ -68,10 +70,9 @@ finish-args:
   - --filesystem=/media
   - --filesystem=~/.var/app/com.valvesoftware.Steam:rw
 
-  # Tray icon, notifications, and the keychain that holds the device token.
+  # Tray icon and notifications.
   - --talk-name=org.freedesktop.Notifications
   - --talk-name=org.kde.StatusNotifierWatcher
-  - --talk-name=org.freedesktop.secrets
 
   - --env=PATH=/app/bin:/usr/bin
 
@@ -183,6 +184,7 @@ modules:
     build-commands:
       - cd CPP/7zip/Bundles/Alone2 && make -j ${FLATPAK_BUILDER_N_JOBS:-4} -f ../../cmpl_gcc.mak
       - install -Dm755 CPP/7zip/Bundles/Alone2/b/g/7zz /app/bin/7zz
+      - install -Dm644 DOC/License.txt /app/share/licenses/org.gameyfin.gameyfin-app/7-zip.txt
     sources:
       - type: archive
         url: https://7-zip.org/a/7z2501-src.tar.xz
@@ -207,8 +209,6 @@ modules:
         set -e
         if [ -f usr/bin/ludusavi ]; then
           install -Dm755 usr/bin/ludusavi /app/bin/ludusavi
-          install -Dm644 usr/bin/LUDUSAVI-LICENSE.txt \
-            /app/share/licenses/org.gameyfin.gameyfin-app/LUDUSAVI-LICENSE.txt 2>/dev/null || true
         fi
 
       # umu-run, the Proton launcher, a Linux-only sidecar. A Python zipapp, run by the
@@ -218,6 +218,10 @@ modules:
         if [ -f usr/bin/umu-run ]; then
           install -Dm755 usr/bin/umu-run /app/bin/umu-run
         fi
+
+      - mkdir -p /app/share/licenses/org.gameyfin.gameyfin-app
+      - cp -r usr/share/doc/gameyfin-app/LICENSE usr/share/doc/gameyfin-app/licenses
+        /app/share/licenses/org.gameyfin.gameyfin-app/
 
       # Desktop file, icons and metainfo must be named after the app id.
       - install -Dm644 usr/share/applications/gameyfin-app.desktop
