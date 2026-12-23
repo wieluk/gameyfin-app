@@ -980,6 +980,8 @@ pub struct FixCheck {
 #[ts(export)]
 pub struct GameOptions {
     pub launch_arguments: String,
+    /// What the game's store starts it with while `launch_arguments` is empty.
+    pub default_arguments: String,
     pub installer_arguments: String,
     pub launch_environment: String,
     pub proton_build: Option<String>,
@@ -1022,8 +1024,17 @@ pub async fn game_options(state: State<'_, AppState>, game_id: i64) -> CommandRe
         build: build.name,
     });
 
+    let default_arguments = match (&record.install_dir, &record.executable) {
+        (Some(dir), Some(executable)) => super::gog_task(dir, &dir.join(executable))
+            .await
+            .map(|task| gameyfin_core::arguments::join(&task.arguments))
+            .unwrap_or_default(),
+        _ => String::new(),
+    };
+
     Ok(GameOptions {
         launch_arguments: record.launch_arguments,
+        default_arguments,
         installer_arguments: record.installer_arguments,
         launch_environment: record.launch_environment,
         proton_build: record.proton_build,

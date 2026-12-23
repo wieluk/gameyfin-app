@@ -56,7 +56,9 @@ else is needed. A game on Wine needs winetricks installed on this PC.
 
 Open a game's options in **Installed** and choose **Advanced launch settings**:
 
-- **Launch options**: flags passed to the game, such as `-windowed`.
+- **Launch options**: flags passed to the game, such as `-windowed`. A GOG game already starts
+  with the ones GOG set, which DOSBox and ScummVM games need. The box shows them in grey, and
+  anything typed there replaces them.
 - **Environment variables**: one `KEY=value` per line, the place for fixes copied from
   ProtonDB. `WINEDLLOVERRIDES=dxgi=builtin` turns DXVK off for this game only.
 - **Proton build**: GE-Proton or Proton-CachyOS instead of UMU-Proton, once downloaded.

@@ -8,7 +8,7 @@ export type ProtonStatus = {
  */
 installed: Array<InstalledProton>, latestUmu: ProtonRelease | null, latestGe: ProtonRelease | null, latestCachyos: ProtonRelease | null, launcherProblem: string | null, supports32bit: boolean, 
 /**
- * 32-bit OpenGL drivers, without which a 32-bit program that draws with OpenGL cannot open a window.
+ * 32-bit drivers for this graphics card, without which a 32-bit program that draws with OpenGL cannot open a window.
  */
 supports32bitGraphics: boolean, 
 /**

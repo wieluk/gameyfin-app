@@ -297,6 +297,10 @@ pub fn candidates(root: &Path, title: &str) -> std::io::Result<Vec<Candidate>> {
 
 /// The one candidate worth launching unattended. `title` rewards a binary resembling it.
 pub fn detect(root: &Path, title: &str) -> std::io::Result<Detection> {
+    // GOG names the program itself, which for a DOS game is an emulator no score would pick.
+    if let Some(program) = crate::gog::main_program(root).filter(|path| is_executable(path)) {
+        return Ok(Detection::Confident(program));
+    }
     let mut candidates = candidates(root, title)?;
 
     if candidates.is_empty() {

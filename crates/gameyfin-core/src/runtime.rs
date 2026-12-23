@@ -243,14 +243,53 @@ pub fn has_32bit_support() -> bool {
     }
 }
 
-/// Whether a Flatpak has 32-bit OpenGL drivers, which the GL32 extension mounts here. Outside
-/// one they come from the system, which is not looked into.
-pub fn has_32bit_graphics() -> bool {
+/// Mesa's driver, which runs AMD and Intel graphics, integrated ones included. NVIDIA's own
+/// come one per driver version, such as `nvidia-580-82-07`.
+const MESA_DRIVER: &str = "default";
+
+/// The graphics drivers a Flatpak runs on that lack their 32-bit build, by the name their
+/// extension ends in. Outside one they come from the system, which is not looked into.
+pub fn missing_32bit_drivers() -> Vec<String> {
     if !in_flatpak() {
-        return true;
+        return Vec::new();
     }
-    std::fs::read_dir("/app/lib/i386-linux-gnu/GL")
-        .is_ok_and(|mut entries| entries.next().is_some())
+    drivers_without_32bit(
+        Path::new("/usr/lib/x86_64-linux-gnu/GL"),
+        Path::new("/app/lib/i386-linux-gnu/GL"),
+    )
+}
+
+/// Compares the folders Flatpak mounts the 64-bit and the 32-bit drivers in.
+fn drivers_without_32bit(active: &Path, installed: &Path) -> Vec<String> {
+    let mut active = drivers_in(active);
+    if active.is_empty() {
+        active.push(MESA_DRIVER.to_string());
+    }
+    // Others, such as `host` or a beta Mesa, have no 32-bit build on Flathub.
+    active.retain(|name| name == MESA_DRIVER || name.starts_with("nvidia-"));
+    let installed = drivers_in(installed);
+    active.retain(|name| !installed.contains(name));
+    active.sort();
+    active
+}
+
+/// The drivers mounted in a folder: the ones with libraries, as Flatpak also keeps merged
+/// folders and empty mount points there.
+fn drivers_in(dir: &Path) -> Vec<String> {
+    let has_libraries = |driver: &Path| {
+        std::fs::read_dir(driver.join("lib")).is_ok_and(|entries| {
+            entries
+                .flatten()
+                .any(|entry| entry.file_name().to_string_lossy().contains(".so"))
+        })
+    };
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| has_libraries(&entry.path()))
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .collect()
 }
 
 /// The host's `os-release`. Inside a Flatpak `/etc/os-release` describes the runtime, not
@@ -452,6 +491,41 @@ mod tests {
             Some(WindowsRuntime::Umu { .. })
         ));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn each_active_graphics_driver_needs_its_own_32bit_build() {
+        let root = std::env::temp_dir().join(format!("gameyfin-gl32-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (active, installed) = (root.join("64"), root.join("32"));
+        let mount = |dir: &Path, driver: &str| {
+            std::fs::create_dir_all(dir.join(driver).join("lib")).unwrap();
+            std::fs::write(dir.join(driver).join("lib/libGLX.so.0"), b"").unwrap();
+        };
+        let missing = || drivers_without_32bit(&active, &installed);
+
+        // Nothing to compare with still asks for Mesa.
+        assert_eq!(missing(), ["default"]);
+
+        // AMD and Intel: Mesa alone. Merged folders and empty mount points are not drivers.
+        mount(&active, "default");
+        std::fs::create_dir_all(active.join("vulkan/icd.d")).unwrap();
+        std::fs::create_dir_all(installed.join("default")).unwrap();
+        assert_eq!(missing(), ["default"]);
+        mount(&installed, "default");
+        assert!(missing().is_empty());
+
+        // NVIDIA: Mesa's build does not stand in for it, nor does another version's.
+        mount(&active, "nvidia-580-82-07");
+        mount(&installed, "nvidia-575-64");
+        assert_eq!(missing(), ["nvidia-580-82-07"]);
+        mount(&installed, "nvidia-580-82-07");
+        assert!(missing().is_empty());
+
+        // Never asked for, as Flathub has no 32-bit build of it.
+        mount(&active, "host");
+        assert!(missing().is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

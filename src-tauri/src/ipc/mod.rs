@@ -123,6 +123,18 @@ pub fn contained(base: &Path, relative: &str) -> CommandResult<PathBuf> {
     }
 }
 
+/// How GOG starts this program, when the game came from there.
+pub(super) async fn gog_task(
+    install_dir: &Path,
+    executable: &Path,
+) -> Option<gameyfin_core::gog::PlayTask> {
+    let (root, program) = (install_dir.to_path_buf(), executable.to_path_buf());
+    tokio::task::spawn_blocking(move || gameyfin_core::gog::task_for(&root, &program))
+        .await
+        .ok()
+        .flatten()
+}
+
 /// Whether a folder may be adopted as, or deleted as, a game's install folder.
 pub fn safe_game_folder(state: &AppState, dir: &Path) -> CommandResult<()> {
     let refused = || {

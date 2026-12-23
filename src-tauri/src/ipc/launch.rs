@@ -135,9 +135,16 @@ async fn launch(
         return Ok(());
     }
 
+    let gog = super::gog_task(&install_dir, &executable).await;
+    config.working_dir = gog.as_ref().and_then(|task| task.working_dir.clone());
+    // Typed options replace GOG's, which the options box shows while it is empty.
     config
         .arguments
-        .extend(gameyfin_core::arguments::split(&record.launch_arguments));
+        .extend(if record.launch_arguments.trim().is_empty() {
+            gog.map(|task| task.arguments).unwrap_or_default()
+        } else {
+            gameyfin_core::arguments::split(&record.launch_arguments)
+        });
     apply_game_options(&record, &mut config);
 
     let command =

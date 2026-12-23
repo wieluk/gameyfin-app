@@ -29,6 +29,10 @@ Installers and older games are 32-bit, and the Flatpak needs Flathub's 32-bit li
 run them with Proton. Without them those run on Gameyfin's own Wine instead. **Settings,
 Compatibility** offers **Install 32-bit support**; restart Gameyfin afterwards.
 
+That includes the 32-bit driver for your graphics card. AMD and Intel share one, which
+updates with your other Flatpaks. NVIDIA's has to match the installed driver, so after an
+NVIDIA update the button can come back: press it again.
+
 ## First start
 
 1. **Connect**: enter your [Gameyfin](https://github.com/gameyfin/gameyfin) server's address.

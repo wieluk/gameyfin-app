@@ -12,6 +12,7 @@ pub mod environment;
 pub mod error;
 pub mod executable;
 pub mod extract;
+pub mod gog;
 pub mod graphics;
 pub mod icon;
 pub mod install;

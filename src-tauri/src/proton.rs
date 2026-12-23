@@ -245,7 +245,7 @@ pub struct ProtonStatus {
     pub latest_cachyos: Option<ProtonRelease>,
     pub launcher_problem: Option<String>,
     pub supports_32bit: bool,
-    /// 32-bit OpenGL drivers, without which a 32-bit program that draws with OpenGL cannot open a window.
+    /// 32-bit drivers for this graphics card, without which a 32-bit program that draws with OpenGL cannot open a window.
     pub supports_32bit_graphics: bool,
     /// Whether what is missing are Flatpak extensions, which the app can install.
     pub missing_i386_extension: bool,
@@ -281,7 +281,7 @@ pub async fn proton_status(state: State<'_, AppState>) -> CommandResult<ProtonSt
         latest_cachyos,
         launcher_problem: umu_launcher().await.err(),
         supports_32bit: gameyfin_core::runtime::has_32bit_support(),
-        supports_32bit_graphics: gameyfin_core::runtime::has_32bit_graphics(),
+        supports_32bit_graphics: gameyfin_core::runtime::missing_32bit_drivers().is_empty(),
         missing_i386_extension: missing_i386_extension(),
     })
 }
@@ -289,15 +289,27 @@ pub async fn proton_status(state: State<'_, AppState>) -> CommandResult<ProtonSt
 /// The Flatpak ref with the runtime's 32-bit libraries. Its version must match the manifest's
 /// freedesktop base, which a test checks.
 const I386_EXTENSION: &str = "org.freedesktop.Platform.Compat.i386//25.08";
-/// The runtime's 32-bit Mesa drivers, for 32-bit programs that draw with OpenGL.
-const GL32_EXTENSION: &str = "org.freedesktop.Platform.GL32.default//25.08";
+const GL32_EXTENSION: &str = "org.freedesktop.Platform.GL32";
+/// Mesa follows the runtime, while NVIDIA's drivers stay on one branch.
+const GL32_MESA_VERSION: &str = "25.08";
+const GL32_NVIDIA_VERSION: &str = "1.4";
+
+/// The Flatpak ref with the 32-bit build of a graphics driver.
+fn gl32_ref(driver: &str) -> String {
+    let version = if driver.starts_with("nvidia-") {
+        GL32_NVIDIA_VERSION
+    } else {
+        GL32_MESA_VERSION
+    };
+    format!("{GL32_EXTENSION}.{driver}//{version}")
+}
 
 /// Flatpak never installs these with the app: neither the bundle nor our repository carries
 /// freedesktop extensions.
 fn missing_i386_extension() -> bool {
     gameyfin_core::runtime::in_flatpak()
         && (!gameyfin_core::runtime::has_32bit_support()
-            || !gameyfin_core::runtime::has_32bit_graphics())
+            || !gameyfin_core::runtime::missing_32bit_drivers().is_empty())
 }
 
 /// Where a flatpak installation lives. An extension has to be installed into one that has
@@ -384,13 +396,15 @@ pub async fn install_32bit_support() -> CommandResult<String> {
         ));
     }
     // Only what is missing, so an extension already there is not asked for again.
-    let wanted: Vec<&str> = [
-        (!gameyfin_core::runtime::has_32bit_support()).then_some(I386_EXTENSION),
-        (!gameyfin_core::runtime::has_32bit_graphics()).then_some(GL32_EXTENSION),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
+    let wanted: Vec<String> = (!gameyfin_core::runtime::has_32bit_support())
+        .then(|| I386_EXTENSION.to_string())
+        .into_iter()
+        .chain(
+            gameyfin_core::runtime::missing_32bit_drivers()
+                .iter()
+                .map(|driver| gl32_ref(driver)),
+        )
+        .collect();
     if wanted.is_empty() {
         return Ok("32-bit support is already installed.".to_string());
     }
@@ -428,9 +442,9 @@ pub async fn install_32bit_support() -> CommandResult<String> {
         "Run `flatpak install {} {FLATHUB} {refs}` yourself.",
         scope.flag()
     );
-    tracing::info!(scope = ?scope, "installing the 32-bit compatibility extension");
+    tracing::info!(scope = ?scope, %refs, "installing 32-bit support");
     let mut args = vec!["install", scope.flag(), "--noninteractive", FLATHUB];
-    args.extend(wanted.iter().copied());
+    args.extend(wanted.iter().map(String::as_str));
     let output = host_flatpak(&args)
         .await
         .map_err(|e| CommandError::Message(format!("{e}. {manually}")))?;
@@ -531,22 +545,31 @@ mod tests {
     #[test]
     fn the_gl32_extension_matches_the_flatpak_manifest() {
         let manifest = include_str!("../../flatpak/org.gameyfin.gameyfin-app.yml");
-        let (name, version) = GL32_EXTENSION
-            .split_once("//")
-            .expect("the ref carries its version");
-        // The manifest declares the extension point; `.default` is the Mesa build that fills it.
-        let point = name.strip_suffix(".default").expect("the Mesa build");
         let declared = manifest
-            .split_once(&format!("{point}:"))
+            .split_once(&format!("{GL32_EXTENSION}:"))
             .map(|(_, rest)| rest)
             .expect("the manifest mounts the extension");
         let versions = declared
             .lines()
             .find_map(|line| line.trim().strip_prefix("versions: "))
             .expect("the mount names its versions");
-        assert!(
-            versions.split(';').any(|v| v.trim() == version),
-            "{versions}"
+        for version in [GL32_MESA_VERSION, GL32_NVIDIA_VERSION] {
+            assert!(
+                versions.split(';').any(|v| v.trim() == version),
+                "{version} is not in {versions}"
+            );
+        }
+    }
+
+    #[test]
+    fn each_graphics_driver_has_its_own_32bit_ref() {
+        assert_eq!(
+            gl32_ref("default"),
+            "org.freedesktop.Platform.GL32.default//25.08"
+        );
+        assert_eq!(
+            gl32_ref("nvidia-580-82-07"),
+            "org.freedesktop.Platform.GL32.nvidia-580-82-07//1.4"
         );
     }
 

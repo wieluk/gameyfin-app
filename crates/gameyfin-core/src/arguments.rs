@@ -55,6 +55,58 @@ pub fn split(input: &str) -> Vec<String> {
     arguments
 }
 
+/// Split a command line the way a Windows program does, for one a Windows installer recorded:
+/// a backslash is literal unless it leads up to a double quote.
+pub fn split_windows(input: &str) -> Vec<String> {
+    let mut arguments = Vec::new();
+    let mut current = String::new();
+    let mut started = false;
+    let mut quoted = false;
+    let mut chars = input.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                let mut run = 1;
+                while chars.next_if_eq(&'\\').is_some() {
+                    run += 1;
+                }
+                started = true;
+                if chars.peek() != Some(&'"') {
+                    current.extend(std::iter::repeat_n('\\', run));
+                    continue;
+                }
+                current.extend(std::iter::repeat_n('\\', run / 2));
+                // An odd one escapes the quote, which otherwise opens or closes as usual.
+                if run % 2 == 1 {
+                    current.extend(chars.next());
+                }
+            }
+            // Doubled inside quotes, it is a quote of its own.
+            '"' if quoted && chars.next_if_eq(&'"').is_some() => current.push('"'),
+            '"' => {
+                quoted = !quoted;
+                started = true;
+            }
+            ' ' | '\t' if !quoted => {
+                if started {
+                    arguments.push(std::mem::take(&mut current));
+                    started = false;
+                }
+            }
+            c => {
+                current.push(c);
+                started = true;
+            }
+        }
+    }
+
+    if started {
+        arguments.push(current);
+    }
+    arguments
+}
+
 /// Render an argument list back into an editable string; the inverse of [`split`].
 pub fn join(arguments: &[String]) -> String {
     arguments
@@ -137,6 +189,32 @@ mod tests {
     fn an_unterminated_quote_still_yields_the_argument() {
         // Someone is mid-edit; refusing to parse would mean losing what they typed.
         assert_eq!(split(r#"-a "unfinished"#), vec!["-a", "unfinished"]);
+    }
+
+    #[test]
+    fn a_windows_command_line_keeps_its_backslashes() {
+        assert_eq!(
+            split_windows(r#"-conf "..\my game.conf" -conf ..\single.conf  -c exit"#),
+            vec![
+                "-conf",
+                r"..\my game.conf",
+                "-conf",
+                r"..\single.conf",
+                "-c",
+                "exit"
+            ]
+        );
+        assert_eq!(
+            split_windows(r#""C:\Games\\" "say \"hi\"" "a ""b""" "" it's"#),
+            vec!["C:\\Games\\", r#"say "hi""#, r#"a "b""#, "", "it's"]
+        );
+        assert!(split_windows("  ").is_empty());
+    }
+
+    #[test]
+    fn a_windows_command_line_can_be_shown_for_editing() {
+        let arguments = split_windows(r#"-conf "..\my game.conf" -conf ..\single.conf"#);
+        assert_eq!(split(&join(&arguments)), arguments);
     }
 
     #[test]

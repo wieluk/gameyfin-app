@@ -4,7 +4,7 @@
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 
 use crate::error::{CommandError, CommandResult};
 use crate::progress::Throttle;
@@ -145,7 +145,6 @@ pub fn current_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
-/// Never fails: offline and rate-limited are normal, so the reason travels in `error`.
 /// How long one answer from GitHub stands in for another check.
 const CHECK_REUSE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
@@ -166,6 +165,40 @@ pub async fn check_cached(state: &AppState, force: bool) -> UpdateStatus {
     status
 }
 
+/// Announces each release once, however long Gameyfin sits in the tray.
+pub async fn watch_for_updates(app: AppHandle) {
+    const CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(12 * 60 * 60);
+    // A start with the login often comes before the network does.
+    const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+    let state = app.state::<AppState>();
+    let mut announced = None;
+    loop {
+        let mut wait = CHECK_EVERY;
+        // Read every time, so the switch in Settings needs no restart.
+        if state.settings().check_for_updates {
+            let status = check_cached(&state, false).await;
+            if status.error.is_some() {
+                wait = RETRY_AFTER;
+            }
+            if let Some(version) = unannounced(&status, announced.as_deref()) {
+                crate::notify::update_available(&app, &version).await;
+                let _ = app.emit("update-available", status);
+                announced = Some(version);
+            }
+        }
+        tokio::time::sleep(wait).await;
+    }
+}
+
+/// The version to announce, if an update is out that was not announced yet.
+fn unannounced(status: &UpdateStatus, announced: Option<&str>) -> Option<String> {
+    status
+        .latest_version
+        .clone()
+        .filter(|version| status.available && announced != Some(version))
+}
+
+/// Never fails: offline and rate-limited are normal, so the reason travels in `error`.
 pub async fn check(state: &AppState) -> UpdateStatus {
     let channel = detect_channel();
     let mut status = UpdateStatus {
@@ -616,6 +649,26 @@ pub async fn restart_app(app: tauri::AppHandle) -> CommandResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_release_is_announced_once() {
+        let mut status = UpdateStatus {
+            current_version: "1.0.0".into(),
+            latest_version: Some("1.1.0".into()),
+            available: true,
+            channel: Channel::Flatpak,
+            can_install: true,
+            release_url: String::new(),
+            notes: None,
+            error: None,
+        };
+        assert_eq!(unannounced(&status, None), Some("1.1.0".into()));
+        assert_eq!(unannounced(&status, Some("1.1.0")), None);
+        assert_eq!(unannounced(&status, Some("1.0.5")), Some("1.1.0".into()));
+
+        status.available = false;
+        assert_eq!(unannounced(&status, None), None);
+    }
 
     #[test]
     fn is_newer_compares_semver_and_refuses_to_guess() {

@@ -4,7 +4,11 @@ import type { GameFix } from "./GameFix";
 import type { InstalledProton } from "./InstalledProton";
 import type { LaunchToggles } from "./LaunchToggles";
 
-export type GameOptions = { launchArguments: string, installerArguments: string, launchEnvironment: string, protonBuild: string | null, protonBuilds: Array<InstalledProton>, launchToggles: LaunchToggles, 
+export type GameOptions = { launchArguments: string, 
+/**
+ * What the game's store starts it with while `launch_arguments` is empty.
+ */
+defaultArguments: string, installerArguments: string, launchEnvironment: string, protonBuild: string | null, protonBuilds: Array<InstalledProton>, launchToggles: LaunchToggles, 
 /**
  * The Proton fix chosen by hand, if one was.
  */

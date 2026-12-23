@@ -71,8 +71,8 @@ PC. Installed games stay playable. Everything refreshes when the server is back.
 
 ## Updates
 
-Gameyfin checks GitHub once at startup (switch off in **Settings, About**). What happens next
-depends on how you installed it:
+Gameyfin checks GitHub at startup and twice a day while it runs (switch off in **Settings,
+About**). What happens next depends on how you installed it:
 
 | Install | Updates |
 | --- | --- |

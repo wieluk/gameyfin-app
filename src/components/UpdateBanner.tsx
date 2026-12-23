@@ -22,6 +22,10 @@ export function useUpdate() {
     staleTime: 60 * 60 * 1000,
     enabled: !isMockBackend && checks,
   });
+  // The backend keeps checking while the window is hidden or left open.
+  useTauriEvent<UpdateStatus>("update-available", (status) =>
+    queryClient.setQueryData(UPDATE_KEY, status),
+  );
   const [checking, setChecking] = useState(false);
   /** "Check now": skips the backend's cached answer, and works with startup checks off. */
   async function checkNow() {
@@ -100,11 +104,12 @@ export function UpdateProgressBar({ progress }: { progress: UpdateProgress | nul
  */
 export function UpdateBanner() {
   const update = useUpdate();
-  const [dismissed, setDismissed] = useState(false);
+  /** The version waved away, so a later one still shows. */
+  const [dismissed, setDismissed] = useState<string | null>(null);
   const { busy, outcome, error, progress, install, restart } = useInstallUpdate();
 
   const status = update.data;
-  if (!status?.available || dismissed) return null;
+  if (!status?.available || dismissed === status.latestVersion) return null;
 
   return (
     <div className="flex shrink-0 flex-wrap items-center justify-center gap-x-3 gap-y-1 bg-primary/15 px-4 py-1.5 text-[0.6875rem] text-primary">
@@ -133,7 +138,7 @@ export function UpdateBanner() {
 
       {error && <span className="text-danger">{error}</span>}
 
-      <Button size="sm" variant="ghost" onClick={() => setDismissed(true)}>
+      <Button size="sm" variant="ghost" onClick={() => setDismissed(status.latestVersion)}>
         Not now
       </Button>
     </div>

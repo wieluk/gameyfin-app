@@ -105,7 +105,15 @@ export function LaunchOptions({ gameId, title }: { gameId: number; title: string
 
   return (
     <div className="flex flex-col gap-2">
-      <FormField label="Launch options" htmlFor={`launch-args-${gameId}`}>
+      <FormField
+        label="Launch options"
+        htmlFor={`launch-args-${gameId}`}
+        hint={
+          data?.defaultArguments
+            ? "GOG starts this game with the options shown. Anything typed here replaces them."
+            : undefined
+        }
+      >
         <TextInput
           id={`launch-args-${gameId}`}
           mono
@@ -114,7 +122,7 @@ export function LaunchOptions({ gameId, title }: { gameId: number; title: string
           onBlur={commitLaunch}
           onKeyDown={blurOnEnter}
           spellCheck={false}
-          placeholder="-windowed -nolauncher"
+          placeholder={data?.defaultArguments || "-windowed -nolauncher"}
         />
       </FormField>
 

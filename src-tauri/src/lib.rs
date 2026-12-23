@@ -199,17 +199,7 @@ async fn start_up(app: tauri::AppHandle, launched_hidden: bool) {
     state.set_gamepad(pad.clone());
     gamepad::spawn(app.clone(), pad.clone());
 
-    // Asked once at startup: releases are not frequent enough to poll for.
-    if settings.check_for_updates {
-        let app = app.clone();
-        tauri::async_runtime::spawn(async move {
-            let status = updater::check_cached(&app.state::<AppState>(), false).await;
-            if let (true, Some(version)) = (status.available, status.latest_version.clone()) {
-                notify::update_available(&app, &version).await;
-                let _ = app.emit("update-available", status);
-            }
-        });
-    }
+    tauri::async_runtime::spawn(updater::watch_for_updates(app.clone()));
     // The first fetch is 17 MB, so the first backup should not be what waits for it.
     if settings.save_sync_enabled {
         tauri::async_runtime::spawn(saves::ensure_manifest(app.clone()));
