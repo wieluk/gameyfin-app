@@ -101,5 +101,8 @@
       "Winetricks"
     ],
     "useGitignore": true
+  },
+  "allowScripts": {
+    "esbuild": false
   }
 }

@@ -6,7 +6,6 @@ members = ["crates/gameyfin-api", "crates/gameyfin-core", "crates/gameyfin-saves
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-repository = "https://github.com/wieluk/gameyfin-app"
 
 [workspace.dependencies]
 thiserror = "2"
