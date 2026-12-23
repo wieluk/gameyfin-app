@@ -826,7 +826,9 @@ impl AppState {
                     // Kept aside so the next save cannot silently destroy what could be recovered.
                     tracing::error!("unreadable settings, starting fresh: {e}");
                     let path = config_dir.join(SETTINGS_FILE);
-                    let _ = tokio::fs::rename(&path, path.with_extension("json.broken")).await;
+                    if let Err(e) = crate::persist::set_aside(&path).await {
+                        tracing::error!("could not keep the unreadable settings: {e}");
+                    }
                     Settings::default()
                 }
             };

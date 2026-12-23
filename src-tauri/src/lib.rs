@@ -155,6 +155,7 @@ async fn start_up(app: tauri::AppHandle, launched_hidden: bool) {
     tauri::async_runtime::spawn(keep_umu_database_fresh(app.clone()));
     tauri::async_runtime::spawn(proton::watch_for_updates(app.clone()));
     tauri::async_runtime::spawn(server_watch::run(app.clone()));
+    tauri::async_runtime::spawn(server_watch::retry_library(app.clone()));
     tauri::async_runtime::spawn(ipc::queue::run(app.clone()));
     if let Some(cache) = state.image_cache() {
         tokio::task::spawn_blocking(move || cache.prune());

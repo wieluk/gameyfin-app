@@ -2,14 +2,29 @@
 
 use std::collections::HashMap;
 use std::hash::Hash;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 
+/// Reads a file, trying for a second: a virus scanner or a backup can hold it for a moment.
+async fn read_file(path: &Path) -> std::io::Result<Vec<u8>> {
+    let mut tries_left = 5;
+    loop {
+        match tokio::fs::read(path).await {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound && tries_left > 0 => {
+                tries_left -= 1;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            result => return result,
+        }
+    }
+}
+
 /// Reads a JSON file. `Ok(None)` only when it does not exist.
 pub async fn read_json<T: DeserializeOwned>(path: &Path) -> std::io::Result<Option<T>> {
-    match tokio::fs::read(path).await {
+    match read_file(path).await {
         Ok(bytes) => serde_json::from_slice(&bytes)
             .map(Some)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
@@ -29,29 +44,65 @@ pub async fn read_json_or_default<T: DeserializeOwned + Default>(path: &Path) ->
     }
 }
 
-/// Copies a file that did not read to `<name>.broken`, before the next save overwrites it.
-async fn keep_broken(path: &Path) {
-    let mut kept = path.as_os_str().to_owned();
-    kept.push(".broken");
-    if let Err(e) = tokio::fs::copy(path, &kept).await {
-        tracing::warn!("could not keep a copy of {path:?}: {e}");
+/// `<name>.broken`, then `<name>.broken-2` and so on, so an earlier copy is never replaced.
+fn broken_name(path: &Path, number: u32) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".broken");
+    if number > 1 {
+        name.push(format!("-{number}"));
+    }
+    name.into()
+}
+
+/// Moves a file that did not read out of the way. That needs no access to the file itself.
+pub async fn set_aside(path: &Path) -> std::io::Result<()> {
+    let mut number = 1;
+    while tokio::fs::try_exists(broken_name(path, number)).await? {
+        number += 1;
+    }
+    tokio::fs::rename(path, broken_name(path, number)).await
+}
+
+/// Copies a file that did not parse, unless an earlier start already kept the same one.
+async fn keep_copy(path: &Path) -> std::io::Result<()> {
+    let bytes = tokio::fs::read(path).await?;
+    let mut number = 1;
+    loop {
+        let kept = broken_name(path, number);
+        match tokio::fs::read(&kept).await {
+            Ok(earlier) if earlier == bytes => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let copied = tokio::fs::copy(path, &kept).await;
+                if copied.is_err() {
+                    let _ = tokio::fs::remove_file(&kept).await;
+                }
+                return copied.map(|_| ());
+            }
+            _ => number += 1,
+        }
     }
 }
 
 /// Reads a JSON map, leaving out entries that do not parse so one cannot cost all the others.
-pub async fn read_json_map<K, V>(path: &Path) -> HashMap<K, V>
+/// What did not read is kept as `<name>.broken`. On an error it is not, so do not save over it.
+pub async fn read_json_map<K, V>(path: &Path) -> std::io::Result<HashMap<K, V>>
 where
     K: DeserializeOwned + Eq + Hash,
     V: DeserializeOwned,
 {
     let error = match read_json(path).await {
-        Ok(map) => return map.unwrap_or_default(),
+        Ok(map) => return Ok(map.unwrap_or_default()),
         Err(e) => e,
     };
     tracing::error!("could not read all of {path:?}, keeping a copy: {error}");
-    keep_broken(path).await;
+    if error.kind() != std::io::ErrorKind::InvalidData {
+        // It cannot be opened, so not copied either.
+        set_aside(path).await?;
+        return Ok(HashMap::new());
+    }
+    keep_copy(path).await?;
     let entries: serde_json::Map<String, serde_json::Value> = read_json_or_default(path).await;
-    entries
+    Ok(entries
         .into_iter()
         .filter_map(|(key, value)| {
             let one = serde_json::Map::from_iter([(key.clone(), value)]);
@@ -60,7 +111,7 @@ where
                 .ok()
         })
         .flatten()
-        .collect()
+        .collect())
 }
 
 /// Writes JSON through a sibling temp file and a rename. `private` limits it to the owner.

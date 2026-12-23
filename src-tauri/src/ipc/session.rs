@@ -7,6 +7,7 @@ use tauri::{AppHandle, Manager, State};
 
 use crate::auth_flow::{self, ServerProbe};
 use crate::error::{off_thread, CommandError, CommandResult, Context};
+use crate::library_state::LibraryProblem;
 use crate::settings::{PublicSettings, Settings, SettingsPatch};
 use crate::state::AppState;
 
@@ -29,6 +30,8 @@ pub struct ConnectionStatus {
     pub authenticated: bool,
     /// The server did not answer; the session is kept and the cached library shown.
     pub offline: bool,
+    /// Set while this PC's library file cannot be read or saved, so changes are not on disk yet.
+    pub library_problem: Option<LibraryProblem>,
     pub server_url: Option<String>,
     pub username: Option<String>,
     /// Which library on this PC is open. Unlike the address, it stays when the server moves.
@@ -43,6 +46,8 @@ pub async fn connection_status(state: State<'_, AppState>) -> CommandResult<Conn
     if !state.wait_until_restored().await {
         tracing::warn!("startup has not read the settings yet; reporting what is in memory");
     }
+    let library = state.library();
+    library.retry().await;
     let settings = state.settings();
     let (authenticated, offline) = state.check_session(settings.has_session()).await;
     let login = match settings.device_token.as_deref() {
@@ -54,6 +59,7 @@ pub async fn connection_status(state: State<'_, AppState>) -> CommandResult<Conn
         configured: settings.is_configured(),
         authenticated,
         offline,
+        library_problem: library.problem(),
         server_url: settings.server_url,
         username: settings.username,
         profile: settings.active_profile,

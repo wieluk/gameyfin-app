@@ -159,6 +159,27 @@ function allSaveStates() {
     scope === "installed" ? window.__rows.filter((x) => x.installed) : window.__rows;
 }
 
+describe("A library file that cannot be read or saved", () => {
+  it("says so until it is saved, and reads everything again once it can", async () => {
+    await open("/", () => {
+      window.__problem = "unreadable";
+      window.__handlers.connection_status = (_, answers) => ({ ...answers.connection_status, libraryProblem: window.__problem });
+    });
+    const banner = page.getByText("Can't read your library file on this PC");
+    await banner.waitFor();
+    await shot("library-unreadable");
+    const before = (await calls("list_entries")).length;
+    await page.evaluate(() => { window.__problem = "unsaved"; });
+    // Asked again every 15 seconds.
+    await banner.waitFor({ state: "detached", timeout: 20_000 });
+    await called("list_entries", before + 1);
+    const unsaved = page.getByText("Can't save your library file on this PC");
+    await unsaved.waitFor();
+    await page.evaluate(() => { window.__problem = null; });
+    await unsaved.waitFor({ state: "detached", timeout: 20_000 });
+  });
+});
+
 describe("Downloads", () => {
   // In the page: Disco Elysium downloads from a server without Range support; Pause pauses it.
   function noResume() {

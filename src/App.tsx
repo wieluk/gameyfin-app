@@ -18,6 +18,7 @@ import { useTauriEvent } from "@/lib/useTauriEvent";
 import { useGamepad } from "@/lib/useGamepad";
 import { useSetupGate } from "@/lib/useSetupGate";
 import { useCouch } from "@/state/couch";
+import type { LibraryProblem } from "@/bindings/LibraryProblem";
 import type { LibraryEntry } from "@/types";
 import { DownloadsView } from "@/views/DownloadsView";
 import { InstalledView } from "@/views/InstalledView";
@@ -66,12 +67,16 @@ export function App() {
     navigate("/");
   }, [setup, queryClient, navigate]);
 
-  // Once the server answers again, everything fetched from cache while it was down is worth re-reading.
-  const wasOffline = useRef(offline);
+  // Once the server or the library file can be read again, so is everything fetched meanwhile.
+  const problem = status.data?.libraryProblem;
+  const unreadable = problem === "unreadable";
+  const before = useRef({ offline, unreadable });
   useEffect(() => {
-    if (wasOffline.current && !offline) void queryClient.invalidateQueries();
-    wasOffline.current = offline;
-  }, [offline, queryClient]);
+    if ((before.current.offline && !offline) || (before.current.unreadable && !unreadable)) {
+      void queryClient.invalidateQueries();
+    }
+    before.current = { offline, unreadable };
+  }, [offline, unreadable, queryClient]);
 
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-background text-foreground">
@@ -80,6 +85,7 @@ export function App() {
       <TitleBar extra={ready && !setup.open ? <NotificationBell /> : null} />
       {isMockBackend && <MockBanner />}
       {offline && <OfflineBanner serverUrl={status.data?.serverUrl ?? null} />}
+      {problem && <LibraryProblemBanner problem={problem} />}
       <UpdateBanner />
 
       {!ready ? (
@@ -205,6 +211,23 @@ function OfflineBanner({ serverUrl }: { serverUrl: string | null }) {
       <span>
         Can't reach {serverUrl ? shortHost(serverUrl) : "your server"}. Your installed
         games still work; downloads and new artwork will not until it is back.
+      </span>
+    </div>
+  );
+}
+
+function LibraryProblemBanner({ problem }: { problem: LibraryProblem }) {
+  return (
+    <div
+      role="alert"
+      className="flex shrink-0 items-center justify-center gap-2 bg-warning/15 px-4 py-1.5 text-[0.6875rem] text-warning-600"
+    >
+      <Icon name="info" className="h-3.5 w-3.5 shrink-0" />
+      <span>
+        {problem === "unreadable"
+          ? "Can't read your library file on this PC, so installed games may be missing."
+          : "Can't save your library file on this PC."}{" "}
+        Gameyfin keeps trying. Changes you make now are lost if you quit before it works.
       </span>
     </div>
   );

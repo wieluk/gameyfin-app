@@ -103,6 +103,7 @@ const answers: Record<string, unknown> = {
     configured: true,
     authenticated: true,
     offline: false,
+    libraryProblem: null,
     serverUrl: "https://demo.invalid",
     username: "demo",
     profile: 0,

@@ -29,6 +29,10 @@ pub struct UntrackedFolder {
 pub async fn list_untracked_folders(
     state: State<'_, AppState>,
 ) -> CommandResult<Vec<UntrackedFolder>> {
+    // Without the records, folders of installed games would pass for strays.
+    if state.library().is_unreadable() {
+        return Ok(Vec::new());
+    }
     let roots = state.settings().library_roots();
     // Unknown without the catalogue, so a bad connection calls no game gone.
     let catalog: Option<HashSet<i64>> = state
@@ -101,6 +105,11 @@ fn stray(
     path: &str,
     relink: Option<i64>,
 ) -> CommandResult<(PathBuf, LibraryFolder, String)> {
+    if state.library().is_unreadable() {
+        return Err(CommandError::msg(
+            "Gameyfin cannot read your library on this PC, so it cannot tell which game uses this folder.",
+        ));
+    }
     let refused = || CommandError::msg(format!("{path} is not a folder Gameyfin can change."));
     let resolved = Path::new(path).canonicalize().map_err(|_| refused())?;
     let parent = resolved.parent().ok_or_else(refused)?;

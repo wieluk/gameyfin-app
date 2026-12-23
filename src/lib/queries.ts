@@ -76,7 +76,7 @@ export function useSettingsUpdate() {
   };
 }
 
-/** Whether we are signed in. Polled while not, so the offline banner clears itself. */
+/** Whether we are signed in. Polled while not, so the banners clear themselves. */
 export function useStatus() {
   return useQuery({
     queryKey: keys.status,
@@ -85,7 +85,7 @@ export function useStatus() {
     refetchInterval: (query) => {
       const status = query.state.data;
       if (!status) return false;
-      return status.offline || (status.configured && !status.authenticated) ? 15_000 : false;
+      return status.offline || status.libraryProblem || (status.configured && !status.authenticated) ? 15_000 : false;
     },
   });
 }

@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use serde::{Deserialize, Serialize};
@@ -414,11 +414,26 @@ impl Slot {
     }
 }
 
+/// Why changes to the library are not on disk yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ts_rs::TS)]
+#[serde(rename_all = "kebab-case")]
+#[ts(export)]
+pub enum LibraryProblem {
+    /// The file cannot be read, so games are missing too.
+    Unreadable,
+    Unsaved,
+}
+
 #[derive(Default)]
 pub struct LibraryState {
     records: RwLock<HashMap<i64, GameRecord>>,
     activity: RwLock<HashMap<i64, Slot>>,
+    /// Where records are saved. Unset while they could not be read, so nothing replaces them.
     config_dir: OnceLock<PathBuf>,
+    /// The folder of records that could not be read or moved aside yet.
+    unread: RwLock<Option<PathBuf>>,
+    /// The last save failed, so what is on disk is behind.
+    unsaved: AtomicBool,
     writer: tokio::sync::Mutex<()>,
     claims: AtomicU64,
 }
@@ -454,8 +469,53 @@ impl Drop for Claim {
 
 impl LibraryState {
     pub async fn load(&self, config_dir: PathBuf) {
-        let mut records: HashMap<i64, GameRecord> =
-            crate::persist::read_json_map(&config_dir.join(RECORDS_FILE)).await;
+        *write(&self.unread) = Some(config_dir.clone());
+        match crate::persist::read_json_map(&config_dir.join(RECORDS_FILE)).await {
+            Ok(records) => self.adopt_records(config_dir, records).await,
+            Err(e) => tracing::error!("library records left alone, no changes are saved: {e}"),
+        }
+    }
+
+    /// The records could not be read, so games are missing and changes are not saved.
+    pub fn is_unreadable(&self) -> bool {
+        read(&self.unread).is_some()
+    }
+
+    pub fn problem(&self) -> Option<LibraryProblem> {
+        if self.is_unreadable() {
+            Some(LibraryProblem::Unreadable)
+        } else {
+            let unsaved = self.unsaved.load(Ordering::SeqCst);
+            unsaved.then_some(LibraryProblem::Unsaved)
+        }
+    }
+
+    /// Tries again what failed: reading the records, then saving them.
+    pub async fn retry(&self) {
+        self.retry_load().await;
+        if self.problem() == Some(LibraryProblem::Unsaved) {
+            self.persist().await;
+        }
+    }
+
+    /// Tries records that could not be read again, so the next change is made to them.
+    async fn retry_load(&self) {
+        let Some(dir) = read(&self.unread).clone() else {
+            return;
+        };
+        let file = dir.join(RECORDS_FILE);
+        // One quick look first, as every change comes through here.
+        match tokio::fs::File::open(&file).await {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return,
+            _ => {}
+        }
+        if let Ok(records) = crate::persist::read_json_map(&file).await {
+            tracing::info!("the library records can be read again");
+            self.adopt_records(dir, records).await;
+        }
+    }
+
+    async fn adopt_records(&self, config_dir: PathBuf, mut records: HashMap<i64, GameRecord>) {
         // The record predates the server's answer about resuming, so ask the files.
         let mut moved = false;
         for partial in records
@@ -470,8 +530,21 @@ impl LibraryState {
             partial.received_bytes = point.at;
             partial.resumable = resumable;
         }
-        let _ = self.config_dir.set(config_dir);
-        *write(&self.records) = records;
+        {
+            let _writer = self.writer.lock().await;
+            // Another caller was first, and may have changed the records since.
+            if write(&self.unread).take().is_none() {
+                return;
+            }
+            let _ = self.config_dir.set(config_dir);
+            let mut current = write(&self.records);
+            for (id, changed) in current.drain() {
+                moved = true;
+                let record = records.entry(id).or_default();
+                *record = with_changes(record, &changed);
+            }
+            *current = records;
+        }
         if moved {
             self.persist().await;
         }
@@ -506,6 +579,7 @@ impl LibraryState {
     }
 
     pub async fn update_record(&self, game_id: i64, f: impl FnOnce(&mut GameRecord)) {
+        self.retry_load().await;
         f(write(&self.records).entry(game_id).or_default());
         self.persist().await;
     }
@@ -562,6 +636,7 @@ impl LibraryState {
 
     /// Forgets every game's last synced version, for a store that never held those ids.
     pub async fn forget_synced_save_ids(&self) {
+        self.retry_load().await;
         for record in write(&self.records).values_mut() {
             record.saves.last_synced_save_id = None;
         }
@@ -570,6 +645,7 @@ impl LibraryState {
 
     /// Commit the new paths before removing any originals.
     pub async fn commit_move(&self, id: i64, paths: &[(PathBuf, PathBuf)]) -> std::io::Result<()> {
+        self.retry_load().await;
         let _writer = self.writer.lock().await;
         let dir = self
             .config_dir
@@ -596,6 +672,7 @@ impl LibraryState {
         };
         relocate(records.entry(id).or_default());
         crate::persist::write_json(&dir.join(RECORDS_FILE), &records, false).await?;
+        self.unsaved.store(false, Ordering::SeqCst);
         relocate(write(&self.records).entry(id).or_default());
         Ok(())
     }
@@ -607,9 +684,11 @@ impl LibraryState {
         };
         let _writer = self.writer.lock().await;
         let records = read(&self.records).clone();
-        if let Err(e) = crate::persist::write_json(&dir.join(RECORDS_FILE), &records, false).await {
-            tracing::error!("could not save library records: {e}");
+        let saved = crate::persist::write_json(&dir.join(RECORDS_FILE), &records, false).await;
+        if let Err(e) = &saved {
+            tracing::error!("could not save library records, trying again later: {e}");
         }
+        self.unsaved.store(saved.is_err(), Ordering::SeqCst);
     }
 
     /// A claim for work the user did not ask for, which leaves a failure they have yet to read.
@@ -753,6 +832,11 @@ impl LibraryState {
 
     /// Re-attaches `(id) Title` folders found under a games folder. Returns how many.
     pub async fn rescan(&self, library_root: &Path) -> usize {
+        self.retry_load().await;
+        // Guessing at installs would only compete with what their records say.
+        if self.is_unreadable() {
+            return 0;
+        }
         let root = library_root.to_path_buf();
         let found = crate::error::off_thread(move || scan_root(&root)).await;
         let count = found.len();
@@ -802,6 +886,29 @@ impl LibraryState {
         self.persist().await;
         count
     }
+}
+
+/// `record` with what was changed while it could not be read, which started from an empty one.
+fn with_changes(record: &GameRecord, changed: &GameRecord) -> GameRecord {
+    use serde_json::Value;
+    fn apply(onto: &mut Value, changed: Value, empty: &Value) {
+        match (onto, changed) {
+            (_, changed) if changed == *empty => {}
+            (Value::Object(onto), Value::Object(changed)) => {
+                for (key, value) in changed {
+                    let empty = empty.get(&key).unwrap_or(&Value::Null);
+                    apply(onto.entry(key).or_insert(Value::Null), value, empty);
+                }
+            }
+            (onto, changed) => *onto = changed,
+        }
+    }
+    let json = |record: &GameRecord| serde_json::to_value(record).unwrap_or_default();
+    let mut merged = json(record);
+    apply(&mut merged, json(changed), &json(&GameRecord::default()));
+    let mut merged: GameRecord = serde_json::from_value(merged).unwrap_or_else(|_| record.clone());
+    merged.minutes_played = record.minutes_played + changed.minutes_played;
+    merged
 }
 
 enum Found {
@@ -998,12 +1105,105 @@ mod tests {
         state.update_record(8, |r| r.minutes_played = 1).await;
         assert_eq!(std::fs::read_to_string(&broken).unwrap(), text);
 
-        // Cut off part way, so nothing in it can be read.
+        // Cut off part way, so nothing in it can be read. The first copy must survive it.
         std::fs::write(&file, &text[..30]).unwrap();
+        for _ in 0..2 {
+            let state = LibraryState::default();
+            state.load(dir.clone()).await;
+            assert_eq!(state.record(7).minutes_played, 0);
+        }
+        assert_eq!(std::fs::read_to_string(&broken).unwrap(), text);
+        let second = dir.join("library.json.broken-2");
+        assert_eq!(std::fs::read_to_string(second).unwrap(), text[..30]);
+        assert!(!dir.join("library.json.broken-3").exists(), "kept once");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn records_that_cannot_be_opened_are_never_replaced() {
+        use std::os::unix::fs::PermissionsExt;
+        let allow = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        let dir = scratch("records-locked");
+        let (file, broken) = (dir.join(RECORDS_FILE), dir.join("library.json.broken"));
+        let text = r#"{"7":{"minutesPlayed":90,"saves":{"customPaths":["/saves"]}}}"#;
+        std::fs::write(&file, text).unwrap();
+        allow(&file, 0o000);
+
+        // It cannot be moved aside either, so nothing may be saved over it.
+        allow(&dir, 0o500);
         let state = LibraryState::default();
         state.load(dir.clone()).await;
-        assert_eq!(state.record(7).minutes_played, 0);
-        assert_eq!(std::fs::read_to_string(&broken).unwrap(), text[..30]);
+        assert!(state.is_unreadable());
+        allow(&dir, 0o700);
+        let args = |text: &str| {
+            let text = text.to_string();
+            move |r: &mut GameRecord| r.launch_arguments = text
+        };
+        state.update_record(7, args("-first")).await;
+        state.update_record(7, |r| r.minutes_played += 5).await;
+        state.update_record(8, args("-other")).await;
+        allow(&file, 0o600);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+
+        // Once it can be read, changes made before and after that are both kept.
+        state
+            .update_record(7, |r| r.installer_arguments = "/S".into())
+            .await;
+        assert!(!state.is_unreadable());
+        let reloaded = LibraryState::default();
+        reloaded.load(dir.clone()).await;
+        let seven = reloaded.record(7);
+        assert_eq!(seven.minutes_played, 95);
+        assert_eq!(seven.launch_arguments, "-first");
+        assert_eq!(seven.installer_arguments, "/S");
+        assert_eq!(seven.saves.custom_paths, ["/saves"]);
+        assert_eq!(reloaded.record(8).launch_arguments, "-other");
+
+        // Read access can come back before write access: nothing counts as saved until it is.
+        allow(&file, 0o000);
+        allow(&dir, 0o500);
+        let state = LibraryState::default();
+        state.load(dir.clone()).await;
+        state.update_record(7, args("-second")).await;
+        assert_eq!(state.problem(), Some(LibraryProblem::Unreadable));
+        allow(&file, 0o600);
+        state.retry().await;
+        assert_eq!(state.record(7).minutes_played, 95);
+        assert_eq!(state.problem(), Some(LibraryProblem::Unsaved));
+        allow(&dir, 0o700);
+        state.retry().await;
+        assert_eq!(state.problem(), None);
+        let reloaded = LibraryState::default();
+        reloaded.load(dir.clone()).await;
+        assert_eq!(reloaded.record(7).launch_arguments, "-second");
+
+        // The same for a save that fails later on.
+        allow(&dir, 0o500);
+        reloaded.update_record(7, args("-third")).await;
+        assert_eq!(reloaded.problem(), Some(LibraryProblem::Unsaved));
+        allow(&dir, 0o700);
+        reloaded.retry().await;
+        assert_eq!(reloaded.problem(), None);
+        let again = LibraryState::default();
+        again.load(dir.clone()).await;
+        assert_eq!(again.record(7).launch_arguments, "-third");
+
+        // Where it can be moved, each one is kept beside those before it.
+        for (name, minutes) in [("library.json.broken", 90), ("library.json.broken-2", 0)] {
+            let text = format!(r#"{{"7":{{"minutesPlayed":{minutes}}}}}"#);
+            std::fs::write(&file, &text).unwrap();
+            allow(&file, 0o000);
+            let state = LibraryState::default();
+            state.load(dir.clone()).await;
+            state.update_record(8, |r| r.minutes_played = 1).await;
+            allow(&dir.join(name), 0o600);
+            assert_eq!(std::fs::read_to_string(dir.join(name)).unwrap(), text);
+        }
+        let first = std::fs::read_to_string(&broken).unwrap();
+        assert!(first.contains("90"), "{first}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

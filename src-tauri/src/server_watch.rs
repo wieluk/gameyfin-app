@@ -1,4 +1,4 @@
-//! Watches the server for lost sign-ins, outages, new games and changed files.
+//! Watches the server for lost sign-ins, outages, new games and changed files, and the library file.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -50,6 +50,22 @@ struct Listed<'a> {
     id: i64,
     title: &'a str,
     size: u64,
+}
+
+/// Tries again to read or save the library file after it failed, also without a window open.
+pub async fn retry_library(app: AppHandle) {
+    let state = app.state::<AppState>();
+    let mut last = None;
+    loop {
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        let library = state.library();
+        library.retry().await;
+        let problem = library.problem();
+        if last != problem {
+            last = problem;
+            let _ = app.emit("connection-changed", ());
+        }
+    }
 }
 
 pub async fn run(app: AppHandle) {

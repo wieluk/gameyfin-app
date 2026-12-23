@@ -101,8 +101,11 @@ It also holds **This device's name**, shown beside every save this PC uploads, a
   folders, save location and per-game options stay.
 
 If the settings or the library records cannot be read at startup, the unreadable file stays in
-**App data** with `.broken` at the end of its name. Attach it when reporting the problem, but not
-`settings.json.broken`: it holds your sign-in.
+**App data** with `.broken` at the end of its name, or `.broken-2` and so on when there are several.
+Attach it when reporting the problem, but not one starting with `settings.json`: it holds your sign-in.
+
+While the library records can be neither read nor moved, or cannot be saved, a banner says so. Gameyfin
+keeps trying, and saves your changes once it can. Until the banner is gone, quitting loses them.
 
 Passwords for archives and WebDAV are stored in the settings file, readable only by your
 user account, but not encrypted.
