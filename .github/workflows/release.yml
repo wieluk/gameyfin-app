@@ -45,9 +45,15 @@ jobs:
           REPO: ${{ github.repository }}
           SHA: ${{ github.sha }}
         run: |
-          count=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$SHA&status=success&per_page=1" \
-            --jq '.total_count')
-          if [ "$count" -gt 0 ]; then
+          run=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$SHA&status=success&per_page=1" \
+            --jq '.workflow_runs[0].id // empty')
+          # A docs commit gets a green run with every test skipped, which proves nothing.
+          tested=0
+          if [ -n "$run" ]; then
+            tested=$(gh api "repos/$REPO/actions/runs/$run/jobs" \
+              --jq '[.jobs[] | select((.name | startswith("rust (")) and .conclusion == "success")] | length')
+          fi
+          if [ "$tested" -gt 0 ]; then
             echo "CI already passed for $SHA, so it is not run again."
             echo "passed=true" >> "$GITHUB_OUTPUT"
           fi

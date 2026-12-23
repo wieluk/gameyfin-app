@@ -9,8 +9,10 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
+# Only a pull request replaces its older run: a docs push to main would cancel the tests of the
+# commit before it and then skip them itself.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: true
 
 permissions:
