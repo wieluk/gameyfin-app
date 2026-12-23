@@ -280,10 +280,20 @@ jobs:
           destination_dir: repo
           keep_files: true
 
+  # Before the release is announced, or a Flatpak install is offered an update it cannot find yet.
+  pages:
+    needs: flatpak
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/') && needs.flatpak.result == 'success' }}
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    uses: ./.github/workflows/pages.yml
+
   publish:
     name: publish
-    needs: [test, bundle-linux, bundle-windows, flatpak]
-    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/') && contains(fromJSON('["success", "skipped"]'), needs.test.result) && needs.bundle-linux.result == 'success' && needs.bundle-windows.result == 'success' && needs.flatpak.result == 'success' }}
+    needs: [test, bundle-linux, bundle-windows, flatpak, pages]
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/') && contains(fromJSON('["success", "skipped"]'), needs.test.result) && needs.bundle-linux.result == 'success' && needs.bundle-windows.result == 'success' && needs.flatpak.result == 'success' && needs.pages.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
