@@ -21,7 +21,7 @@ import { Empty, NoMatch } from "@/components/Empty";
 import { keys, useEntries, useAppSettings } from "@/lib/queries";
 import { useRescanOnOpen } from "@/lib/rescan";
 import { usePreloaded } from "@/lib/usePreloaded";
-import { GameListHeader, GameRow, ListFilters, type Tone } from "@/components/GameList";
+import { GameListHeader, GameRow, ListFilters, RowText, type Tone } from "@/components/GameList";
 
 const FILTERS = ["Active", "Waiting", "Paused", "Ready", "Failed"] as const;
 type Filter = typeof FILTERS[number];
@@ -405,7 +405,6 @@ function DownloadRow({
         return [
           state.totalBytes ? statusText(entry) : formatBytes(state.receivedBytes),
           state.kind === "downloading" && formatSpeed(state.bytesPerSecond),
-          state.kind === "downloading" && formatEta(state.receivedBytes, state.totalBytes, state.bytesPerSecond),
         ].filter(Boolean).join(" • ");
       case "extracting": return `${Math.round(state.percent)}%`;
       case "installing":
@@ -422,10 +421,11 @@ function DownloadRow({
   return (
     <article>
       <GameRow title={game.title} url={entry.coverUrl} status={status} tone={tone}
+        statusDetail={state.kind === "downloading" ? formatEta(state.receivedBytes, state.totalBytes, state.bytesPerSecond) : null}
         expanded={expanded} onToggle={() => setExpanded(!expanded)}
         toggleLabel={`${expanded ? "Hide" : "Show"} ${game.title} download details`}
         summary={<>
-          <span className={state.kind === "failed" ? "text-danger-600" : ""}>{details()}</span>
+          <RowText full={expanded} error={state.kind === "failed"}>{details()}</RowText>
           {bar && (
             <span className="mt-2 block h-1.5 max-w-2xl overflow-hidden rounded-full bg-default-200">
               <span className={`block h-full rounded-full ${state.kind === "paused" ? "bg-foreground/40" : "bg-primary"} ${percent === undefined ? "animate-pulse" : ""}`}
@@ -433,9 +433,9 @@ function DownloadRow({
             </span>
           )}
           {transfer && !state.resumable && (
-            <span className="mt-1 block text-warning-600">{state.kind === "paused"
-              ? "Paused. What arrived cannot be continued, so Resume starts over."
-              : "If paused, this download must start over."}</span>
+            <span className="mt-1 block text-warning-600" title="This server cannot resume downloads.">
+              {state.kind === "paused" ? "Resuming starts it over." : "Cannot be resumed if paused."}
+            </span>
           )}
         </>}
         action={<>

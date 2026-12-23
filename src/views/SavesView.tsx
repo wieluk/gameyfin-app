@@ -2,7 +2,7 @@ import { useCallback, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Alert } from "@/components/Alert";
 import { Empty } from "@/components/Empty";
-import { GameListHeader, GameRow, ListFilters, type Tone } from "@/components/GameList";
+import { GameListHeader, GameRow, ListFilters, RowText, type Tone } from "@/components/GameList";
 import { Modal, ModalFooter, ModalHeader } from "@/components/Modal";
 import { SaveConflictDialog } from "@/components/SaveConflictDialog";
 import { SaveMatchDialog } from "@/components/SaveMatchDialog";
@@ -76,8 +76,8 @@ function storedScope(): SaveScope {
 }
 
 const DESTINATION: Record<string, string> = {
-  server: "Gameyfin server",
-  folder: "Local folder",
+  server: "the Gameyfin server",
+  folder: "a local folder",
   webdav: "WebDAV",
 };
 
@@ -456,7 +456,7 @@ function saveStatus(row: SaveOverviewRow): [string, Tone, string] {
     case "local-newer": return row.localOnly
       ? ["Local only", "muted", "Backed up on this PC. Your server no longer has this game."]
       : ["Local changes", "active", state.localAt ? text : "Waiting to upload"];
-    case "never-synced": return ["First backup", "muted", text];
+    case "never-synced": return ["Not backed up", "muted", "No backup from this PC yet"];
     case "in-sync": return ["In sync", "success", [row.newestDevice, state.lastSyncedAt && formatRelative(state.lastSyncedAt)].filter(Boolean).join(" • ") || "Backed up"];
     case "off":
     case "disabled": return ["Sync off", "muted", text];
@@ -497,11 +497,12 @@ function SaveRow({
   const state = row.state;
   const [status, tone, summary] = saveStatus(row);
   const folders = state.kind === "platform-mismatch" || state.kind === "nothing-to-back-up";
+  const review = saveFilter(row) === "Review";
   function mainAction() {
     if (state.kind === "conflict") return <Action label="Resolve" onClick={onResolve} busy={busy} primary />;
-    if (folders) return <Action label="Set folders" onClick={onEditPaths} busy={busy} />;
-    if (state.kind === "unmatched") return <Action label="Choose game" onClick={onIdentify} busy={busy} />;
-    if (!row.installed) return row.versions > 0 ? "Install to restore" : null;
+    if (folders) return <Action label="Set folders" onClick={onEditPaths} busy={busy} primary={review} />;
+    if (state.kind === "unmatched") return <Action label="Choose game" onClick={onIdentify} busy={busy} primary={review} />;
+    if (!row.installed) return row.versions > 0 ? <span className="text-foreground/60">Install to restore</span> : null;
     switch (state.kind) {
       case "remote-newer": return <Action label="Restore" onClick={onRestore} busy={busy} primary />;
       case "failed": return <Action label="Try again" onClick={onBackup} busy={busy} primary />;
@@ -518,7 +519,9 @@ function SaveRow({
         action={mainAction()} expanded={expanded} onToggle={onToggle}
         toggleLabel={`${expanded ? "Hide" : "Show"} ${row.title}'s saves`}
         summary={<>
-          {!row.installed && "Not installed here • "}{summary}
+          <RowText full={expanded} error={tone === "error"}>
+            {(row.installed ? "" : "Not installed here • ") + summary}
+          </RowText>
           {outcome && <span role="status" className={`block ${outcome.ok ? "text-success-600" : "text-danger-600"}`}>
             {outcome.text}
           </span>}

@@ -216,12 +216,15 @@ const InstalledRow = memo(function InstalledRow({
     : working ? [busy?.kind === "installing" ? "Installing" : "Preparing", "active"]
     : !executable ? ["Needs setup", "warning"]
     : entry.localOnly ? ["Local only", "muted"] : ["Ready", "success"];
-  const summary = [
-    formatPlaytime(entry.minutesPlayed), nowRunning?.runtime ?? root,
-    size === null ? "Size unknown" : size !== undefined ? formatBytes(size) : null,
+  const sizeText = size === null ? "Size unknown" : size !== undefined && formatBytes(size);
+  const unfinished = !running && !executable;
+  const summary = (unfinished && !working ? [
+    needsSetup ? "Run setup to finish installing" : "Choose a launch file", sizeText,
+  ] : [
+    !unfinished && formatPlaytime(entry.minutesPlayed), nowRunning?.runtime ?? root, sizeText,
     entry.localOnly && "No longer on server",
     canReclaim && "Download can be removed",
-  ].filter(Boolean).join(" • ");
+  ]).filter(Boolean).join(" • ");
 
   function setup() {
     setExpanded(true);
@@ -233,11 +236,7 @@ const InstalledRow = memo(function InstalledRow({
   return (
     <article ref={row} hidden={hidden}>
       <GameRow title={entry.game.title} url={entry.coverUrl} status={status} tone={tone}
-        summary={<span className="block truncate" title={summary}>
-          {!running && !executable && !working
-            ? needsSetup ? "Run setup to finish installing" : "Choose a launch file"
-            : summary}
-        </span>}
+        summary={<span className="block truncate" title={summary}>{summary}</span>}
         expanded={expanded} onToggle={() => setExpanded(!expanded)}
         toggleLabel={expanded ? "Hide options" : "Show options"}
         action={running ? (
@@ -245,7 +244,8 @@ const InstalledRow = memo(function InstalledRow({
         ) : entry.state.kind === "failed" && entry.state.elevationRequired ? (
           <Button variant="primary" onClick={() => void runAsAdministrator("launch")}>Run as administrator</Button>
         ) : !executable ? (
-          <Button variant="primary" disabled={working} onClick={setup}>Set up</Button>
+          // While it installs, the progress below says all there is to say.
+          !working && <Button variant="primary" onClick={setup}>Set up</Button>
         ) : (
           <Button variant="primary" icon="play" iconFilled disabled={working} onClick={() => void play()}>Play</Button>
         )}

@@ -86,12 +86,14 @@ export const GameThumb = memo(function GameThumb({ title, url }: { title: string
 });
 
 export function GameRow({
-  title, url, summary, status, tone, action, expanded, onToggle, toggleLabel, children,
+  title, url, summary, status, statusDetail, tone, action, expanded, onToggle, toggleLabel, children,
 }: {
   title: string;
   url?: string | null;
   summary: ReactNode;
   status: string;
+  /** A few words under the status, such as the time left. */
+  statusDetail?: string | null;
   tone: Tone;
   action?: ReactNode;
   expanded: boolean;
@@ -112,7 +114,11 @@ export function GameRow({
           </span>
         </button>
         <span className={`game-status flex shrink-0 items-center gap-2 text-xs ${toneClass[tone]}`}>
-          <span className="size-1.5 shrink-0 rounded-full bg-current" />{status}
+          <span className="size-1.5 shrink-0 rounded-full bg-current" />
+          <span>
+            {status}
+            {statusDetail && <span className="block text-foreground/70">{statusDetail}</span>}
+          </span>
         </span>
         <div className="game-action flex shrink-0 items-center justify-center text-center text-xs">{action}</div>
         <IconButton icon="chevron" label={toggleLabel} aria-expanded={expanded} onClick={onToggle}
@@ -120,5 +126,15 @@ export function GameRow({
       </div>
       {expanded && children}
     </>
+  );
+}
+
+/** At most two lines, so one long message does not push the other games out of view. */
+export function RowText({ full, error, children }: { full: boolean; error?: boolean; children: string }) {
+  return (
+    <span title={full ? undefined : children}
+      className={`${full ? "block" : "line-clamp-2"} ${error ? "text-danger-600" : ""}`}>
+      {children}
+    </span>
   );
 }

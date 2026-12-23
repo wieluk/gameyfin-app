@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -88,9 +88,17 @@ describe("InstalledView states", () => {
     expect(screen.getAllByRole("article")[0]).toBe(row("Portal"));
   });
 
+  it("shows the size of a game that still needs setup when sorting by it", async () => {
+    await show(testEntry(installed({ path: "/games/3" }), { game }));
+    fireEvent.change(screen.getByLabelText("Sort installed games"), { target: { value: "size" } });
+    await screen.findByText("Choose a launch file • 4.0 KB");
+  });
+
   it("does not ask to set up a game that is still being installed", async () => {
     await show(testEntry(installed({ busy: { kind: "installing" } }), { game }));
     expect(screen.queryByRole("button", { name: /Needs setup/ })).toBeNull();
     expect(row("Portal").textContent).toContain("Installing");
+    expect(within(row("Portal")).queryByRole("button", { name: "Set up" })).toBeNull();
+    expect(row("Portal").textContent).not.toContain("Never played");
   });
 });

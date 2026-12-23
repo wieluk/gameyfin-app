@@ -1,6 +1,7 @@
 import { Alert } from "@/components/Alert";
 import { Button } from "@/components/ui";
 import { formatBytes, formatRelative } from "@/lib/format";
+import { platformLabel } from "@/lib/saveState";
 import { Modal } from "./Modal";
 import type { ConflictChoice, SaveVersion } from "@/types";
 
@@ -88,7 +89,7 @@ function SaveSummary({
       {sizeBytes !== undefined && (
         <p className="text-[0.6875rem] text-foreground/60">{formatBytes(sizeBytes)}</p>
       )}
-      {platform && <p className="text-[0.6875rem] text-foreground/40">{platform}</p>}
+      {platform && <p className="text-[0.6875rem] text-foreground/40">{platformLabel(platform) || platform}</p>}
     </div>
   );
 }

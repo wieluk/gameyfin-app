@@ -80,7 +80,7 @@ Each game shows one line saying where it stands:
 | Check folders | The only stored save comes from a system whose save folders differ from this PC's. | **Back up** this PC's own save, or see [Windows, Proton and Linux](#windows-proton-and-linux). |
 | Unmatched | No certain database match. | **Choose game**, or **Set folders**. |
 | No files | Recognised, but no files found. | Play first, or **Set folders**. |
-| First backup | Never synced on this PC. | **Back up**. |
+| Not backed up | Never synced on this PC. | **Back up**. |
 | Local only | The server removed the game and refuses its saves. | Nothing, or keep saves in a folder or on WebDAV. |
 | Failed | The last backup or restore failed, or the stored saves could not be checked, for the reason shown. | Fix the cause, then **Try again**. |
 

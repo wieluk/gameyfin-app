@@ -45,7 +45,7 @@ export function UntrackedJump({ folder, needle }: { folder: LibraryFolder; needl
       title="Show unlinked folders"
       onClick={jump}
     >
-      {count} <span className="unlinked-label">{count === 1 ? "folder" : "folders"} not linked</span>
+      <span>{count}<span className="unlinked-label"> {count === 1 ? "folder" : "folders"} not linked</span></span>
     </Button>
   );
 }
