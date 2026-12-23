@@ -292,6 +292,36 @@ pub fn flatpak_app_id() -> String {
     std::env::var("FLATPAK_ID").unwrap_or_else(|_| "org.gameyfin.gameyfin-app".into())
 }
 
+/// The build this process was started from, out of `/.flatpak-info`. An update installed while
+/// the app is open leaves it running the old one.
+fn running_commit(info: &str) -> Option<&str> {
+    info.lines()
+        .find_map(|line| line.strip_prefix("app-commit="))
+        .map(str::trim)
+        .filter(|commit| !commit.is_empty())
+}
+
+/// What an update run came to, from the builds running, installed before and installed after.
+fn flatpak_outcome(
+    running: Option<&str>,
+    before: Option<&str>,
+    after: Option<&str>,
+) -> CommandResult<UpdateOutcome> {
+    if before.is_none() || before != after {
+        return Ok(UpdateOutcome::installed());
+    }
+    if running.is_some() && running != after {
+        return Ok(UpdateOutcome {
+            message: "Already updated. Restart Gameyfin to run the new version.".to_string(),
+            restart_needed: true,
+        });
+    }
+    // GitHub announces a release before the Flatpak repository has it, so say so honestly.
+    Err(CommandError::Message(
+        "The Flatpak repository has no newer build yet. Try again in a few minutes.".into(),
+    ))
+}
+
 /// The percentage flatpak prints in a progress line, such as `Updating… 45%`.
 fn percent_in(line: &str) -> Option<u8> {
     line.split(|c: char| c.is_whitespace() || "()[]".contains(c))
@@ -446,13 +476,8 @@ async fn flatpak_update(app: &AppHandle) -> CommandResult<UpdateOutcome> {
     emit_progress(app, UpdateProgress::step("Finishing…"));
     let after = host_flatpak(&["info", "--show-commit", &app_id]).await.ok();
 
-    // GitHub announces a release before the Flatpak repository has it, so say so honestly.
-    if before.is_some() && before == after {
-        return Err(CommandError::Message(
-            "The Flatpak repository has no newer build yet. Try again in a few minutes.".into(),
-        ));
-    }
-    Ok(UpdateOutcome::installed())
+    let info = std::fs::read_to_string(crate::sandbox::INFO).unwrap_or_default();
+    flatpak_outcome(running_commit(&info), before.as_deref(), after.as_deref())
 }
 
 #[tauri::command]
@@ -660,6 +685,30 @@ mod tests {
         assert_eq!(network_remote_url(remotes, "missing"), None);
         // A prefix of a remote name is not that remote.
         assert_eq!(network_remote_url(remotes, "gameyfin"), None);
+    }
+
+    #[test]
+    fn an_update_installed_behind_our_back_asks_for_a_restart() {
+        let info = "[Application]\nname=org.gameyfin.gameyfin-app\n\n\
+                    [Instance]\napp-commit=old\nruntime-commit=other\n";
+        let running = running_commit(info);
+        assert_eq!(running, Some("old"));
+        assert_eq!(running_commit("[Instance]\nruntime-commit=other\n"), None);
+
+        let restart = |before, after| {
+            flatpak_outcome(running, before, after).is_ok_and(|outcome| outcome.restart_needed)
+        };
+        assert!(restart(Some("old"), Some("new")), "updated just now");
+        assert!(
+            restart(Some("new"), Some("new")),
+            "updated before the click"
+        );
+        assert!(
+            !restart(Some("old"), Some("old")),
+            "nothing newer to install"
+        );
+        // An older Flatpak may not say what is running, which is no reason to claim an update.
+        assert!(flatpak_outcome(None, Some("old"), Some("old")).is_err());
     }
 
     #[test]

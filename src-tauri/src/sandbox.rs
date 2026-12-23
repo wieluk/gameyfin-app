@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use crate::error::{CommandError, CommandResult};
 
-const INFO: &str = "/.flatpak-info";
+pub(crate) const INFO: &str = "/.flatpak-info";
 
 /// Refuses a games folder the sandbox does not share. The file picker answers with a private
 /// path for one, which the host's Wine and Proton cannot open.
