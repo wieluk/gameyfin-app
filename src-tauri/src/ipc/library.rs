@@ -7,10 +7,10 @@ use gameyfin_core::umu::GameFix;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, State};
 
-use super::{notify, notify_state, LibraryFolder};
-use crate::error::{blocking, CommandError, CommandResult, Context};
+use super::{claim, notify, notify_state, LibraryFolder};
+use crate::error::{blocking, off_thread, CommandError, CommandResult, Context};
 use crate::library_state::{
-    scan_download_setups, Activity, GameState, PartialDownload, Stage, EXTRACT_DIR,
+    scan_download_setups, Activity, GameState, LibraryState, PartialDownload, Stage, EXTRACT_DIR,
 };
 use crate::progress::Throttle;
 use crate::state::AppState;
@@ -151,9 +151,7 @@ pub(super) async fn begin_download(
         Some(partial) => partial,
         None => {
             let root = match root {
-                Some(root) => settings
-                    .require_root(Some(root))
-                    .map_err(CommandError::Message)?,
+                Some(root) => settings.require_root(Some(root))?,
                 None => super::root_for_game(&state, game_id)?,
             };
             let destination = crate::downloads::download_path(
@@ -195,8 +193,7 @@ pub(super) async fn begin_download(
         .await;
 
     let mut url = client.download_url(&game, &provider.key);
-    // Gameyfin 2.6.0's REST API fails every file download (fixed in 2.6.1), so an API key
-    // falls back to the web session, which works while the server still knows it.
+    // Gameyfin 2.6.0's REST downloads all fail, so an API key falls back to the session.
     let mut fallback = client
         .rest_only()
         .then(|| client.url_for(&game.download_path(&provider.key)));
@@ -266,102 +263,106 @@ pub(super) async fn begin_download(
         app.state::<AppState>().downloads.finish(game_id);
         app.state::<AppState>().queue_wake.notify_one();
 
-        use gameyfin_core::download::Outcome;
-        match result {
-            // The torrent provider answers with metainfo, which is not a game to install.
-            Ok(Outcome::File(outcome))
-                if gameyfin_core::extract::is_torrent_metainfo(&outcome.path) =>
-            {
-                let _ = tokio::fs::remove_file(&outcome.path).await;
-                library
-                    .update_record(game_id, |r| r.partial_download = None)
-                    .await;
-                let message = format!(
-                    "{} hands back a torrent, which Gameyfin cannot download from. Pick another provider under Downloads.",
-                    provider.name
-                );
-                fail(&app, game_id, Stage::Download, &game.title, message).await;
-            }
-            Ok(Outcome::File(outcome)) => {
-                tracing::info!(game_id, path = ?outcome.path, bytes = outcome.bytes, "download finished");
-                library
-                    .update_record(game_id, |r| {
-                        r.archive_path = Some(outcome.path.clone());
-                        r.archive_bytes = outcome.bytes;
-                        r.partial_download = None;
-                        r.source_bytes = expected_bytes;
-                    })
-                    .await;
-                library.clear_activity(game_id);
-                notify(&app);
-                // A program always waits for Install; an archive waits only with auto extract off.
-                let current = app.state::<AppState>().settings();
-                let next = if current.auto_install {
-                    super::install::auto_install_download(&app, game_id, &game.title).await
-                } else if current.auto_extract && is_archive(&outcome.path).await {
-                    extract_download(&app, game_id, None).await
-                } else {
-                    crate::notify::download_finished(&app, game_id, &game.title).await;
-                    Ok(())
-                };
-                if let Err(e) = next {
-                    fail(&app, game_id, Stage::Install, &game.title, e.to_string()).await;
-                }
-            }
-            Ok(Outcome::Unpacked { dir, bytes }) => {
-                tracing::info!(game_id, ?dir, bytes, "download unpacked as it arrived");
-                library
-                    .update_record(game_id, |r| {
-                        r.partial_download = None;
-                        r.source_bytes = expected_bytes;
-                    })
-                    .await;
-                let setups = {
-                    let dir = dir.clone();
-                    tokio::task::spawn_blocking(move || scan_download_setups(&dir))
-                        .await
-                        .unwrap_or_default()
-                };
-                record_extracted(&app, game_id, &game.title, dir, setups, true).await;
-            }
-            Err(gameyfin_core::CoreError::Cancelled) => {
-                tracing::info!(game_id, "download cancelled");
-                discard_partial(&partial).await;
-                library
-                    .update_record(game_id, |r| r.partial_download = None)
-                    .await;
-                library.clear_activity(game_id);
-            }
-            Err(e) => {
-                let last = *crate::state::lock(&last);
-                stopped_at(&mut partial, last).await;
-                let paused = matches!(e, gameyfin_core::CoreError::Paused);
-                // A failure with nothing on disk has nothing to resume.
-                let keep = paused || left_anything(&partial).await;
-                library
-                    .update_record(game_id, |r| {
-                        r.partial_download = keep.then(|| partial.clone())
-                    })
-                    .await;
-                if paused {
-                    tracing::info!(
-                        game_id,
-                        received = partial.received_bytes,
-                        "download paused"
-                    );
-                    library.clear_activity(game_id);
-                } else {
-                    fail(&app, game_id, Stage::Download, &game.title, e.to_string()).await;
-                }
-            }
-        }
+        let last = *crate::state::lock(&last);
+        settle_download(&app, &game, &provider.name, partial, last, result).await;
         notify(&app);
     });
     Ok(())
 }
 
-/// Where a stopped download got to. The checkpoint is exact, and behind the last progress
-/// for a zip, which resumes from the start of the entry it was in.
+/// Records how a transfer ended, and goes on to unpack or install a finished one.
+async fn settle_download(
+    app: &AppHandle,
+    game: &Game,
+    provider: &str,
+    mut partial: PartialDownload,
+    last: Option<gameyfin_core::Progress>,
+    result: Result<gameyfin_core::download::Outcome, gameyfin_core::CoreError>,
+) {
+    use gameyfin_core::download::Outcome;
+    let game_id = game.id;
+    let library = app.state::<AppState>().library();
+    match result {
+        // The torrent provider answers with metainfo, which is not a game to install.
+        Ok(Outcome::File(outcome))
+            if gameyfin_core::extract::is_torrent_metainfo(&outcome.path) =>
+        {
+            let _ = tokio::fs::remove_file(&outcome.path).await;
+            forget_partial(&library, game_id).await;
+            let message = format!(
+"{provider} hands back a torrent, which Gameyfin cannot download from. Pick another provider under Downloads."
+);
+            fail(app, game_id, Stage::Download, &game.title, message).await;
+        }
+        Ok(Outcome::File(outcome)) => {
+            tracing::info!(game_id, path = ?outcome.path, bytes = outcome.bytes, "download finished");
+            library
+                .update_record(game_id, |r| {
+                    r.archive_path = Some(outcome.path.clone());
+                    r.archive_bytes = outcome.bytes;
+                    r.partial_download = None;
+                    r.source_bytes = game.metadata.file_size;
+                })
+                .await;
+            library.clear_activity(game_id);
+            notify(app);
+            // A program always waits for Install; an archive waits only with auto extract off.
+            let current = app.state::<AppState>().settings();
+            let next = if current.auto_install {
+                super::install::auto_install_download(app, game_id, &game.title).await
+            } else if current.auto_extract && is_archive(&outcome.path).await {
+                extract_download(app, game_id, None).await
+            } else {
+                crate::notify::download_finished(app, game_id, &game.title).await;
+                Ok(())
+            };
+            if let Err(e) = next {
+                fail(app, game_id, Stage::Install, &game.title, e.to_string()).await;
+            }
+        }
+        Ok(Outcome::Unpacked { dir, bytes }) => {
+            tracing::info!(game_id, ?dir, bytes, "download unpacked as it arrived");
+            library
+                .update_record(game_id, |r| {
+                    r.partial_download = None;
+                    r.source_bytes = game.metadata.file_size;
+                })
+                .await;
+            let scanned = dir.clone();
+            let setups = off_thread(move || scan_download_setups(&scanned)).await;
+            record_extracted(app, game_id, &game.title, dir, setups, true).await;
+        }
+        Err(gameyfin_core::CoreError::Cancelled) => {
+            tracing::info!(game_id, "download cancelled");
+            discard_partial(&partial).await;
+            forget_partial(&library, game_id).await;
+            library.clear_activity(game_id);
+        }
+        Err(e) => {
+            stopped_at(&mut partial, last).await;
+            let paused = matches!(e, gameyfin_core::CoreError::Paused);
+            // A failure with nothing on disk has nothing to resume.
+            let keep = paused || left_anything(&partial);
+            library
+                .update_record(game_id, |r| {
+                    r.partial_download = keep.then(|| partial.clone())
+                })
+                .await;
+            if paused {
+                tracing::info!(
+                    game_id,
+                    received = partial.received_bytes,
+                    "download paused"
+                );
+                library.clear_activity(game_id);
+            } else {
+                fail(app, game_id, Stage::Download, &game.title, e.to_string()).await;
+            }
+        }
+    }
+}
+
+/// Where a stopped download got to. A zip resumes from the start of its entry.
 async fn stopped_at(partial: &mut PartialDownload, last: Option<gameyfin_core::Progress>) {
     let Some(last) = last else {
         return;
@@ -374,17 +375,18 @@ async fn stopped_at(partial: &mut PartialDownload, last: Option<gameyfin_core::P
     };
 }
 
-async fn left_anything(partial: &PartialDownload) -> bool {
-    let exists = |path: &Path| tokio::fs::try_exists(path.to_path_buf());
-    exists(&partial.destination).await.unwrap_or(false)
-        || match &partial.unpack_into {
-            Some(dir) => exists(dir).await.unwrap_or(false),
-            None => false,
-        }
+async fn forget_partial(library: &LibraryState, game_id: i64) {
+    library
+        .update_record(game_id, |r| r.partial_download = None)
+        .await;
 }
 
-/// Deletes what a stopped download left: the partial file, its checkpoint and anything
-/// unpacked, then the game's download folder if that leaves it empty.
+fn left_anything(partial: &PartialDownload) -> bool {
+    let mut paths = std::iter::once(&partial.destination).chain(&partial.unpack_into);
+    paths.any(|path| path.exists())
+}
+
+/// Deletes what a stopped download left, and the game's download folder if empty.
 async fn discard_partial(partial: &PartialDownload) {
     let _ = tokio::fs::remove_file(&partial.destination).await;
     let _ = gameyfin_core::Checkpoint::clear(&partial.destination).await;
@@ -407,7 +409,7 @@ pub async fn fail(app: &AppHandle, game_id: i64, stage: Stage, title: &str, mess
     app.state::<AppState>()
         .library()
         .fail(game_id, stage, message.clone());
-    crate::notify::failed(app, game_id, stage.label(), title, &message).await;
+    crate::notify::failed(app, game_id, stage, title, &message).await;
 }
 
 /// Stops a download, keeping what arrived so it can resume.
@@ -424,8 +426,7 @@ pub async fn pause_download(
     Ok(())
 }
 
-/// Stops a download and deletes what it left. A paused one has nothing running, so its
-/// files go straight away.
+/// Stops a download and deletes what it left. A paused one goes straight away.
 #[tauri::command]
 pub async fn cancel_download(
     app: AppHandle,
@@ -435,13 +436,13 @@ pub async fn cancel_download(
     if let Some(cancel) = state.downloads.get(game_id) {
         cancel.cancel();
     } else if let Some(partial) = state.library().record(game_id).partial_download {
-        let claim = claim(&state, game_id, "Cancelling the download")?;
+        let _claim = claim(
+            &state,
+            game_id,
+            Activity::preparing("Cancelling the download"),
+        )?;
         discard_partial(&partial).await;
-        state
-            .library()
-            .update_record(game_id, |r| r.partial_download = None)
-            .await;
-        drop(claim);
+        forget_partial(&state.library(), game_id).await;
         state.library().clear_activity(game_id);
     }
     notify(&app);
@@ -456,10 +457,7 @@ pub async fn extract_download(
 ) -> CommandResult<()> {
     let state = app.state::<AppState>();
     let library = state.library().clone();
-    let archive = library
-        .record(game_id)
-        .existing_archive()
-        .ok_or_else(|| CommandError::msg("This game has not been downloaded yet."))?;
+    let archive = super::downloaded(&library.record(game_id))?;
     let staging = archive
         .parent()
         .ok_or_else(|| CommandError::msg("The download has no folder."))?
@@ -528,8 +526,7 @@ pub async fn extract_download(
     Ok(())
 }
 
-/// Records unpacked files, then installs them when that is switched on. Shared by the extract
-/// step and a download that unpacked as it arrived.
+/// Records unpacked files, then installs them when that is switched on.
 async fn record_extracted(
     app: &AppHandle,
     game_id: i64,
@@ -610,11 +607,8 @@ fn auto_setup(plan: &gameyfin_core::setups::SetupPlan) -> AutoSetup {
 
 async fn is_archive(path: &Path) -> bool {
     let path = path.to_path_buf();
-    tokio::task::spawn_blocking(move || {
-        gameyfin_core::classify(&path).is_ok_and(|payload| payload.is_archive())
-    })
-    .await
-    .unwrap_or(false)
+    off_thread(move || gameyfin_core::classify(&path).is_ok_and(|payload| payload.is_archive()))
+        .await
 }
 
 /// Adopts games restored from a backup or copied from another machine, in every games folder.
@@ -640,8 +634,7 @@ pub async fn rescan_library(app: AppHandle, state: State<'_, AppState>) -> Comma
     Ok(found)
 }
 
-/// Finds what to launch in the games a rescan attached, off the caller: a new games folder can
-/// hold many, and each is a walk of its files.
+/// Finds what to launch in rescanned games, in the background as folders can hold many.
 pub(crate) fn adopt_in_background(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         let state = app.state::<AppState>();
@@ -657,22 +650,16 @@ pub async fn delete_staging(
     state: State<'_, AppState>,
     game_id: i64,
 ) -> CommandResult<()> {
-    let _claim = claim(&state, game_id, "Deleting the unpacked files")?;
-    if let Some(dir) = state.library().record(game_id).existing_staging() {
-        remove_tree(&dir).await?;
-        if let Some(parent) = dir.parent() {
-            if super::dir_is_empty(parent).await {
-                let _ = tokio::fs::remove_dir(parent).await;
-            }
-        }
+    let _claim = claim(
+        &state,
+        game_id,
+        Activity::preparing("Deleting the unpacked files"),
+    )?;
+    let staging = state.library().record(game_id).existing_staging();
+    if let Some(dir) = &staging {
+        remove_tree(dir).await?;
     }
-    state
-        .library()
-        .update_record(game_id, |r| {
-            r.extracted_dir = None;
-            r.staging_setups.clear();
-        })
-        .await;
+    super::forget_staging(&state, game_id, staging.as_deref()).await;
     notify(&app);
     Ok(())
 }
@@ -686,7 +673,11 @@ pub async fn delete_download(
     expected_folder: Option<String>,
 ) -> CommandResult<()> {
     let _account = state.account.read().await;
-    let claim = claim(&state, game_id, "Deleting the download")?;
+    let claim = claim(
+        &state,
+        game_id,
+        Activity::preparing("Deleting the download"),
+    )?;
     let record = state.library().record(game_id);
     let mut targets = download_targets(
         &record,
@@ -711,13 +702,6 @@ pub async fn delete_download(
     Ok(())
 }
 
-fn claim(state: &AppState, game_id: i64, what: &str) -> CommandResult<crate::library_state::Claim> {
-    state
-        .library()
-        .claim(game_id, Activity::preparing(what))
-        .ok_or_else(|| CommandError::msg("Wait for what this game is doing to finish."))
-}
-
 async fn remove_tree(dir: &Path) -> CommandResult<()> {
     tracing::info!(?dir, "deleting");
     tokio::fs::remove_dir_all(dir)
@@ -730,21 +714,9 @@ fn download_targets(
     record: &crate::library_state::GameRecord,
     derived: Option<PathBuf>,
 ) -> Vec<PathBuf> {
-    let parent = |p: &PathBuf| p.parent().map(Path::to_path_buf);
     let mut targets: Vec<PathBuf> = Vec::new();
-    for candidate in [
-        record.archive_path.as_ref().and_then(parent),
-        record.extracted_dir.as_ref().and_then(parent),
-        record.extracted_dir.clone(),
-        record
-            .partial_download
-            .as_ref()
-            .and_then(|p| parent(&p.destination)),
-        derived,
-    ]
-    .into_iter()
-    .flatten()
-    {
+    let recorded = record.download_dirs().chain(record.extracted_dir.clone());
+    for candidate in recorded.chain(derived) {
         if !targets.iter().any(|t| candidate.starts_with(t)) {
             targets.retain(|t| !t.starts_with(&candidate));
             targets.push(candidate);
@@ -856,21 +828,14 @@ pub async fn open_game_folder(
     folder: Option<LibraryFolder>,
 ) -> CommandResult<()> {
     let record = state.library().record(game_id);
-    let parent = |p: &PathBuf| p.parent().map(Path::to_path_buf);
-    let downloads: Vec<PathBuf> = [
-        record.extracted_dir.as_ref().and_then(parent),
-        record.archive_path.as_ref().and_then(parent),
-        super::downloads_dir_for(&state, game_id).await.ok(),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    let installed: Vec<PathBuf> = record.install_dir.into_iter().collect();
-    let candidates: Vec<PathBuf> = match folder {
-        Some(LibraryFolder::Downloads) => downloads,
-        Some(LibraryFolder::Installations) => installed,
-        None => installed.into_iter().chain(downloads).collect(),
-    };
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if folder != Some(LibraryFolder::Downloads) {
+        candidates.extend(record.install_dir.clone());
+    }
+    if folder != Some(LibraryFolder::Installations) {
+        candidates.extend(record.download_dirs());
+        candidates.extend(super::downloads_dir_for(&state, game_id).await.ok());
+    }
 
     // The portal silently ignores a missing path, so fall back to the library folder.
     let dir = match candidates.into_iter().find(|p| p.is_dir()) {
@@ -878,9 +843,7 @@ pub async fn open_game_folder(
         None => {
             let layout = super::layout_for(&state, game_id)?;
             let root = folder.unwrap_or(LibraryFolder::Downloads).dir(&layout);
-            tokio::fs::create_dir_all(&root)
-                .await
-                .context(format!("could not create {}", root.display()))?;
+            super::create_folder(&root).await?;
             root
         }
     };
@@ -896,14 +859,9 @@ pub async fn open_library_folder(
     folder: LibraryFolder,
     root: Option<String>,
 ) -> CommandResult<()> {
-    let root = state
-        .settings()
-        .require_root(root)
-        .map_err(CommandError::Message)?;
+    let root = state.settings().require_root(root)?;
     let dir = folder.dir(&gameyfin_core::InstallLayout::new(&root));
-    tokio::fs::create_dir_all(&dir)
-        .await
-        .context(format!("could not create {}", dir.display()))?;
+    super::create_folder(&dir).await?;
     crate::open::folder(&app, &dir)
 }
 
@@ -1002,11 +960,7 @@ pub struct GameOptions {
 #[tauri::command]
 pub async fn game_options(state: State<'_, AppState>, game_id: i64) -> CommandResult<GameOptions> {
     let record = state.library().record(game_id);
-    let config_dir = state.config_dir();
-    let proton_builds = blocking("could not list Proton builds", move || {
-        Ok::<_, std::convert::Infallible>(gameyfin_core::proton::installed(&config_dir))
-    })
-    .await?;
+    let proton_builds = crate::proton::installed(&state).await;
     // The build this game would run, since each ships its own set of fixes.
     let build = gameyfin_core::proton::pick(&proton_builds, record.proton_build.as_deref());
     let proton = build.as_ref().map(|build| build.path.clone());
@@ -1048,8 +1002,7 @@ pub async fn game_options(state: State<'_, AppState>, game_id: i64) -> CommandRe
     })
 }
 
-/// `executable` must be a file inside the game's install folder, given either relative to
-/// it or as the absolute path a file dialog returns.
+/// `executable` must be inside the install folder, given relative or absolute.
 #[tauri::command]
 pub async fn set_game_executable(
     app: AppHandle,
@@ -1074,8 +1027,7 @@ pub async fn set_game_executable(
     Ok(())
 }
 
-/// The path to store for a chosen file. A picker hands back an absolute path, of which only
-/// the part inside the game's folder is worth keeping: the folder can move.
+/// The path to store for a chosen file, relative since the folder can move.
 fn relative_choice(dir: &Path, chosen: &str) -> CommandResult<String> {
     let path = Path::new(chosen);
     if !path.is_absolute() {
@@ -1090,8 +1042,7 @@ fn relative_choice(dir: &Path, chosen: &str) -> CommandResult<String> {
     crate::library_state::relative_to(&resolved, &root).ok_or_else(outside)
 }
 
-/// Everything launchable in the game's folder, best first, the user's choice pinned on top. A
-/// choice no longer there is left out, which tells the picker to say so.
+/// Everything launchable, best first, the user's choice on top while it exists.
 #[tauri::command]
 pub async fn list_executables(
     state: State<'_, AppState>,
@@ -1103,8 +1054,7 @@ pub async fn list_executables(
     };
     let scan_dir = dir.clone();
     let title = state.title(game_id).await;
-    // Every candidate, not just the one detection would launch unattended: a picker that
-    // offers a single file is a picker that cannot change anything.
+    // Every candidate: a picker offering one file cannot change anything.
     let paths = blocking("could not scan for executables", move || {
         gameyfin_core::executable::candidates(&scan_dir, &title)
     })

@@ -3,32 +3,21 @@ import { useState } from "react";
 import { Alert } from "@/components/Alert";
 import { Button, Radio } from "@/components/ui";
 import { backend } from "@/lib/backend";
-import { formatBytes, formatRelative } from "@/lib/format";
+import { formatBytes, formatRelative, plural } from "@/lib/format";
 import { keys, useInvalidate } from "@/lib/queries";
-import { platformLabel } from "@/lib/saveState";
+import { offeredFrom } from "@/lib/saveState";
 import { useAction } from "@/lib/useAction";
-import { useTauriEvent } from "@/lib/useTauriEvent";
+import { usePromptQueue } from "@/lib/usePromptQueue";
 import type { SavePullOffer } from "@/bindings/SavePullOffer";
 import { Modal, ModalFooter, ModalHeader } from "./Modal";
 
-/**
- * Asks, on a game's first start on this PC, which stored save to play with. Only asked when this
- * PC has save files that differ from the stored one. The dialog starts the game itself.
- */
+/** Asks which stored save to play with on a game's first start here, then starts the game. */
 export function SavePullPrompt() {
   const invalidate = useInvalidate();
   const action = useAction();
-  // Queued: two launches in a row would otherwise leave the first game waiting forever.
-  const [queue, setQueue] = useState<SavePullOffer[]>([]);
+  const { prompt: offer, next: nextOffer } = usePromptQueue<SavePullOffer>("save-pull-offer");
   // Null until the user picks, so the newest version that restores here is the default.
   const [picked, setPicked] = useState<string | null>(null);
-  const offer = queue[0];
-
-  useTauriEvent<SavePullOffer>("save-pull-offer", (next) => {
-    setQueue((current) =>
-      current.some((o) => o.gameId === next.gameId) ? current : [...current, next],
-    );
-  });
 
   if (!offer) return null;
 
@@ -37,22 +26,21 @@ export function SavePullPrompt() {
 
   function next() {
     setPicked(null);
-    setQueue((current) => current.slice(1));
+    nextOffer();
   }
 
   function dismiss() {
     if (!action.busy) next();
   }
 
-  async function answer(saveId: string | null) {
-    const answered = await action.run(async () => {
-      await backend.answerSavePullOffer(offer.gameId, saveId);
+  function answer({ gameId }: SavePullOffer, saveId: string | null) {
+    void action.run(async () => {
+      await backend.answerSavePullOffer(gameId, saveId);
       await invalidate(keys.saveOverviewAll);
       // The launch stopped to ask, so it has to be started again either way.
-      await backend.launch(offer.gameId);
-      return true;
+      await backend.launch(gameId);
+      next();
     });
-    if (answered) next();
   }
 
   return (
@@ -91,9 +79,7 @@ export function SavePullPrompt() {
                 {version.deviceName ? ` from ${version.deviceName}` : ""}
               </span>
               <span className="shrink-0 text-foreground/45">
-                {restorable
-                  ? platformLabel(version.platform)
-                  : `${platformLabel(version.platform) || version.platform}, does not restore here`}
+                {offeredFrom({ version, restorable })}
               </span>
               <span className="shrink-0 text-foreground/45">{formatBytes(version.sizeBytes)}</span>
             </label>
@@ -111,13 +97,13 @@ export function SavePullPrompt() {
         <Button variant="ghost" disabled={action.busy} onClick={dismiss}>
           Not now
         </Button>
-        <Button disabled={action.busy} onClick={() => void answer(null)}>
+        <Button disabled={action.busy} onClick={() => answer(offer, null)}>
           {offer.localSaves ? "Keep mine and play" : "Play without a save"}
         </Button>
         <Button
           variant="primary"
           disabled={action.busy || chosen === null}
-          onClick={() => void answer(chosen)}
+          onClick={() => answer(offer, chosen)}
         >
           {action.busy ? "Working…" : "Restore and play"}
         </Button>
@@ -129,7 +115,6 @@ export function SavePullPrompt() {
 /** What this PC has, sized so a fresh default save stands out beside the stored ones. */
 function localSummary(offer: SavePullOffer): string {
   if (offer.localFiles === 0 && offer.localRegistry) return "Kept in the Windows registry";
-  const files = `${offer.localFiles} ${offer.localFiles === 1 ? "file" : "files"}`;
   const changed = offer.localAt ? `, last changed ${formatRelative(offer.localAt)}` : "";
-  return `${files}, ${formatBytes(offer.localBytes)}${changed}`;
+  return `${plural(offer.localFiles, "file")}, ${formatBytes(offer.localBytes)}${changed}`;
 }

@@ -1,18 +1,17 @@
-//! DXVK and vkd3d-proton, downloaded once and copied into each prefix since Wine ships
-//! neither. The two go together: vkd3d-proton has no DXGI of its own and uses DXVK's.
+//! DXVK and vkd3d-proton, copied into each prefix. vkd3d-proton needs DXVK's DXGI.
 
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, CoreResult};
+use crate::github;
 use crate::vulkan::GraphicsTier;
 
 /// Marker recording what is installed, so versions can be shown without unpacking.
 const MARKER: &str = ".gameyfin-graphics.json";
 
-/// The last DXVK release for hardware below Vulkan 1.3. Upstream never stabilised a
-/// successor on that branch, so it is named rather than discovered.
+/// The last DXVK for hardware below Vulkan 1.3. That branch never got a stable successor.
 const LEGACY_DXVK: &str = "1.10.3";
 
 /// GitHub page size. Both projects release often enough that this reaches well back.
@@ -52,8 +51,7 @@ impl Component {
         }
     }
 
-    /// The asset published for a version. Matched exactly, so DXVK's `dxvk-native-*`
-    /// builds, which are Linux binaries and useless inside a prefix, never match.
+    /// The asset for a version. Exact, so the Linux `dxvk-native-*` builds never match.
     fn asset_for(self, version: &str) -> String {
         match self {
             Component::Dxvk => format!("dxvk-{version}.tar.gz"),
@@ -85,8 +83,7 @@ pub struct ComponentRelease {
     pub asset: String,
     pub url: String,
     pub size_bytes: u64,
-    /// From GitHub's own asset digest. `None` when it is absent, which is reported
-    /// rather than silently accepted.
+    /// From GitHub's asset digest. `None` when absent, which is reported.
     pub sha256: Option<String>,
 }
 
@@ -123,10 +120,8 @@ impl InstalledGraphics {
 
     /// The version strings a prefix records, so an upgrade re-prepares it.
     pub fn versions(&self) -> (Option<String>, Option<String>) {
-        (
-            self.dxvk.as_ref().map(|c| c.version.clone()),
-            self.vkd3d.as_ref().map(|c| c.version.clone()),
-        )
+        let version = |c: &Option<InstalledComponent>| c.as_ref().map(|c| c.version.clone());
+        (version(&self.dxvk), version(&self.vkd3d))
     }
 }
 
@@ -134,8 +129,7 @@ pub fn graphics_root(config_dir: &Path) -> PathBuf {
     config_dir.join("graphics")
 }
 
-/// What is installed, trusting the marker only as far as the files it names: a
-/// half-extracted component reports as absent rather than failing when a game starts.
+/// What is installed. The marker counts only if its files exist.
 pub fn installed(config_dir: &Path) -> InstalledGraphics {
     let path = graphics_root(config_dir).join(MARKER);
     let Ok(text) = std::fs::read_to_string(path) else {
@@ -163,68 +157,31 @@ pub async fn releases(
     http: &reqwest::Client,
     component: Component,
 ) -> CoreResult<Vec<ComponentRelease>> {
-    // GitHub answers 403 without a user agent, which reads as a permissions problem.
-    let feed: Vec<serde_json::Value> = http
-        .get(format!("{}?per_page={FEED_PAGE}", component.releases_api()))
-        .header(reqwest::header::USER_AGENT, "Gameyfin-App")
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
-
-    Ok(feed
-        .into_iter()
-        .filter_map(|entry| release_from(component, &entry))
-        .collect())
+    let feed = github::releases(http, component.releases_api(), FEED_PAGE).await?;
+    let releases = feed
+        .iter()
+        .filter_map(|entry| release_from(component, entry));
+    Ok(releases.collect())
 }
 
 /// One release entry from the feed, if it publishes the asset we want.
-fn release_from(component: Component, entry: &serde_json::Value) -> Option<ComponentRelease> {
-    if entry.get("prerelease").and_then(serde_json::Value::as_bool) == Some(true) {
-        return None;
-    }
-
-    let tag = entry.get("tag_name").and_then(serde_json::Value::as_str)?;
-    let version = tag.trim_start_matches('v').to_string();
-    let wanted = component.asset_for(&version);
-
-    let asset = entry
-        .get("assets")?
-        .as_array()?
-        .iter()
-        .find(|a| a.get("name").and_then(serde_json::Value::as_str) == Some(wanted.as_str()))?;
-
-    Some(ComponentRelease {
+fn release_from(component: Component, entry: &github::Release) -> Option<ComponentRelease> {
+    let version = entry.tag_name.trim_start_matches('v').to_string();
+    let asset = entry.asset(&component.asset_for(&version))?;
+    (!entry.prerelease).then(|| ComponentRelease {
         component,
         version,
-        url: asset
-            .get("browser_download_url")
-            .and_then(serde_json::Value::as_str)?
-            .to_string(),
-        size_bytes: asset
-            .get("size")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0),
-        sha256: asset
-            .get("digest")
-            .and_then(serde_json::Value::as_str)
-            .and_then(|d| d.strip_prefix("sha256:"))
-            .map(str::to_string),
-        asset: wanted,
+        asset: asset.name.clone(),
+        url: asset.url.clone(),
+        size_bytes: asset.size,
+        sha256: asset.sha256(),
     })
 }
 
-/// The newest DXVK a driver can run. Upstream's floors: 3.x needs Vulkan 1.4, 2.x needs
-/// 1.3, below that the 1.10 branch.
+/// The newest DXVK a driver can run: 3.x needs Vulkan 1.4, 2.x 1.3, below that 1.10.
 pub fn pick_dxvk(available: &[String], tier: GraphicsTier) -> Option<String> {
     let newest = |series: &str| available.iter().find(|v| v.starts_with(series)).cloned();
-    let legacy = || {
-        available
-            .iter()
-            .find(|v| v.as_str() == LEGACY_DXVK)
-            .cloned()
-    };
+    let legacy = || available.iter().find(|v| *v == LEGACY_DXVK).cloned();
 
     match tier {
         GraphicsTier::Current => newest("3.").or_else(|| newest("2.")).or_else(legacy),
@@ -234,12 +191,9 @@ pub fn pick_dxvk(available: &[String], tier: GraphicsTier) -> Option<String> {
     }
 }
 
-/// The vkd3d-proton version to use, which is simply the newest when the driver reaches
-/// Vulkan 1.3. Below that no build works and Direct3D 12 stays unavailable.
+/// The newest vkd3d-proton. Below Vulkan 1.3 no build works.
 pub fn pick_vkd3d(available: &[String], tier: GraphicsTier) -> Option<String> {
-    tier.supports_d3d12()
-        .then(|| available.first().cloned())
-        .flatten()
+    available.first().filter(|_| tier.supports_d3d12()).cloned()
 }
 
 /// Download and unpack one component, replacing any version already there.
@@ -252,52 +206,23 @@ pub async fn install<F>(
 where
     F: FnMut(crate::download::Progress) + Send,
 {
-    let root = graphics_root(config_dir);
-    let component_root = root.join(release.component.as_str());
-    std::fs::create_dir_all(&component_root)?;
-
-    let archive = root.join(&release.asset);
-    downloader
-        .download(&release.url, &archive, |r| r, on_progress)
-        .await?;
-
-    if let Some(expected) = &release.sha256 {
-        let actual = crate::checksum::file_hex::<sha2::Sha256>(&archive).await?;
-        if !actual.eq_ignore_ascii_case(expected) {
-            // A kept partial would be resumed onto by the next attempt.
-            let _ = std::fs::remove_file(&archive);
-            return Err(CoreError::Other(format!(
-                "the downloaded {} build did not match its checksum, so it was discarded",
-                release.component.label()
-            )));
-        }
-    } else {
-        tracing::warn!(
-            component = release.component.as_str(),
-            version = %release.version,
-            "this release publishes no checksum, so the download was not verified"
-        );
-    }
-
-    let staging = component_root.join(".unpacking");
-    let _ = std::fs::remove_dir_all(&staging);
-    std::fs::create_dir_all(&staging)?;
-
-    let unpack_from = archive.clone();
-    let unpack_to = staging.clone();
-    let payload = tokio::task::spawn_blocking(move || {
-        crate::extract::extract(&unpack_from, &unpack_to, |_| {})?;
-        find_payload(&unpack_to)
+    let component_root = graphics_root(config_dir).join(release.component.as_str());
+    let package = github::Package {
+        root: &component_root,
+        url: &release.url,
+        asset: &release.asset,
+        label: release.component.label(),
+        checksum: release.sha256.clone().map(github::Checksum::Sha256),
+    };
+    let unpack = |archive: &Path, into: &Path| {
+        crate::extract::extract(archive, into, |_| {})?;
+        find_payload(into)
             .ok_or_else(|| CoreError::Other("the archive held no x64 directory to install".into()))
-    })
-    .await
-    .map_err(|e| CoreError::Other(format!("unpacking did not finish: {e}")))??;
-
-    let destination = component_root.join(&release.version);
-    let _ = std::fs::remove_dir_all(&destination);
-    std::fs::rename(&payload, &destination)?;
-    let _ = std::fs::remove_dir_all(&staging);
-    let _ = std::fs::remove_file(&archive);
+    };
+    let place = |_: &Path| component_root.join(&release.version);
+    let root = package
+        .install(downloader, on_progress, unpack, place)
+        .await?;
 
     // Only this version is kept: the cache is tens of megabytes and nothing reads an old one.
     prune_other_versions(&component_root, &release.version);
@@ -305,23 +230,15 @@ where
     let record = InstalledComponent {
         component: release.component,
         version: release.version.clone(),
-        root: destination,
+        root,
     };
     write_marker(config_dir, &record)?;
     Ok(record)
 }
 
-/// The directory holding `x64`: DXVK nests it under `dxvk-<version>/` and vkd3d-proton puts
-/// it at the top, so this probes rather than assuming.
+/// The directory holding `x64`: DXVK nests it and vkd3d-proton puts it at the top.
 fn find_payload(root: &Path) -> Option<PathBuf> {
-    if root.join("x64").is_dir() {
-        return Some(root.to_path_buf());
-    }
-    std::fs::read_dir(root)
-        .ok()?
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .find(|path| path.join("x64").is_dir())
+    github::at_top_or_one_down(root, |dir| dir.join("x64").is_dir())
 }
 
 fn prune_other_versions(component_root: &Path, keep: &str) {
@@ -347,12 +264,10 @@ fn write_marker(config_dir: &Path, record: &InstalledComponent) -> CoreResult<()
     Ok(())
 }
 
-/// Copies the components' DLLs into a prefix. Copies, not symlinks: a link into the shared
-/// cache breaks when that cache is upgraded, which surfaces as a game that stops starting.
+/// Copies the DLLs into a prefix. A link would break when the shared cache is upgraded.
 pub fn install_into_prefix(prefix: &Path, graphics: &InstalledGraphics) -> CoreResult<Vec<String>> {
-    let root = crate::prefix::wine_root(prefix);
-    let system32 = root.join("drive_c").join("windows").join("system32");
-    let syswow64 = root.join("drive_c").join("windows").join("syswow64");
+    let windows = crate::prefix::drive_c(prefix).join("windows");
+    let (system32, syswow64) = (windows.join("system32"), windows.join("syswow64"));
 
     if !system32.is_dir() {
         return Err(CoreError::Other(format!(
@@ -390,8 +305,7 @@ pub fn install_into_prefix(prefix: &Path, graphics: &InstalledGraphics) -> CoreR
     Ok(installed_dlls)
 }
 
-/// The overrides a prefix needs, from its own marker, which is the authority on what
-/// actually went in.
+/// The overrides a prefix needs, from its own marker of what went in.
 pub fn overrides_for_prefix(state: &crate::prefix::PrefixState) -> crate::prefix::DllOverrides {
     let mut names: Vec<&str> = Vec::new();
     if state.dxvk.is_some() {
@@ -448,8 +362,7 @@ mod tests {
 
     #[test]
     fn a_driver_falls_back_when_its_own_series_is_missing_from_the_feed() {
-        // A feed page that has scrolled past the 2.x releases must not leave a 1.3 driver
-        // with nothing, and must never hand it a 3.x build it cannot run.
+        // With no 2.x on the page, a 1.3 driver still gets a build, and never a 3.x one.
         let available: Vec<String> = ["3.1", "1.10.3"].iter().map(|v| (*v).to_string()).collect();
         assert_eq!(
             pick_dxvk(&available, GraphicsTier::Vulkan13).as_deref(),
@@ -481,7 +394,7 @@ mod tests {
 
     #[test]
     fn a_release_entry_is_read_with_its_digest_and_leading_v_stripped() {
-        let entry: serde_json::Value = serde_json::from_str(
+        let entry: github::Release = serde_json::from_str(
             r#"{
                 "tag_name": "v3.1",
                 "assets": [
@@ -502,7 +415,7 @@ mod tests {
 
     #[test]
     fn a_prerelease_is_never_offered() {
-        let entry: serde_json::Value = serde_json::from_str(
+        let entry: github::Release = serde_json::from_str(
             r#"{"tag_name": "v3.2", "prerelease": true,
                 "assets": [{"name": "dxvk-3.2.tar.gz", "browser_download_url": "http://x"}]}"#,
         )
@@ -601,8 +514,7 @@ mod tests {
 
     #[test]
     fn a_proton_prefix_gets_its_dlls_under_pfx() {
-        // Proton builds the real prefix in `pfx`, so installing at the root would put the
-        // DLLs somewhere nothing loads them from.
+        // Proton's real prefix is `pfx`; nothing loads DLLs from the root.
         let dir = scratch("proton");
         let prefix = dir.join("compatdata");
         let system32 = prefix
@@ -659,8 +571,7 @@ mod tests {
 
     #[test]
     fn a_prefix_prepared_without_vkd3d_never_overrides_d3d12() {
-        // Pointing d3d12 at a native copy that was never installed would leave Direct3D 12
-        // worse off than Wine's own builtin.
+        // A native d3d12 that was never installed would be worse than Wine's builtin.
         let state = crate::prefix::PrefixState {
             dxvk: Some("3.1".to_string()),
             vkd3d: None,

@@ -1,5 +1,4 @@
-//! Resolving a game's umu id, which keys umu-launcher's per-title Proton fixes. A miss falls
-//! back to the generic id and never fails a launch.
+//! A game's umu id, which keys Proton fixes. A miss never fails a launch.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -29,12 +28,10 @@ pub const STORES: [&str; 11] = [
     "zoomplatform",
 ];
 
-/// How long a cached copy lasts. A day-stale workaround list beats blocking every launch
-/// on a network request.
+/// How long a cached copy lasts. A stale list beats a request before every launch.
 pub const CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 
-/// What umu reads as `GAMEID` and `STORE`. Protonfixes files a fix under its store's folder,
-/// so the id alone does not find it.
+/// umu's `GAMEID` and `STORE`. Fixes are filed by store, so the id alone finds none.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -53,8 +50,7 @@ impl Default for GameFix {
 }
 
 impl GameFix {
-    /// A fix typed by hand. The id becomes a Python module name in protonfixes, so only
-    /// plain characters pass.
+    /// A fix typed by hand. Plain characters only, since the id becomes a Python module name.
     pub fn checked(id: &str, store: &str) -> Result<Self, String> {
         let id = id.trim();
         let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
@@ -86,8 +82,7 @@ impl GameFix {
         self.id == DEFAULT_ID
     }
 
-    /// The protonfixes folder this pair is looked up in. Mirrors its `get_module_name`: a
-    /// numeric id is a Steam one, and no store means the `umu` folder.
+    /// The protonfixes folder for this pair, mirroring its `get_module_name`.
     fn folder(&self) -> &str {
         if self.id.chars().all(|c| c.is_ascii_digit()) {
             "steam"
@@ -139,8 +134,7 @@ impl Entry {
     }
 }
 
-/// The database, indexed for the two lookups that matter. A game has one row per store, so
-/// each key keeps every row, in the order the database lists them.
+/// The database, indexed two ways. A game has a row per store, all kept in order.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Database {
@@ -162,8 +156,7 @@ impl Database {
             if entry.umu_id.is_empty() {
                 continue;
             }
-            // The database has no Steam rows of its own: a Steam game is found through the
-            // AppID inside another store's id.
+            // A Steam game is found through the AppID inside another store's id.
             if let Some(app_id) = entry.steam_app_id() {
                 by_app_id.entry(app_id).or_default().push(index);
             }
@@ -210,9 +203,7 @@ impl Database {
         self.rows(self.by_title.get(&key))
     }
 
-    /// The fix to launch with, the generic one for a game with no entry. `has_fix` picks among
-    /// a game's stores, since a fix is often filed under only some; failing that, a shipped fix
-    /// under the bare Steam AppID, which needs no row; failing that, the first row.
+    /// The fix to launch with: a shipped one, then the bare Steam AppID, then the first row.
     pub fn resolve(
         &self,
         title: &str,
@@ -304,41 +295,23 @@ impl Database {
     }
 }
 
-/// Reduces a title to a form two spellings agree on: roman numerals become arabic, anything
-/// but letters and digits goes, and the rest is lowercased.
+/// A title in the form two spellings share: arabic numerals, letters and digits, lowercase.
 pub fn normalize(title: &str) -> String {
-    let words: Vec<String> = title
+    let words: String = title
         .split(|c: char| !c.is_alphanumeric())
-        .filter(|word| !word.is_empty())
         .map(|word| match roman_to_arabic(word) {
             Some(number) => number.to_string(),
             None => word.to_lowercase(),
         })
         .collect();
-
-    words
-        .concat()
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .collect()
+    words.chars().filter(char::is_ascii_alphanumeric).collect()
 }
 
-/// A whole word that is a roman numeral from I to X. Whole words only: a substring pass
-/// would make "Civilization" into "Civ1lization".
+/// A whole word that is a roman numeral from I to X, so "Civilization" is left alone.
 fn roman_to_arabic(word: &str) -> Option<u8> {
-    match word.to_ascii_uppercase().as_str() {
-        "I" => Some(1),
-        "II" => Some(2),
-        "III" => Some(3),
-        "IV" => Some(4),
-        "V" => Some(5),
-        "VI" => Some(6),
-        "VII" => Some(7),
-        "VIII" => Some(8),
-        "IX" => Some(9),
-        "X" => Some(10),
-        _ => None,
-    }
+    const NUMERALS: [&str; 10] = ["I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X"];
+    let at = NUMERALS.iter().position(|n| word.eq_ignore_ascii_case(n))?;
+    Some(at as u8 + 1)
 }
 
 pub fn cache_path(config_dir: &Path) -> PathBuf {
@@ -375,8 +348,7 @@ pub fn cache_age(config_dir: &Path) -> Option<std::time::Duration> {
 
 pub fn save_cache(config_dir: &Path, database: &Database) -> std::io::Result<()> {
     std::fs::create_dir_all(config_dir)?;
-    let json = serde_json::to_vec(database)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let json = serde_json::to_vec(database)?;
     std::fs::write(cache_path(config_dir), json)
 }
 
@@ -474,8 +446,7 @@ mod tests {
 
     #[test]
     fn the_steam_id_wins_over_the_title() {
-        // The id is exact; the title is a heuristic, and where they disagree the exact
-        // one has to win or the fixes applied are for the wrong game.
+        // The id is exact and the title a guess, so the id wins.
         let db = Database::new(vec![
             row("Celeste", "umu-by-title", "gog"),
             row("Something Else Entirely", "umu-504230", "egs"),
@@ -642,8 +613,7 @@ mod tests {
 
     #[test]
     fn rows_without_a_umu_id_are_not_indexed() {
-        // Matching one would set GAMEID to an empty string, which umu reads as no id at
-        // all but with a warning, and is strictly worse than the documented default.
+        // An empty GAMEID is worse than the default: umu warns and has no id.
         let db = Database::new(vec![row("Broken Row", "", "gog")]);
         assert!(db.by_title("Broken Row").is_empty());
         assert_eq!(id(&db, "Broken Row", Some(1)), DEFAULT_ID);
@@ -728,8 +698,7 @@ mod tests {
 
     #[tokio::test]
     async fn rows_with_unexpected_fields_still_load() {
-        // The database is someone else's, and it gains columns; an added field must not
-        // stop every fix from applying.
+        // The database is not ours and gains columns, which must not break it.
         let mut server = mockito::Server::new_async().await;
         let mock = server
             .mock("GET", "/umu_api.php")

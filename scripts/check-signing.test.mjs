@@ -18,8 +18,7 @@ describe("signingProblems", () => {
   });
 
   it("catches the empty secret that failed the release", () => {
-    // GitHub substitutes an empty string for a secret that does not exist, and Tauri
-    // reports that only as "Missing comment in secret key" after the whole build.
+    // GitHub passes a missing secret as an empty string, which Tauri reports only at the end.
     const problems = signingProblems({ privateKey: "", config: config(PUB) });
     expect(problems).toHaveLength(1);
     expect(problems[0]).toContain("TAURI_SIGNING_PRIVATE_KEY");

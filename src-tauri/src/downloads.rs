@@ -1,5 +1,4 @@
-//! Where downloaded files go. The `(id) Title` naming re-attaches an install to its game after
-//! local records are lost.
+//! Where downloads go. `(id) Title` re-attaches an install after records are lost.
 
 use std::path::PathBuf;
 

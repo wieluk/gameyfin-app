@@ -1,13 +1,15 @@
-//! Keeping the app up to date. What a package may do depends on who owns its files: Windows
-//! replaces itself, a Flatpak asks the host, deb and rpm only report a release.
+//! App updates: Windows replaces itself, a Flatpak asks the host, deb and rpm only tell.
 
-use std::sync::{Arc, Mutex};
+use std::process::Stdio;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
+use tokio::io::{AsyncRead, AsyncReadExt};
 
-use crate::error::{CommandError, CommandResult};
+use crate::error::{CommandError, CommandResult, Context};
 use crate::progress::Throttle;
+use crate::sandbox::{host_command, host_flatpak, info_value, printed};
 use crate::state::AppState;
 
 /// The release feed. A draft release is not published, so this only ever sees real ones.
@@ -146,10 +148,10 @@ pub fn current_version() -> &'static str {
 }
 
 /// How long one answer from GitHub stands in for another check.
-const CHECK_REUSE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+const CHECK_REUSE: Duration = Duration::from_secs(60 * 60);
 
 /// The last answer, behind an async lock so the startup check and the window share one request.
-static LAST_CHECK: tokio::sync::Mutex<Option<(std::time::Instant, UpdateStatus)>> =
+static LAST_CHECK: tokio::sync::Mutex<Option<(Instant, UpdateStatus)>> =
     tokio::sync::Mutex::const_new(None);
 
 /// [`check`], reusing a recent answer unless `force`. A failed check is never reused.
@@ -161,15 +163,15 @@ pub async fn check_cached(state: &AppState, force: bool) -> UpdateStatus {
         }
     }
     let status = check(state).await;
-    *last = Some((std::time::Instant::now(), status.clone()));
+    *last = Some((Instant::now(), status.clone()));
     status
 }
 
 /// Announces each release once, however long Gameyfin sits in the tray.
 pub async fn watch_for_updates(app: AppHandle) {
-    const CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(12 * 60 * 60);
+    const CHECK_EVERY: Duration = Duration::from_secs(12 * 60 * 60);
     // A start with the login often comes before the network does.
-    const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+    const RETRY_AFTER: Duration = Duration::from_secs(15 * 60);
     let state = app.state::<AppState>();
     let mut announced = None;
     loop {
@@ -198,6 +200,30 @@ fn unannounced(status: &UpdateStatus, announced: Option<&str>) -> Option<String>
         .filter(|version| status.available && announced != Some(version))
 }
 
+async fn latest_release(state: &AppState) -> Result<Release, String> {
+    let response = state
+        .http()
+        .get(LATEST_RELEASE_URL)
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .send()
+        .await
+        .map_err(|e| {
+            tracing::debug!("update check failed: {e}");
+            "could not reach GitHub to check for updates".to_string()
+        })?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "the release feed answered HTTP {}",
+            response.status()
+        ));
+    }
+    response
+        .json()
+        .await
+        .map_err(|e| format!("could not read the release feed: {e}"))
+}
+
 /// Never fails: offline and rate-limited are normal, so the reason travels in `error`.
 pub async fn check(state: &AppState) -> UpdateStatus {
     let channel = detect_channel();
@@ -212,43 +238,20 @@ pub async fn check(state: &AppState) -> UpdateStatus {
         error: None,
     };
 
-    // Nothing published can be newer than a build from the working tree, and telling a
-    // developer to update to the version they are editing is noise.
+    // A build from the working tree has nothing newer to update to.
     if channel == Channel::Development {
         return status;
     }
 
-    let request = state
-        .http()
-        .get(LATEST_RELEASE_URL)
-        // The GitHub API rejects a request without a User-Agent outright.
-        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
-        .header("X-GitHub-Api-Version", "2022-11-28");
-
-    let release: Release = match request.send().await {
-        Ok(response) if response.status().is_success() => match response.json().await {
-            Ok(release) => release,
-            Err(e) => {
-                status.error = Some(format!("could not read the release feed: {e}"));
-                return status;
-            }
-        },
-        Ok(response) => {
-            status.error = Some(format!(
-                "the release feed answered HTTP {}",
-                response.status()
-            ));
-            return status;
-        }
-        Err(e) => {
-            tracing::debug!("update check failed: {e}");
-            status.error = Some("could not reach GitHub to check for updates".to_string());
+    let release = match latest_release(state).await {
+        Ok(release) => release,
+        Err(reason) => {
+            status.error = Some(reason);
             return status;
         }
     };
 
-    // `releases/latest` excludes both already, but a pre-release offered as an update is
-    // a support burden, so the fields are checked rather than trusted.
+    // `releases/latest` excludes both already, but a wrong offer would be costly.
     if release.draft || release.prerelease {
         return status;
     }
@@ -283,32 +286,7 @@ pub async fn check(state: &AppState) -> UpdateStatus {
 const FLATPAK_REPO_FILE: &str =
     "https://wieluk.github.io/gameyfin-app/repo/gameyfin-app.flatpakrepo";
 
-/// Runs `flatpak` on the host, since it cannot run inside the sandbox. Returns trimmed stdout.
-async fn host_flatpak(args: &[&str]) -> CommandResult<String> {
-    let output = tokio::process::Command::new("flatpak-spawn")
-        .arg("--host")
-        .arg("flatpak")
-        .args(args)
-        .output()
-        .await
-        .map_err(|e| {
-            CommandError::Message(format!("could not ask the system to run flatpak: {e}"))
-        })?;
-
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(CommandError::Message(if stderr.is_empty() {
-            stdout
-        } else {
-            stderr
-        }));
-    }
-    Ok(stdout)
-}
-
-/// The URL of `origin` in `flatpak remotes --columns=name,url` output, if it is fetched over
-/// the network. Bundles and local builds get a remote with no URL or a `file://` one.
+/// The URL of `origin` in `flatpak remotes` output, if fetched over the network.
 fn network_remote_url<'a>(remotes: &'a str, origin: &str) -> Option<&'a str> {
     remotes
         .lines()
@@ -323,15 +301,6 @@ fn network_remote_url<'a>(remotes: &'a str, origin: &str) -> Option<&'a str> {
 
 pub fn flatpak_app_id() -> String {
     std::env::var("FLATPAK_ID").unwrap_or_else(|_| "org.gameyfin.gameyfin-app".into())
-}
-
-/// The build this process was started from, out of `/.flatpak-info`. An update installed while
-/// the app is open leaves it running the old one.
-fn running_commit(info: &str) -> Option<&str> {
-    info.lines()
-        .find_map(|line| line.strip_prefix("app-commit="))
-        .map(str::trim)
-        .filter(|commit| !commit.is_empty())
 }
 
 /// What an update run came to, from the builds running, installed before and installed after.
@@ -350,8 +319,8 @@ fn flatpak_outcome(
         });
     }
     // GitHub announces a release before the Flatpak repository has it, so say so honestly.
-    Err(CommandError::Message(
-        "The Flatpak repository has no newer build yet. Try again in a few minutes.".into(),
+    Err(CommandError::msg(
+        "The Flatpak repository has no newer build yet. Try again in a few minutes.",
     ))
 }
 
@@ -364,117 +333,61 @@ fn percent_in(line: &str) -> Option<u8> {
         .map(|percent| percent.min(100) as u8)
 }
 
-/// Follows a pipe to its end, emitting what flatpak reports and keeping the text, which is
-/// all there is to explain a failure with. Splits on `\r` too: a progress bar rewrites one line.
-fn follow_flatpak(
-    app: Option<AppHandle>,
-    pipe: impl tokio::io::AsyncRead + Unpin + Send + 'static,
-) -> (Arc<Mutex<String>>, tokio::task::JoinHandle<()>) {
-    let text = Arc::new(Mutex::new(String::new()));
-    let into = text.clone();
-    let task = tokio::spawn(async move {
-        use tokio::io::AsyncReadExt;
-        let mut pipe = pipe;
-        let mut buffer = Vec::new();
-        let mut chunk = [0u8; 1024];
-        let mut throttle = Throttle::new(200);
-        while let Ok(read) = pipe.read(&mut chunk).await {
-            if read == 0 {
-                break;
+/// Reads a pipe to its end, showing flatpak's progress. Splits on `\r` for the bars.
+async fn follow_flatpak(app: Option<&AppHandle>, pipe: Option<impl AsyncRead + Unpin>) -> String {
+    let mut text = String::new();
+    let Some(mut pipe) = pipe else { return text };
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 1024];
+    let mut throttle = Throttle::new(200);
+    while let Ok(read @ 1..) = pipe.read(&mut chunk).await {
+        buffer.extend_from_slice(&chunk[..read]);
+        while let Some(at) = buffer.iter().position(|b| matches!(b, b'\n' | b'\r')) {
+            let line = String::from_utf8_lossy(&buffer[..at]).trim().to_string();
+            buffer.drain(..=at);
+            if line.is_empty() {
+                continue;
             }
-            buffer.extend_from_slice(&chunk[..read]);
-            while let Some(at) = buffer.iter().position(|b| *b == b'\n' || *b == b'\r') {
-                let line = String::from_utf8_lossy(&buffer[..at]).trim().to_string();
-                buffer.drain(..=at);
-                if line.is_empty() {
-                    continue;
-                }
-                tracing::debug!("flatpak: {line}");
-                if let Ok(mut collected) = into.lock() {
-                    collected.push_str(&line);
-                    collected.push('\n');
-                }
-                let Some(app) = app.as_ref() else { continue };
-                if let Some(percent) = percent_in(&line) {
-                    // The last line before the pipe closes is dropped by the throttle, which
-                    // costs nothing: success replaces the bar and failure replaces the banner.
-                    if throttle.ready() {
-                        emit_progress(
-                            app,
-                            UpdateProgress {
-                                percent: Some(percent),
-                                ..UpdateProgress::step("Updating…")
-                            },
-                        );
-                    }
-                }
+            tracing::debug!("flatpak: {line}");
+            text.push_str(&line);
+            text.push('\n');
+            let (Some(app), percent @ Some(_)) = (app, percent_in(&line)) else {
+                continue;
+            };
+            if throttle.ready() {
+                let step = UpdateProgress::step("Updating…");
+                emit_progress(app, UpdateProgress { percent, ..step });
             }
         }
-    });
-    (text, task)
+    }
+    text.push_str(String::from_utf8_lossy(&buffer).trim());
+    text.trim().to_string()
 }
 
 /// Runs `flatpak update` on the host, following its output so the banner can move.
 async fn host_flatpak_update(app: &AppHandle, app_id: &str) -> CommandResult<()> {
-    let mut child = tokio::process::Command::new("flatpak-spawn")
-        .args([
-            "--host",
-            "flatpak",
-            "update",
-            "-y",
-            "--noninteractive",
-            app_id,
-        ])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
+    let mut child = host_command("flatpak")
+        .args(["update", "-y", "--noninteractive", app_id])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| {
-            CommandError::Message(format!("could not ask the system to run flatpak: {e}"))
-        })?;
-
-    let (out, out_task) = match child.stdout.take() {
-        Some(pipe) => {
-            let (text, task) = follow_flatpak(Some(app.clone()), pipe);
-            (text, Some(task))
-        }
-        None => (Arc::new(Mutex::new(String::new())), None),
-    };
-    let (err, err_task) = match child.stderr.take() {
-        Some(pipe) => {
-            let (text, task) = follow_flatpak(None, pipe);
-            (text, Some(task))
-        }
-        None => (Arc::new(Mutex::new(String::new())), None),
-    };
-
-    let status = child
-        .wait()
-        .await
-        .map_err(|e| CommandError::Message(format!("flatpak could not be run: {e}")))?;
-    for task in [out_task, err_task].into_iter().flatten() {
-        let _ = task.await;
-    }
-    if status.success() {
+        .context("could not ask the system to run flatpak")?;
+    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+    let (stdout, stderr, status) = tokio::join!(
+        follow_flatpak(Some(app), stdout),
+        follow_flatpak(None, stderr),
+        child.wait()
+    );
+    if status.context("flatpak could not be run")?.success() {
         return Ok(());
     }
-
-    let taken = |text: &Arc<Mutex<String>>| {
-        text.lock()
-            .map(|t| t.trim().to_string())
-            .unwrap_or_default()
-    };
-    let (stderr, stdout) = (taken(&err), taken(&out));
-    Err(CommandError::Message(if stderr.is_empty() {
-        stdout
-    } else {
-        stderr
-    }))
+    Err(printed(stderr, stdout))
 }
 
 async fn flatpak_update(app: &AppHandle) -> CommandResult<UpdateOutcome> {
     let app_id = flatpak_app_id();
     let fail = |step: &str, e: CommandError| {
-        CommandError::Message(format!(
+        CommandError::msg(format!(
             "{step}: {e}. Run `flatpak update {app_id}` yourself."
         ))
     };
@@ -492,7 +405,7 @@ async fn flatpak_update(app: &AppHandle) -> CommandResult<UpdateOutcome> {
         .map_err(|e| fail("could not list the Flatpak repositories", e))?;
     if network_remote_url(&remotes, &origin).is_none() {
         tracing::info!(%origin, "flatpak install tracks no online repository");
-        return Err(CommandError::Message(format!(
+        return Err(CommandError::msg(format!(
             "This Flatpak was installed from a file or a local build, so it has no repository \
              to update from. Add the repository and reinstall once: \
              flatpak remote-add --user --if-not-exists gameyfin-app {FLATPAK_REPO_FILE} && \
@@ -509,8 +422,10 @@ async fn flatpak_update(app: &AppHandle) -> CommandResult<UpdateOutcome> {
     emit_progress(app, UpdateProgress::step("Finishing…"));
     let after = host_flatpak(&["info", "--show-commit", &app_id]).await.ok();
 
-    let info = std::fs::read_to_string(crate::sandbox::INFO).unwrap_or_default();
-    flatpak_outcome(running_commit(&info), before.as_deref(), after.as_deref())
+    // The build this process started from, which an update leaves running.
+    let info = crate::sandbox::info();
+    let running = info_value(&info, "app-commit");
+    flatpak_outcome(running, before.as_deref(), after.as_deref())
 }
 
 #[tauri::command]
@@ -521,8 +436,7 @@ pub async fn update_status(
     Ok(check_cached(&state, force.unwrap_or(false)).await)
 }
 
-/// Install a waiting update where the format allows it. Returns a sentence for the user,
-/// since what happens next differs by format.
+/// Installs an update where the format allows. Returns what happens next, for the user.
 #[tauri::command]
 pub async fn install_update(app: tauri::AppHandle) -> CommandResult<UpdateOutcome> {
     // Windows' installer ends this process to replace it.
@@ -532,14 +446,13 @@ pub async fn install_update(app: tauri::AppHandle) -> CommandResult<UpdateOutcom
     match detect_channel() {
         Channel::Flatpak => flatpak_update(&app).await,
         Channel::SelfInstall => self_install(&app).await,
-        Channel::SystemPackage => Err(CommandError::Message(
+        Channel::SystemPackage => Err(CommandError::msg(
             "This copy of Gameyfin was installed by your system's package manager, so it \
              updates with the rest of your system. Update it there, or download the new \
-             package from the releases page."
-                .into(),
+             package from the releases page.",
         )),
-        Channel::Development => Err(CommandError::Message(
-            "This is a development build; there is nothing to update it to.".into(),
+        Channel::Development => Err(CommandError::msg(
+            "This is a development build; there is nothing to update it to.",
         )),
     }
 }
@@ -554,14 +467,13 @@ fn refuse_during_game() -> CommandResult<()> {
     Ok(())
 }
 
-/// Applies a signed update. Without a signing key at build time the plugin refuses
-/// everything, which is reported as such.
+/// Applies a signed update. Reports a build without a signing key, which cannot.
 async fn self_install(app: &AppHandle) -> CommandResult<UpdateOutcome> {
     use tauri_plugin_updater::UpdaterExt;
 
     emit_progress(app, UpdateProgress::step("Looking for the new version…"));
     let updater = app.updater().map_err(|e| {
-        CommandError::Message(format!(
+        CommandError::msg(format!(
             "the updater is not available in this build: {e}. \
              Download the new version from the releases page instead."
         ))
@@ -570,7 +482,7 @@ async fn self_install(app: &AppHandle) -> CommandResult<UpdateOutcome> {
     let update = updater
         .check()
         .await
-        .map_err(|e| CommandError::Message(format!("could not check for an update: {e}")))?;
+        .context("could not check for an update")?;
 
     let Some(update) = update else {
         return Ok(UpdateOutcome {
@@ -604,13 +516,12 @@ async fn self_install(app: &AppHandle) -> CommandResult<UpdateOutcome> {
             move || emit_progress(&installing, UpdateProgress::step("Installing…")),
         )
         .await
-        .map_err(|e| CommandError::Message(format!("the update could not be installed: {e}")))?;
+        .context("the update could not be installed")?;
 
     Ok(UpdateOutcome::installed())
 }
 
-/// Runs on the host. Waits for this sandbox to close first, or the new copy would hand itself
-/// to the old one through the single-instance name and exit.
+/// Runs on the host. Waits for this sandbox to close, or the new copy hands over to it.
 const FLATPAK_RELAUNCH: &str = r#"i=0
 while [ "$i" -lt 50 ] && flatpak ps --columns=application | grep -qx "$1"; do
   sleep 0.2
@@ -618,8 +529,7 @@ while [ "$i" -lt 50 ] && flatpak ps --columns=application | grep -qx "$1"; do
 done
 exec flatpak run "$1""#;
 
-/// Starts the updated copy and quits this one. Async so Tauri's restart runs the exit
-/// handlers that release the single-instance lock.
+/// Starts the updated copy. Async, so the exit handlers release the single-instance lock.
 #[tauri::command]
 pub async fn restart_app(app: tauri::AppHandle) -> CommandResult<()> {
     refuse_during_game()?;
@@ -628,20 +538,12 @@ pub async fn restart_app(app: tauri::AppHandle) -> CommandResult<()> {
     }
 
     // Restarting inside this sandbox would run the old deploy again.
-    std::process::Command::new("flatpak-spawn")
-        .args([
-            "--host",
-            "sh",
-            "-c",
-            FLATPAK_RELAUNCH,
-            "sh",
-            &flatpak_app_id(),
-        ])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+    host_command("sh")
+        .args(["-c", FLATPAK_RELAUNCH, "sh", &flatpak_app_id()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .spawn()
-        .map_err(|e| CommandError::Message(format!("could not start the new version: {e}")))?;
+        .context("could not start the new version")?;
     crate::tray::quit_now(&app);
     Ok(())
 }
@@ -744,9 +646,12 @@ mod tests {
     fn an_update_installed_behind_our_back_asks_for_a_restart() {
         let info = "[Application]\nname=org.gameyfin.gameyfin-app\n\n\
                     [Instance]\napp-commit=old\nruntime-commit=other\n";
-        let running = running_commit(info);
+        let running = info_value(info, "app-commit");
         assert_eq!(running, Some("old"));
-        assert_eq!(running_commit("[Instance]\nruntime-commit=other\n"), None);
+        assert_eq!(
+            info_value("[Instance]\nruntime-commit=other\n", "app-commit"),
+            None
+        );
 
         let restart = |before, after| {
             flatpak_outcome(running, before, after).is_ok_and(|outcome| outcome.restart_needed)
@@ -766,8 +671,7 @@ mod tests {
 
     #[test]
     fn a_debug_build_is_always_development() {
-        // `cargo run` must never offer to replace itself. Guarded, since `--release` tests have no
-        // debug assertions.
+        // `cargo run` must never replace itself. `--release` has no debug assertions.
         if cfg!(debug_assertions) {
             assert_eq!(detect_channel(), Channel::Development);
         } else {

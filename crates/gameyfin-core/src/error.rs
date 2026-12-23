@@ -14,16 +14,14 @@ pub enum CoreError {
         available: u64,
     },
 
-    /// The server ignored a range request. Expected on Gameyfin 2.4, which has no `Range`
-    /// support, so the caller starts fresh.
+    /// The server ignored a range request, as Gameyfin 2.4 does, so the caller starts fresh.
     #[error("server ignored the range request and restarted the transfer")]
     RangeNotHonoured,
 
     #[error("download finished at {actual} bytes but {expected} were expected")]
     SizeMismatch { expected: u64, actual: u64 },
 
-    /// The caller asked for the transfer to stop. Not a failure, and the partial file and
-    /// checkpoint are left for the caller to keep or discard.
+    /// Stopped by the caller, not a failure. The partial file and checkpoint are left to it.
     #[error("cancelled")]
     Cancelled,
 
@@ -41,8 +39,7 @@ pub enum CoreError {
     #[error("{0}")]
     CannotStream(String),
 
-    /// Windows requires administrator rights. A variant, not a message, so the caller can ask
-    /// the user and relaunch through the shell's consent dialog.
+    /// Windows wants administrator rights. A variant, so the caller can ask and relaunch.
     #[error("{program} will only run with administrator rights")]
     ElevationRequired { program: String },
 

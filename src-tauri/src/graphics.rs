@@ -1,5 +1,4 @@
-//! DXVK and vkd3d-proton for Gameyfin's Wine: without them Wine renders Direct3D over OpenGL
-//! and D3D12 games do not start. Proton brings its own.
+//! DXVK and vkd3d-proton for Gameyfin's Wine, which cannot run D3D12 without them.
 
 use gameyfin_core::graphics::{self, Component, ComponentRelease, InstalledGraphics};
 use gameyfin_core::vulkan::{GraphicsTier, VulkanSupport};
@@ -47,8 +46,7 @@ fn pick(
     releases.into_iter().find(|r| r.version == wanted)
 }
 
-/// Downloads what the driver supports and is missing, so an ordinary launch makes no request.
-/// The caller holds the runtime lock.
+/// Downloads what the driver supports and is missing. The caller holds the runtime lock.
 pub async fn ensure_installed(
     app: &AppHandle,
     state: &AppState,

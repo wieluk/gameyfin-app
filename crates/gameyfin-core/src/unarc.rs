@@ -1,5 +1,4 @@
-//! Repairs FreeArc's `unarc.dll` as a repack installer unpacks it. Its search for the largest
-//! free memory block overflows once a 32-bit process can reserve 2 GB, then loops forever.
+//! Repairs FreeArc's `unarc.dll`, whose memory search loops forever once 2 GB can be reserved.
 
 use std::path::{Path, PathBuf};
 #[cfg(any(target_os = "linux", test))]
@@ -59,11 +58,10 @@ pub fn patch_file(path: &Path) -> std::io::Result<usize> {
     Ok(offsets.len())
 }
 
-/// Where Windows programs in a prefix keep temporary files, which is where Inno Setup unpacks
-/// the DLLs its script calls.
+/// Where a prefix keeps temporary files, and Inno Setup its script DLLs.
 #[cfg(any(target_os = "linux", test))]
 fn temp_roots(prefix: &Path) -> Vec<PathBuf> {
-    let drive_c = crate::prefix::wine_root(prefix).join("drive_c");
+    let drive_c = crate::prefix::drive_c(prefix);
     let mut roots = vec![drive_c.join("windows").join("temp")];
     if let Ok(users) = std::fs::read_dir(drive_c.join("users")) {
         for user in users.flatten() {
@@ -92,8 +90,7 @@ struct Scan {
 
 #[cfg(any(target_os = "linux", test))]
 impl Scan {
-    /// Check every DLL in the temp folders, calling `watch` on each new folder before reading it
-    /// so nothing written in between is missed.
+    /// Checks every DLL in the temp folders. `watch` comes first, so nothing in between is missed.
     fn run(&mut self, prefix: &Path, mut watch: impl FnMut(&Path)) {
         for root in temp_roots(prefix) {
             self.folder(&root, &mut watch);
@@ -117,13 +114,10 @@ impl Scan {
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            let is_dll = path
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("dll"));
             let Ok(meta) = entry.metadata() else {
                 continue;
             };
-            if !is_dll || !meta.is_file() {
+            if !meta.is_file() || !crate::executable::has_extension(&path, "dll") {
                 continue;
             }
             let stamp = (meta.len(), meta.modified().ok());
@@ -146,8 +140,7 @@ impl Scan {
     }
 }
 
-/// Patches `unarc.dll` between unpacking and loading, since Wine copies the code into memory on
-/// load. inotify reacts in time; the periodic rescan covers filesystems without it.
+/// Patches `unarc.dll` before Wine loads it. The rescan covers filesystems without inotify.
 pub async fn guard(prefix: PathBuf) {
     #[cfg(target_os = "linux")]
     {

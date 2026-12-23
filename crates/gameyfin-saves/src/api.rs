@@ -1,5 +1,4 @@
-//! Types for Ludusavi's `--api` JSON output; the per-game payload varies by command, so
-//! [`ApiOutput`] is generic over it.
+//! Types for Ludusavi's `--api` JSON. The per-game payload varies by command.
 
 use std::collections::BTreeMap;
 
@@ -46,8 +45,7 @@ pub struct ApiErrors {
 /// Per-game payload of `find --api`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct FoundGame {
-    /// Match quality `0.0..=1.0`; optional because certainty is decided by how the lookup
-    /// was made, not by this number.
+    /// Match quality `0.0..=1.0`. Certainty comes from how the lookup was made, not from this.
     #[serde(default)]
     pub score: Option<f64>,
 }
@@ -169,24 +167,18 @@ pub struct FileError {
 }
 
 impl<G> ApiOutput<G> {
-    /// Games Ludusavi did not recognise; the reliable signal since the exit code alone
-    /// cannot distinguish "unknown game" from any other failure.
+    /// Games Ludusavi did not recognise, which the exit code alone cannot tell.
     pub fn unknown_games(&self) -> &[String] {
-        match &self.errors {
-            Some(e) => &e.unknown_games,
-            None => &[],
-        }
+        self.errors.as_ref().map_or(&[], |e| &e.unknown_games)
     }
 }
 
 impl ScanGame {
     pub fn produced_data(&self) -> bool {
-        self.decision == Some(Decision::Processed)
-            && self.files.values().any(|f| !f.failed && !f.ignored)
+        self.decision == Some(Decision::Processed) && self.handled().next().is_some()
     }
 
-    /// Files a restore did not put anywhere real: failed ones, and ones left under `synthetic_root`
-    /// with no redirect back, which silently succeed inside a Flatpak.
+    /// Files a restore put nowhere real: failed, or left under `synthetic_root` in a Flatpak.
     pub fn misplaced<'a>(
         &'a self,
         synthetic_root: &'a str,
@@ -199,26 +191,19 @@ impl ScanGame {
             .map(|(path, file)| (path.as_str(), file))
     }
 
-    /// Whether a preview found live saves that differ from the backup at its path. After a
-    /// sync that path holds exactly what was synced; before one, every save there is new.
+    /// Whether a preview found saves that differ from the backup at its path.
     pub fn changed(&self) -> bool {
         let moved = |change| matches!(change, Some(Change::New | Change::Different));
-        self.files
-            .values()
-            .any(|file| !file.failed && !file.ignored && moved(file.change))
+        self.handled().any(|(_, file)| moved(file.change))
             || (!self.lost_its_files()
                 && self
                     .registry_kept()
                     .any(|(_, entry)| entry.changes().any(moved)))
     }
 
-    /// Whether a preview found saves here. Registry keys outlive an uninstall, so they do not
-    /// count for a game whose files are gone.
+    /// Whether a preview found saves. Registry keys outlive an uninstall, so not without files.
     pub fn present(&self) -> bool {
-        let files = self
-            .files
-            .values()
-            .any(|f| !f.failed && !f.ignored && f.change != Some(Change::Removed));
+        let files = self.live_files().next().is_some();
         self.decision == Some(Decision::Processed)
             && (files || (!self.lost_its_files() && self.registry_kept().next().is_some()))
     }
@@ -242,8 +227,7 @@ impl ScanGame {
             .map(|(key, entry)| (key.as_str(), entry))
     }
 
-    /// Files and registry keys Ludusavi could not handle, with its reason. It still writes the
-    /// rest, so a backup with any of these is only part of the save.
+    /// What Ludusavi could not handle and why. With any, the backup is only part of the save.
     pub fn failures(&self) -> impl Iterator<Item = (&str, &str)> {
         let files = self
             .files
@@ -273,26 +257,32 @@ impl ScanGame {
             && registry.iter().all(|r| !r.failed && r.changes().all(same))
     }
 
-    /// Paths of the files a restore wrote or a backup read, leaving out failed and ignored ones.
-    pub fn placed(&self) -> impl Iterator<Item = &str> {
+    /// Files Ludusavi neither ignored nor failed on.
+    fn handled(&self) -> impl Iterator<Item = (&str, &ScannedFile)> {
         self.files
             .iter()
             .filter(|(_, file)| !file.failed && !file.ignored)
-            .map(|(path, _)| path.as_str())
+            .map(|(path, file)| (path.as_str(), file))
+    }
+
+    /// Handled files that still exist: a preview also lists those gone since the last backup.
+    pub fn live_files(&self) -> impl Iterator<Item = (&str, &ScannedFile)> {
+        self.handled()
+            .filter(|(_, file)| file.change != Some(Change::Removed))
+    }
+
+    /// Paths of the files a restore wrote or a backup read, leaving out failed and ignored ones.
+    pub fn placed(&self) -> impl Iterator<Item = &str> {
+        self.handled().map(|(path, _)| path)
     }
 
     /// Total bytes of the files that were successfully handled.
     pub fn bytes(&self) -> u64 {
-        self.files
-            .values()
-            .filter(|f| !f.failed && !f.ignored)
-            .map(|f| f.bytes)
-            .sum()
+        self.handled().map(|(_, file)| file.bytes).sum()
     }
 }
 
-/// The folders a set of files sits in, without the ones nested inside another, so a restore
-/// can say where it put a save in a line rather than a file list.
+/// The folders a set of files sits in, without nested ones, to say where a save went.
 pub fn folders_of<'a>(paths: impl IntoIterator<Item = &'a str>) -> Vec<String> {
     let mut parents: Vec<&std::path::Path> = paths
         .into_iter()

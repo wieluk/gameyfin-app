@@ -6,9 +6,9 @@ import type { UpdateProgress } from "@/bindings/UpdateProgress";
 import { Icon } from "@/components/Icon";
 import { Button } from "@/components/ui";
 import { backend, isMockBackend, type UpdateStatus } from "@/lib/backend";
-import { messageOf } from "@/lib/errors";
 import { formatBytes } from "@/lib/format";
 import { useAppSettings } from "@/lib/queries";
+import { useAction } from "@/lib/useAction";
 import { useTauriEvent } from "@/lib/useTauriEvent";
 
 /** Read once and reused by the banner and by Settings. Asks GitHub only when checks are on. */
@@ -43,26 +43,18 @@ const UPDATE_KEY = ["update"];
 
 /** Installing and the restart that follows it, shared by the banner and Settings. */
 export function useInstallUpdate() {
-  const [busy, setBusy] = useState(false);
+  const action = useAction();
+  const { busy, error } = action;
   const [outcome, setOutcome] = useState<UpdateOutcome | null>(null);
-  const [error, setError] = useState<string | null>(null);
   const [progress, setProgress] = useState<UpdateProgress | null>(null);
 
   // Subscribed only while something is running, so a stale step cannot reappear later.
-  useTauriEvent<UpdateProgress>("update-progress", setProgress, busy);
+  useTauriEvent<UpdateProgress>("update-progress", setProgress, { enabled: busy });
 
-  async function run(action: () => Promise<void>) {
-    setBusy(true);
-    setError(null);
+  async function run(work: () => Promise<void>) {
     setProgress(null);
-    try {
-      await action();
-    } catch (e) {
-      setError(messageOf(e));
-    } finally {
-      setBusy(false);
-      setProgress(null);
-    }
+    await action.run(work);
+    setProgress(null);
   }
 
   return {
@@ -98,10 +90,7 @@ export function UpdateProgressBar({ progress }: { progress: UpdateProgress | nul
   );
 }
 
-/**
- * A strip saying a new version exists. Formats that own their files install it; ones a package
- * manager owns link to the release page instead of a button that would do nothing.
- */
+/** A strip saying a new version exists, with a link where a package manager owns the files. */
 export function UpdateBanner() {
   const update = useUpdate();
   /** The version waved away, so a later one still shows. */

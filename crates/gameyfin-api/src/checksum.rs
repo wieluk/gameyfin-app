@@ -6,7 +6,7 @@ use sha2::Digest;
 use tokio::io::AsyncReadExt;
 
 /// Streams the file through `D`, so a large archive is never held in memory.
-pub(crate) async fn file_hex<D: Digest>(path: &Path) -> std::io::Result<String> {
+pub async fn file_hex<D: Digest>(path: &Path) -> std::io::Result<String> {
     let mut file = tokio::fs::File::open(path).await?;
     let mut hasher = D::new();
     let mut buffer = vec![0u8; 256 * 1024];
@@ -37,8 +37,7 @@ mod tests {
         let file = dir.join("archive");
         std::fs::write(&file, b"ludusavi").unwrap();
 
-        // From `printf ludusavi | sha256sum`, so a bug in the hashing here cannot agree
-        // with itself and pass.
+        // From `printf ludusavi | sha256sum`, so our hashing is not checked against itself.
         let actual = file_hex::<Sha256>(&file).await.unwrap();
         assert_eq!(
             actual,

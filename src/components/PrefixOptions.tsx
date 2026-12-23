@@ -5,7 +5,7 @@ import { Alert } from "@/components/Alert";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { Button, Checkbox, TextInput } from "@/components/ui";
 import { backend } from "@/lib/backend";
-import { formatBytes } from "@/lib/format";
+import { formatBytes, plural } from "@/lib/format";
 import { isWindows } from "@/lib/platform";
 import { keys } from "@/lib/queries";
 import { useAction } from "@/lib/useAction";
@@ -118,7 +118,7 @@ export function PrefixOptions({ gameId, title }: { gameId: number; title: string
         <Button size="sm" onClick={() => open("explorer")}>
           Browse C:
         </Button>
-        <Button size="sm" variant="destructive" onClick={() => setConfirming(true)}>
+        <Button size="sm" variant="destructive" disabled={action.busy} onClick={() => setConfirming(true)}>
           Delete prefix
         </Button>
       </div>
@@ -161,11 +161,7 @@ export function PrefixOptions({ gameId, title }: { gameId: number; title: string
       />
       <div className="mt-1.5">
         <Button size="sm" disabled={action.busy || verbs.length === 0} onClick={() => void install()}>
-          {action.busy
-            ? "Installing, this can take minutes…"
-            : verbs.length === 1
-              ? "Install 1 component"
-              : `Install ${verbs.length} components`}
+          {action.busy ? "Installing, this can take minutes…" : `Install ${plural(verbs.length, "component")}`}
         </Button>
       </div>
       {result && <p className="mt-1 text-[0.6875rem] text-foreground/70">{result}</p>}

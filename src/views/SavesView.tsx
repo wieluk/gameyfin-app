@@ -1,38 +1,35 @@
 import { useCallback, useMemo, useState } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import { Alert } from "@/components/Alert";
 import { Empty } from "@/components/Empty";
-import { GameListHeader, GameRow, ListFilters, RowText, type Tone } from "@/components/GameList";
-import { Modal, ModalFooter, ModalHeader } from "@/components/Modal";
+import { ConfirmDialog } from "@/components/ConfirmDialog";
+import { GameListHeader, ListFilters } from "@/components/GameList";
 import { SaveConflictDialog } from "@/components/SaveConflictDialog";
 import { SaveMatchDialog } from "@/components/SaveMatchDialog";
 import { SavePathDialog, loadSavePaths } from "@/components/SavePathDialog";
 import { usePreloaded } from "@/lib/usePreloaded";
-import { SaveVersionList } from "@/components/SaveVersionList";
+import { SaveRow } from "@/components/SaveRow";
 import { ScanThisPcDialog } from "@/components/ScanThisPcDialog";
 import { OverflowMenu } from "@/components/OverflowMenu";
 import { Button, Select } from "@/components/ui";
 import { backend } from "@/lib/backend";
 import { messageOf } from "@/lib/errors";
-import { formatBytes, formatRelative } from "@/lib/format";
+import { plural } from "@/lib/format";
 import {
   attentionSummary,
   saveFilter,
   type SaveFilter,
   backsUp,
   byAttention,
-  describe,
-  isRestoreReport,
-  isSaveState,
-  outcomeOf,
-  platformLabel,
-  restoredOutcome,
+  outcomeFor,
+  type Outcome,
 } from "@/lib/saveState";
 import { keys, useAppSettings, useEntries, useInvalidate } from "@/lib/queries";
 import { readStored, writeStored } from "@/lib/storage";
 import { useAction } from "@/lib/useAction";
 import { useTauriEvent } from "@/lib/useTauriEvent";
-import type { ConflictChoice, SaveSyncState } from "@/types";
+import type { ConflictChoice } from "@/types";
+import type { SaveLocations } from "@/bindings/SaveLocations";
 import type { SaveOverviewRow } from "@/bindings/SaveOverviewRow";
 import type { SaveScope } from "@/bindings/SaveScope";
 
@@ -104,7 +101,7 @@ export function SavesView() {
   const paths = usePreloaded(loadSavePaths);
   // One at a time: two open version lists is two listings for no reason.
   const [expanded, setExpanded] = useState<number | null>(null);
-  const [folderError, setFolderError] = useState<string | null>(null);
+  const folder = useAction();
   const [scanning, setScanning] = useState(false);
   const [confirmDeleteAll, setConfirmDeleteAll] = useState(false);
   const [confirmBackupAll, setConfirmBackupAll] = useState(false);
@@ -114,45 +111,38 @@ export function SavesView() {
   );
   const [notice, setNotice] = useState<string | null>(null);
   const deleteAll = useAction();
-  const queryClient = useQueryClient();
 
   async function deleteAllSaves() {
     const count = await deleteAll.run(() => backend.deleteAllSaves());
     if (count === undefined) return;
     setConfirmDeleteAll(false);
-    setNotice(count === 1 ? "Deleted 1 save." : `Deleted ${count} saves.`);
-    await queryClient.invalidateQueries({ queryKey: ["save-versions"] });
-    await queryClient.invalidateQueries({ queryKey: keys.saveOverviewAll });
+    setNotice(`Deleted ${plural(count, "save")}.`);
+    await invalidate(keys.saveVersionsAll, keys.saveOverviewAll);
   }
   const entries = useEntries();
   const covers = useMemo(() => new Map(entries.data?.map(e => [e.game.id, e.coverUrl])), [entries.data]);
   const destination = settings.data && DESTINATION[settings.data.saveBackend];
 
-  /** The saves folder itself, which is the same for every game on this PC. */
-  async function openSavesFolder() {
-    setFolderError(null);
-    try {
-      const where = await backend.saveLocations(rows[0]?.gameId ?? 0, false);
-      if (where.savesRoot) await backend.openFolder(where.savesRoot);
-      else setFolderError("Nothing has been backed up on this PC yet.");
-    } catch (e) {
-      setFolderError(messageOf(e));
-    }
+  function openFolder(gameId: number, probe: boolean, pick: (where: SaveLocations) => string | null, none: string) {
+    void folder.run(async () => {
+      const path = pick(await backend.saveLocations(gameId, probe));
+      if (path) await backend.openFolder(path);
+      else folder.setError(none);
+    });
   }
 
+  /** The saves folder itself, which is the same for every game on this PC. */
+  const openSavesFolder = () =>
+    openFolder(rows[0]?.gameId ?? 0, false, (where) => where.savesRoot, "Nothing has been backed up on this PC yet.");
+
   /** Where this game's saves actually are, which needs a scan to answer. */
-  async function openGameSaves(gameId: number) {
-    setFolderError(null);
-    try {
-      const where = await backend.saveLocations(gameId, true);
-      const folder =
-        where.detected[0] ?? where.prefixHome ?? where.staging ?? where.savesRoot ?? null;
-      if (folder) await backend.openFolder(folder);
-      else setFolderError("No save folder has been found for this game yet.");
-    } catch (e) {
-      setFolderError(messageOf(e));
-    }
-  }
+  const openGameSaves = (gameId: number) =>
+    openFolder(
+      gameId,
+      true,
+      (where) => where.detected[0] ?? where.prefixHome ?? where.staging ?? where.savesRoot,
+      "No save folder has been found for this game yet.",
+    );
 
   const refresh = useCallback(() => {
     void invalidate(keys.saveOverviewAll);
@@ -161,40 +151,23 @@ export function SavesView() {
   useTauriEvent("save-state", refresh);
 
   // What the last press did, per game: without it a success and a failure look the same.
-  const [outcome, setOutcome] = useState<Record<number, { text: string; ok: boolean }>>({});
+  const [outcome, setOutcome] = useState<Record<number, Outcome | undefined>>({});
 
-  async function run(
-    gameId: number,
-    action: () => Promise<SaveSyncState | unknown>,
-  ): Promise<boolean> {
+  /** Answers whether it did what was asked. */
+  async function run(gameId: number, action: () => Promise<unknown>): Promise<boolean> {
+    const show = (result?: Outcome) => setOutcome((current) => ({ ...current, [gameId]: result }));
     setBusy((current) => new Set(current).add(gameId));
-    setOutcome((current) => {
-      const { [gameId]: _gone, ...rest } = current;
-      return rest;
-    });
+    show();
     try {
-      const next = await action();
-      let result: { text: string; ok: boolean } | null = null;
-      if (isRestoreReport(next)) result = restoredOutcome(next);
-      else if (isSaveState(next)) result = outcomeOf(next);
-      if (result) {
-        const shown = result;
-        setOutcome((current) => ({ ...current, [gameId]: shown }));
-      }
+      const result = outcomeFor(await action());
+      if (result) show(result);
       refresh();
       return result?.ok ?? true;
     } catch (error) {
-      setOutcome((current) => ({
-        ...current,
-        [gameId]: { text: messageOf(error), ok: false },
-      }));
+      show({ text: messageOf(error), ok: false });
       return false;
     } finally {
-      setBusy((current) => {
-        const next = new Set(current);
-        next.delete(gameId);
-        return next;
-      });
+      setBusy((current) => new Set([...current].filter((id) => id !== gameId)));
     }
   }
 
@@ -220,7 +193,7 @@ export function SavesView() {
     setConfirmBackupAll(false);
     const done = backupTargets.length - failed.length;
     setNotice(
-      `Backed up ${done} ${done === 1 ? "game" : "games"}.` +
+      `Backed up ${plural(done, "game")}.` +
         (failed.length === 0
           ? ""
           : ` Not finished: ${failed.join(", ")}. ${failed.length === 1 ? "Its row says" : "Their rows say"} why.`),
@@ -241,7 +214,7 @@ export function SavesView() {
           }}>Back up all</Button>
           <OverflowMenu label="More save actions" items={[
             { label: "Find saves on this PC", onSelect: () => setScanning(true) },
-            { label: "Open backups folder", onSelect: () => void openSavesFolder() },
+            { label: "Open backups folder", onSelect: () => openSavesFolder() },
             { label: "Delete all saves…", destructive: true, onSelect: () => {
               setNotice(null);
               setConfirmDeleteAll(true);
@@ -264,9 +237,9 @@ export function SavesView() {
           </p>
         )}
 
-        {folderError && (
+        {folder.error && (
           <p role="alert" className="mb-3 text-[0.6875rem] text-warning-600">
-            {folderError}
+            {folder.error}
           </p>
         )}
 
@@ -295,7 +268,7 @@ export function SavesView() {
                 busy={busy.has(row.gameId)}
                 outcome={outcome[row.gameId]}
                 onBackup={() => run(row.gameId, () => backend.backupSaves(row.gameId, false))}
-                onRestore={() => run(row.gameId, () => backend.restoreSaves(row.gameId))}
+                onRestore={(saveId) => run(row.gameId, () => backend.restoreSaves(row.gameId, saveId))}
                 onResolve={() => setConflictGameId(row.gameId)}
                 onIdentify={() => setIdentifyGameId(row.gameId)}
                 onEditPaths={() => void paths.open(row.gameId)}
@@ -303,10 +276,7 @@ export function SavesView() {
                 onToggle={() =>
                   setExpanded((current) => (current === row.gameId ? null : row.gameId))
                 }
-                onRestoreVersion={(saveId) =>
-                  run(row.gameId, () => backend.restoreSaves(row.gameId, saveId))
-                }
-                onOpenFolder={() => void openGameSaves(row.gameId)}
+                onOpenFolder={() => openGameSaves(row.gameId)}
               />
             ))}
           </div>
@@ -349,84 +319,37 @@ export function SavesView() {
       )}
 
       {confirmBackupAll && (
-        <Modal
-          label="Back up all saves"
-          role="alertdialog"
-          size="sm"
-          onDismiss={() => {
-            if (!backingUp) setConfirmBackupAll(false);
-          }}
-        >
-          <ModalHeader
-            title={
-              backingUp
-                ? "Backing up saves"
-                : `Back up ${backupTargets.length} ${backupTargets.length === 1 ? "game" : "games"}?`
-            }
-            description={
-              backingUp
-                ? `Backing up ${backingUp.title}, ${backingUp.done + 1} of ${backingUp.total}…`
-                : <>Back up installed games to {destination ?? "your save location"}, including games hidden by filters.
-                  Unchanged saves and newer versions elsewhere are skipped.
-                  {backupTargets.some(row => row.localOnly) && " Games no longer on the server keep their backups on this PC."}</>
-            }
-          />
-          <ModalFooter>
-            <Button
-              variant="ghost"
-              disabled={backingUp !== null}
-              onClick={() => setConfirmBackupAll(false)}
-            >
-              Cancel
-            </Button>
-            <Button
-              variant="primary"
-              icon="cloud"
-              disabled={backingUp !== null}
-              onClick={() => void backupAll()}
-            >
-              {backingUp ? "Backing up…" : "Back up all"}
-            </Button>
-          </ModalFooter>
-        </Modal>
+        <ConfirmDialog
+          title={backingUp ? "Backing up saves" : `Back up ${plural(backupTargets.length, "game")}?`}
+          body={
+            backingUp
+              ? `Backing up ${backingUp.title}, ${backingUp.done + 1} of ${backingUp.total}…`
+              : <>Back up installed games to {destination ?? "your save location"}, including games hidden by filters.
+                Unchanged saves and newer versions elsewhere are skipped.
+                {backupTargets.some(row => row.localOnly) && " Games no longer on the server keep their backups on this PC."}</>
+          }
+          variant="primary"
+          icon="cloud"
+          autoFocus={false}
+          busy={backingUp !== null}
+          confirmLabel={backingUp ? "Backing up…" : "Back up all"}
+          onConfirm={() => void backupAll()}
+          onCancel={() => setConfirmBackupAll(false)}
+        />
       )}
 
       {confirmDeleteAll && (
-        <Modal
-          label="Delete all saves"
-          role="alertdialog"
-          size="sm"
-          onDismiss={() => {
-            if (!deleteAll.busy) setConfirmDeleteAll(false);
-          }}
-        >
-          <ModalHeader
-            title="Delete all saves?"
-            description="Every stored save goes, for every game, including games not installed here. They cannot be recovered. The save files on this PC stay where they are."
-          />
-          {deleteAll.error && (
-            <div className="px-5 pb-2">
-              <Alert>{deleteAll.error}</Alert>
-            </div>
-          )}
-          <ModalFooter>
-            <Button
-              variant="ghost"
-              disabled={deleteAll.busy}
-              onClick={() => setConfirmDeleteAll(false)}
-            >
-              Cancel
-            </Button>
-            <Button
-              variant="danger"
-              icon="close"
-              disabled={deleteAll.busy}
-              onClick={() => void deleteAllSaves()}
-            >
-              {deleteAll.busy ? "Deleting…" : "Delete all saves"}
-            </Button>
-          </ModalFooter>
-        </Modal>
+        <ConfirmDialog
+          title="Delete all saves?"
+          body="Every stored save goes, for every game, including games not installed here. They cannot be recovered. The save files on this PC stay where they are."
+          icon="close"
+          autoFocus={false}
+          busy={deleteAll.busy}
+          error={deleteAll.error}
+          confirmLabel={deleteAll.busy ? "Deleting…" : "Delete all saves"}
+          onConfirm={() => void deleteAllSaves()}
+          onCancel={() => setConfirmDeleteAll(false)}
+        />
       )}
 
       {pathsRow && paths.opened && (
@@ -439,145 +362,6 @@ export function SavesView() {
         />
       )}
     </div>
-  );
-}
-
-function saveStatus(row: SaveOverviewRow): [string, Tone, string] {
-  const { state } = row;
-  const text = describe(state).text;
-  switch (state.kind) {
-    case "conflict": return ["Conflict", "warning", `This PC and ${state.remote.deviceName || "another device"} both have changes`];
-    case "platform-mismatch": return ["Check folders", "warning",
-      `Saved on ${platformLabel(state.remote) || state.remote}. This PC plays it as ${platformLabel(state.local) || state.local}.`];
-    case "unmatched": return ["Unmatched", "warning", text];
-    case "nothing-to-back-up": return ["No files", "warning", text];
-    case "failed": return ["Failed", "error", text];
-    case "remote-newer": return ["Newer save", "active", [state.device || "Another device", state.remoteAt && formatRelative(state.remoteAt)].filter(Boolean).join(" • ")];
-    case "local-newer": return row.localOnly
-      ? ["Local only", "muted", "Backed up on this PC. Your server no longer has this game."]
-      : ["Local changes", "active", state.localAt ? text : "Waiting to upload"];
-    case "never-synced": return ["Not backed up", "muted", "No backup from this PC yet"];
-    case "in-sync": return ["In sync", "success", [row.newestDevice, state.lastSyncedAt && formatRelative(state.lastSyncedAt)].filter(Boolean).join(" • ") || "Backed up"];
-    case "off":
-    case "disabled": return ["Sync off", "muted", text];
-    case "unsupported": return ["Unavailable", "muted", text];
-  }
-}
-
-function SaveRow({
-  row,
-  coverUrl,
-  busy,
-  onBackup,
-  onRestore,
-  onResolve,
-  onIdentify,
-  onEditPaths,
-  outcome,
-  expanded,
-  onToggle,
-  onRestoreVersion,
-  onOpenFolder,
-}: {
-  row: SaveOverviewRow;
-  coverUrl?: string | null;
-  busy: boolean;
-  /** The result of the last button press, which the row state alone does not explain. */
-  outcome?: { text: string; ok: boolean };
-  onBackup: () => void;
-  onRestore: () => void;
-  onResolve: () => void;
-  onIdentify: () => void;
-  onEditPaths: () => void;
-  expanded: boolean;
-  onToggle: () => void;
-  onRestoreVersion: (saveId: string) => void;
-  onOpenFolder: () => void;
-}) {
-  const state = row.state;
-  const [status, tone, summary] = saveStatus(row);
-  const folders = state.kind === "platform-mismatch" || state.kind === "nothing-to-back-up";
-  const review = saveFilter(row) === "Review";
-  function mainAction() {
-    if (state.kind === "conflict") return <Action label="Resolve" onClick={onResolve} busy={busy} primary />;
-    if (folders) return <Action label="Set folders" onClick={onEditPaths} busy={busy} primary={review} />;
-    if (state.kind === "unmatched") return <Action label="Choose game" onClick={onIdentify} busy={busy} primary={review} />;
-    if (!row.installed) return row.versions > 0 ? <span className="text-foreground/60">Install to restore</span> : null;
-    switch (state.kind) {
-      case "remote-newer": return <Action label="Restore" onClick={onRestore} busy={busy} primary />;
-      case "failed": return <Action label="Try again" onClick={onBackup} busy={busy} primary />;
-      case "in-sync":
-      case "local-newer":
-      case "never-synced": return <Action label="Back up" onClick={onBackup} busy={busy} />;
-      default: return null;
-    }
-  }
-
-  return (
-    <article>
-      <GameRow title={row.title} url={coverUrl} status={status} tone={tone}
-        action={mainAction()} expanded={expanded} onToggle={onToggle}
-        toggleLabel={`${expanded ? "Hide" : "Show"} ${row.title}'s saves`}
-        summary={<>
-          <RowText full={expanded} error={tone === "error"}>
-            {(row.installed ? "" : "Not installed here • ") + summary}
-          </RowText>
-          {outcome && <span role="status" className={`block ${outcome.ok ? "text-success-600" : "text-danger-600"}`}>
-            {outcome.text}
-          </span>}
-        </>}>
-        <div className="flex flex-col gap-3 border-t border-default-200/60 p-4">
-          <div>
-            <p className="mb-1.5 text-xs text-foreground/70">
-              Stored versions ({row.versions}){row.sizeBytes > 0 && ` • Newest version ${formatBytes(row.sizeBytes)}`}
-            </p>
-            <SaveVersionList gameId={row.gameId} busy={busy} canRestore={row.installed}
-              onRestore={onRestoreVersion} />
-          </div>
-
-          {state.kind === "platform-mismatch" && (
-            <p className="text-[0.6875rem] leading-relaxed text-warning-600">
-              Saved on {platformLabel(state.remote) || state.remote}, and this PC plays it as{" "}
-              {platformLabel(state.local) || state.local}, which keeps its saves elsewhere. To
-              carry saves between the two, use Set folders on each PC to give the save folder
-              the same stored name, then turn on Use saves from other systems. Registry settings
-              are not carried.
-            </p>
-          )}
-
-          {/* Reachable whatever the state: a game syncing to the wrong place looks fine
-              from the outside, and these two are how that gets fixed. */}
-          <div className="flex flex-wrap gap-2">
-            <Button icon="folder" onClick={onOpenFolder} disabled={busy}>
-              Open folder
-            </Button>
-            {!folders && <Action label="Set folders" onClick={onEditPaths} busy={busy} />}
-            {state.kind !== "unmatched" && <Action label="Choose game" onClick={onIdentify} busy={busy} />}
-            {state.kind === "platform-mismatch" && row.installed && (
-              <Action label="Back up" onClick={onBackup} busy={busy} />
-            )}
-          </div>
-        </div>
-      </GameRow>
-    </article>
-  );
-}
-
-function Action({
-  label,
-  onClick,
-  busy,
-  primary,
-}: {
-  label: string;
-  onClick: () => void;
-  busy: boolean;
-  primary?: boolean;
-}) {
-  return (
-    <Button variant={primary ? "primary" : "secondary"} onClick={onClick} disabled={busy}>
-      {busy ? "Working…" : label}
-    </Button>
   );
 }
 

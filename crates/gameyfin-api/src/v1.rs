@@ -1,5 +1,4 @@
-//! Gameyfin 2.6's REST API under `/v1`. Its personal access tokens work only there, so a client
-//! signed in with one lists, probes and downloads through these routes instead of Hilla.
+//! Gameyfin 2.6's REST API under `/v1`, the only one its personal access tokens work on.
 
 use std::collections::{HashMap, HashSet};
 
@@ -7,7 +6,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer};
 use serde_json::json;
 
-use crate::catalog::GameCatalog;
+use crate::catalog::{merged, GameCatalog};
 use crate::client::GameyfinClient;
 use crate::error::{ApiError, ApiResult};
 use crate::models::{DownloadProvider, Game, GameMetadata, Image, Library, UserInfo};
@@ -215,6 +214,17 @@ struct CreatedCredential {
     secret: String,
 }
 
+/// Without its games, which each game names instead.
+impl From<LibraryV1> for Library {
+    fn from(library: LibraryV1) -> Self {
+        Library {
+            id: library.id,
+            name: library.name,
+            game_ids: Vec::new(),
+        }
+    }
+}
+
 /// The API sends ids as strings; the rest of the app keys everything by the numeric id.
 fn numeric_id<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i64, D::Error> {
     let id = String::deserialize(deserializer)?;
@@ -237,25 +247,16 @@ fn newest_update(games: &[Game]) -> Option<String> {
     games
         .iter()
         .filter_map(|g| g.updated_at.as_deref())
-        .filter_map(|at| instant_key(at).map(|key| (key, at)))
-        .max_by(|a, b| a.0.cmp(&b.0))
+        .filter_map(|at| Some((instant_key(at)?, at)))
+        .max()
         .map(|(_, at)| at.to_string())
-}
-
-/// `previous` with `changed` swapped in by id.
-fn replaced(previous: &[Game], changed: Vec<Game>) -> Vec<Game> {
-    let mut games: HashMap<i64, Game> = previous.iter().map(|g| (g.id, g.clone())).collect();
-    games.extend(changed.into_iter().map(|g| (g.id, g)));
-    let mut games: Vec<Game> = games.into_values().collect();
-    games.sort_by_key(|g| g.id);
-    games
 }
 
 impl GameyfinClient {
     async fn v1_get<T: DeserializeOwned>(
         &self,
         path: &str,
-        query: &[(&str, &str)],
+        query: &[(&str, String)],
     ) -> ApiResult<T> {
         let label = format!("GET {path}");
         let mut url = url::Url::parse(&self.url_for(path))?;
@@ -303,35 +304,27 @@ impl GameyfinClient {
     }
 
     pub(crate) async fn v1_libraries(&self) -> ApiResult<Vec<Library>> {
-        let libraries: Vec<LibraryV1> = self.v1_pages("/v1/libraries", "id", |_| true).await?.0;
-        Ok(libraries
-            .into_iter()
-            .map(|l| Library {
-                id: l.id,
-                name: l.name,
-                game_ids: Vec::new(),
-            })
-            .collect())
+        self.v1_named("/v1/libraries").await
     }
 
+    /// Collections have the shape of a library: an id, a name and games.
     pub async fn collection_list(&self) -> ApiResult<Vec<Library>> {
-        let collections: Vec<LibraryV1> = self.v1_pages("/v1/collections", "id", |_| true).await?.0;
-        Ok(collections
-            .into_iter()
-            .map(|c| Library {
-                id: c.id,
-                name: c.name,
-                game_ids: vec![],
-            })
-            .collect())
+        self.v1_named("/v1/collections").await
+    }
+
+    async fn v1_named(&self, path: &str) -> ApiResult<Vec<Library>> {
+        let found: Vec<LibraryV1> = self.v1_all(path).await?;
+        Ok(found.into_iter().map(Library::from).collect())
     }
 
     pub async fn collection_games(&self, id: i64) -> ApiResult<Vec<i64>> {
-        let games: Vec<GameIndexEntryV1> = self
-            .v1_pages(&format!("/v1/collections/{id}/games"), "id", |_| true)
-            .await?
-            .0;
+        let games: Vec<GameIndexEntryV1> =
+            self.v1_all(&format!("/v1/collections/{id}/games")).await?;
         Ok(games.into_iter().map(|g| g.id).collect())
+    }
+
+    async fn v1_all<T: DeserializeOwned>(&self, path: &str) -> ApiResult<Vec<T>> {
+        Ok(self.v1_pages(path, "id", |_| true).await?.0)
     }
 
     /// Pages through `path` while `more` accepts the last page. Also returns the total.
@@ -343,11 +336,14 @@ impl GameyfinClient {
     ) -> ApiResult<(Vec<T>, u64)> {
         let size = PAGE_SIZE.to_string();
         let mut items = Vec::new();
-        for page in 0.. {
-            let page = page.to_string();
-            let found: PageV1<T> = self
-                .v1_get(path, &[("page", &page), ("size", &size), ("sort", sort)])
-                .await?;
+        let mut page = 0;
+        loop {
+            let query = [
+                ("page", page.to_string()),
+                ("size", size.clone()),
+                ("sort", sort.to_string()),
+            ];
+            let found: PageV1<T> = self.v1_get(path, &query).await?;
             let last = found.items.len() < PAGE_SIZE
                 || items.len() + found.items.len() >= found.total_elements as usize;
             let go_on = more(&found.items);
@@ -355,12 +351,11 @@ impl GameyfinClient {
             if last || !go_on {
                 return Ok((items, found.total_elements));
             }
+            page += 1;
         }
-        unreachable!("pages run out before the counter does")
     }
 
-    /// Every game in full. With a `previous` catalogue only the games changed since are read.
-    /// When the count shows some were removed, the index names them; before 2.6.1 all are read.
+    /// Every game in full. With `previous`, only those changed since, and removed ones are dropped.
     pub(crate) async fn v1_game_catalog(
         &self,
         previous: Option<&GameCatalog>,
@@ -387,7 +382,7 @@ impl GameyfinClient {
                 .filter(|g| newer(g))
                 .map(Game::from)
                 .collect();
-            let mut games = replaced(&previous.games, changed);
+            let mut games = merged(&previous.games, changed, |_| true);
             if games.len() as u64 != total {
                 if let Some(ids) = self.v1_game_ids().await? {
                     games.retain(|g| ids.contains(&g.id));
@@ -405,7 +400,7 @@ impl GameyfinClient {
                 "games were removed; listing them all"
             );
         }
-        let (games, _) = self.v1_pages::<GameV1>("/v1/games", "id", |_| true).await?;
+        let games: Vec<GameV1> = self.v1_all("/v1/games").await?;
         let games: Vec<Game> = games.into_iter().map(Game::from).collect();
         Ok(GameCatalog {
             synced_at: newest_update(&games),
@@ -454,11 +449,9 @@ impl GameyfinClient {
             return Ok(());
         };
         let params = json!({ "id": id, "service": false });
-        self.call::<Option<serde_json::Value>>("CredentialEndpoint", "revoke", params.clone())
+        self.call_void("CredentialEndpoint", "revoke", params.clone())
             .await?;
-        self.call::<Option<serde_json::Value>>("CredentialEndpoint", "delete", params)
-            .await?;
-        Ok(())
+        self.call_void("CredentialEndpoint", "delete", params).await
     }
 }
 

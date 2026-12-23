@@ -1,7 +1,9 @@
-//! Supervising a running game. The whole process tree is tracked, since many games start
-//! through a bootstrapper that exits at once: a Job Object on Windows, a process group on Linux.
+//! Supervises a running game's whole process tree, since bootstrappers exit at once.
 
+use std::collections::VecDeque;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -24,8 +26,7 @@ pub enum SessionEnd {
 pub struct Session {
     pub duration: Duration,
     pub end: SessionEnd,
-    /// The last of the game's error output, with Wine's routine chatter removed, so a game
-    /// that exits immediately still says why.
+    /// The last error output without Wine's chatter, so a game that exits at once says why.
     #[serde(default)]
     pub error_output: String,
 }
@@ -45,8 +46,7 @@ impl Session {
 /// Below this, a launch is treated as a failure rather than a session.
 pub const MEANINGFUL_SESSION: Duration = Duration::from_secs(10);
 
-/// Lines Wine and Mesa emit even on a healthy run, so they never explain a failure. Kept
-/// literal: a broader pattern would also swallow the message that mattered.
+/// Lines Wine and Mesa emit on healthy runs too. Literal, so no real message is lost.
 fn is_noise(line: &str) -> bool {
     const BENIGN: [&str; 9] = [
         // Not shipped by the builds we download; wineboot always tries to run it.
@@ -62,8 +62,7 @@ fn is_noise(line: &str) -> bool {
         "setupapi:do_file_copyW Unsupported style",
         // A compositor without wlr data control: clipboard is limited, nothing is broken.
         "zwlr_data_control_manager_v1",
-        // Wine reading the RTF licence page an Inno Setup installer shows. Cosmetic, and
-        // it repeats enough to be the whole tail of a failure it had nothing to do with.
+        // Wine reading an Inno Setup licence page. Cosmetic, but repeated enough to fill the tail.
         ":richedit:",
     ];
 
@@ -87,9 +86,21 @@ impl CapturedRun {
         self.status == Some(0)
     }
 
-    /// The last few lines worth reading, with known Wine/driver noise removed (it arrives
-    /// after whatever failed). Falls back to the unfiltered tail when filtering leaves nothing.
+    /// The last few lines without known noise, or the unfiltered tail when nothing is left.
     pub fn diagnostic_tail(&self, lines: usize) -> String {
+        let kept = self.last_lines(lines, |line| !is_noise(line));
+        if kept.is_empty() {
+            self.tail(lines)
+        } else {
+            kept
+        }
+    }
+
+    pub fn tail(&self, lines: usize) -> String {
+        self.last_lines(lines, |_| true)
+    }
+
+    fn last_lines(&self, count: usize, wanted: impl Fn(&str) -> bool) -> String {
         let source = if self.stderr.trim().is_empty() {
             &self.stdout
         } else {
@@ -97,47 +108,81 @@ impl CapturedRun {
         };
         let kept: Vec<&str> = source
             .lines()
-            .filter(|l| !l.trim().is_empty() && !is_noise(l))
+            .filter(|line| !line.trim().is_empty() && wanted(line))
             .collect();
-
-        if kept.is_empty() {
-            return self.tail(lines);
-        }
-        kept.iter()
-            .rev()
-            .take(lines)
-            .rev()
-            .copied()
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-
-    pub fn tail(&self, lines: usize) -> String {
-        let source = if self.stderr.trim().is_empty() {
-            &self.stdout
-        } else {
-            &self.stderr
-        };
-        let collected: Vec<&str> = source.lines().filter(|l| !l.trim().is_empty()).collect();
-        collected
-            .iter()
-            .rev()
-            .take(lines)
-            .rev()
-            .copied()
-            .collect::<Vec<_>>()
-            .join("\n")
+        kept[kept.len().saturating_sub(count)..].join("\n")
     }
 }
 
-/// Run a program to completion, capturing output. Used for installers, whose failure
-/// reason is in stderr, rather than [`Supervisor`], which discards output.
+/// A command as described, with nothing of the app's own environment.
+fn prepare(command: &ResolvedCommand) -> Command {
+    let mut cmd = Command::new(&command.program);
+    add_args(&mut cmd, &command.args);
+    clean_for_host(&mut cmd);
+    cmd.envs(&command.env);
+    if let Some(dir) = &command.working_dir {
+        cmd.current_dir(dir);
+    }
+    cmd
+}
+
+/// Caps the child's address space, where the platform can.
+fn limit_memory(cmd: &mut Command, address_space: Option<u64>) {
+    #[cfg(target_os = "linux")]
+    if let Some(limit) = address_space {
+        let limit = libc::rlimit64 {
+            rlim_cur: limit,
+            rlim_max: limit,
+        };
+        // SAFETY: `setrlimit` is async-signal-safe and valid between fork and exec.
+        unsafe {
+            cmd.pre_exec(move || check(libc::setrlimit64(libc::RLIMIT_AS, &limit)));
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (cmd, address_space);
+}
+
+/// Gives the child its own process group, so its whole tree is waited on and signalled together.
+#[cfg(unix)]
+fn own_group(cmd: &mut Command) {
+    // SAFETY: `setsid` is async-signal-safe and valid between fork and exec.
+    unsafe {
+        cmd.pre_exec(|| check(libc::setsid()));
+    }
+}
+
+#[cfg(unix)]
+fn check(result: i32) -> std::io::Result<()> {
+    if result == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Whether the group still has anyone to get `signal`; 0 only asks.
+#[cfg(unix)]
+fn signal_group(group: u32, signal: i32) -> bool {
+    // SAFETY: a group `own_group` created; a failure here only means it is gone.
+    unsafe { libc::killpg(group as i32, signal) == 0 }
+}
+
+/// Ends a prefix's wineserver, which signals miss. Bounded, since a hang leads here.
+async fn end_prefix(teardown: &ResolvedCommand) {
+    tracing::info!(program = ?teardown.program, "ending the game's Wine prefix");
+    match tokio::time::timeout(STOP_GRACE, run_capturing(teardown)).await {
+        Ok(Err(e)) => tracing::warn!(error = %e, "could not end the Wine prefix"),
+        Err(_) => tracing::warn!("wineserver did not return; killing anyway"),
+        Ok(Ok(_)) => {}
+    }
+}
+
+/// Runs a program to completion, capturing output: installers explain failures in stderr.
 pub async fn run_capturing(command: &ResolvedCommand) -> CoreResult<CapturedRun> {
     run_capturing_limited(command, None).await
 }
 
-/// Physical memory in bytes, for sizing the automatic installer cap. `None` without a
-/// `/proc/meminfo`, which is everywhere but Linux, the one platform the cap applies to.
+/// Physical memory in bytes, for the installer cap. `None` anywhere but Linux.
 pub fn total_memory_bytes() -> Option<u64> {
     std::fs::read_to_string("/proc/meminfo")
         .ok()
@@ -156,45 +201,17 @@ fn parse_mem_total(meminfo: &str) -> Option<u64> {
     })
 }
 
-/// Runs a program with an optional cap on its address space, applied between `fork` and
-/// `exec`, so it covers only a child we spawn ourselves rather than one behind `flatpak-spawn`.
+/// Runs a program with an optional memory cap. Does not reach past `flatpak-spawn`.
 pub async fn run_capturing_limited(
     command: &ResolvedCommand,
     address_space: Option<u64>,
 ) -> CoreResult<CapturedRun> {
-    let mut cmd = Command::new(&command.program);
-    add_args(&mut cmd, &command.args);
-    clean_for_host(&mut cmd);
-    for (key, value) in &command.env {
-        cmd.env(key, value);
-    }
-    if let Some(dir) = &command.working_dir {
-        cmd.current_dir(dir);
-    }
-
-    #[cfg(target_os = "linux")]
-    if let Some(limit) = address_space {
-        // SAFETY: `setrlimit` is async-signal-safe and valid between fork and exec.
-        unsafe {
-            cmd.pre_exec(move || {
-                let rlimit = RLimit {
-                    rlim_cur: limit,
-                    rlim_max: limit,
-                };
-                if setrlimit(RLIMIT_AS, &rlimit) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = address_space;
-
+    let mut cmd = prepare(command);
+    limit_memory(&mut cmd, address_space);
     let output = cmd
         .output()
         .await
-        .map_err(|source| spawn_error(command, source))?;
+        .map_err(|source| spawn_error("run", command, source))?;
 
     Ok(CapturedRun {
         status: output.status.code(),
@@ -203,31 +220,18 @@ pub async fn run_capturing_limited(
     })
 }
 
-/// How long a stopped program has to exit. Under Flatpak the signal crosses D-Bus, so
-/// killing the local stub at once would leave the real process running.
-const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long a stopped program has to exit. Under Flatpak the signal has to cross D-Bus.
+const STOP_GRACE: Duration = Duration::from_secs(5);
 
-/// A handle on a running child, so something other than the task awaiting it can end it: a
-/// wedged installer will never finish on its own.
+/// A handle on a running child, so a wedged installer can be ended from elsewhere.
 #[derive(Clone, Default)]
-pub struct Stopper(std::sync::Arc<StopperState>);
+pub struct Stopper(Arc<StopperState>);
 
 #[derive(Default)]
 struct StopperState {
-    stopped: std::sync::atomic::AtomicBool,
-    /// `notify_one` rather than `notify_waiters`, so a stop that arrives before the run
-    /// starts waiting still lands.
+    stopped: AtomicBool,
+    /// `notify_one`, so a stop that arrives before anyone waits still lands.
     wake: tokio::sync::Notify,
-}
-
-impl Reader {
-    #[cfg(windows)]
-    fn so_far(&self) -> String {
-        self.text
-            .lock()
-            .map(|text| text.clone())
-            .unwrap_or_default()
-    }
 }
 
 impl Stopper {
@@ -236,15 +240,13 @@ impl Stopper {
     }
 
     pub fn stop(&self) {
-        self.0
-            .stopped
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.0.stopped.store(true, Ordering::SeqCst);
         self.0.wake.notify_one();
     }
 
     /// Whether the run ended because it was stopped, rather than of its own accord.
     pub fn was_stopped(&self) -> bool {
-        self.0.stopped.load(std::sync::atomic::Ordering::SeqCst)
+        self.0.stopped.load(Ordering::SeqCst)
     }
 
     async fn wait(&self) {
@@ -257,63 +259,26 @@ impl Stopper {
     }
 }
 
-/// Runs a program, capturing its output, and allows it to be stopped part-way. The child
-/// gets its own process group: an installer's real work happens in the helpers it runs.
+/// Runs a stoppable program, capturing output. In its own group, since installers use helpers.
 pub async fn run_capturing_stoppable(
     command: &ResolvedCommand,
     address_space: Option<u64>,
     stop: &Stopper,
 ) -> CoreResult<CapturedRun> {
-    let mut cmd = Command::new(&command.program);
-    add_args(&mut cmd, &command.args);
-    clean_for_host(&mut cmd);
-    for (key, value) in &command.env {
-        cmd.env(key, value);
-    }
-    if let Some(dir) = &command.working_dir {
-        cmd.current_dir(dir);
-    }
+    let mut cmd = prepare(command);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-
-    #[cfg(target_os = "linux")]
-    if let Some(limit) = address_space {
-        // SAFETY: `setrlimit` is async-signal-safe and valid between fork and exec.
-        unsafe {
-            cmd.pre_exec(move || {
-                let rlimit = RLimit {
-                    rlim_cur: limit,
-                    rlim_max: limit,
-                };
-                if setrlimit(RLIMIT_AS, &rlimit) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = address_space;
-
+    limit_memory(&mut cmd, address_space);
     #[cfg(unix)]
-    {
-        // SAFETY: `setsid` is async-signal-safe and valid between fork and exec.
-        unsafe {
-            cmd.pre_exec(|| {
-                if libc_setsid() == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-    }
+    own_group(&mut cmd);
 
-    let mut child = cmd.spawn().map_err(|source| spawn_error(command, source))?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|source| spawn_error("run", command, source))?;
     let pid = child.id();
     #[cfg(windows)]
     let job = windows_job::Job::holding(&child);
 
-    // Drained continuously: a full pipe would block the installer, and the output is what
-    // explains a failure afterwards.
+    // Drained continuously: a full pipe would block the installer.
     let mut out = child.stdout.take().map(collect);
     let mut err = child.stderr.take().map(collect);
 
@@ -329,25 +294,13 @@ pub async fn run_capturing_stoppable(
         _ = stop.wait() => {
             #[cfg(unix)]
             if let Some(pid) = pid {
-                // Both signals: a `flatpak-spawn` stub forwards SIGTERM to the one process
-                // it started and SIGINT to that process's whole group.
-                // SAFETY: `killpg` with a valid pid; a failure here is not fatal.
-                unsafe {
-                    libc_killpg(pid as i32, 15); // SIGTERM
-                    libc_killpg(pid as i32, 2); // SIGINT
-                }
+                // Both: `flatpak-spawn` forwards SIGTERM to one process, SIGINT to its group.
+                signal_group(pid, libc::SIGTERM);
+                signal_group(pid, libc::SIGINT);
             }
-
-            // Signals miss the wineserver that daemonized out of the group. Scoped to this prefix,
-            // so another game's install is untouched.
+            // Scoped to this prefix, so another game's install is untouched.
             if let Some(teardown) = command.wine_teardown() {
-                tracing::info!(program = ?teardown.program, "ending the game's Wine prefix");
-                // Bounded: this runs on the path out of a hang, and must not become one.
-                match tokio::time::timeout(STOP_GRACE, run_capturing(&teardown)).await {
-                    Ok(Err(e)) => tracing::warn!(error = %e, "could not end the Wine prefix"),
-                    Err(_) => tracing::warn!("wineserver did not return; killing anyway"),
-                    Ok(Ok(_)) => {}
-                }
+                end_prefix(&teardown).await;
             }
 
             // A setup's helpers do the work, and Windows has no signal to ask them nicely with.
@@ -368,8 +321,7 @@ pub async fn run_capturing_stoppable(
     }
 }
 
-/// Waits for a tree that was asked to stop, then kills what is left of it. Grace first: a game
-/// may be saving, and `flatpak-spawn` forwards signals over D-Bus.
+/// Waits for a stopped tree, then kills what is left. The game may still be saving.
 async fn end_tree(child: &mut Child, pid: Option<u32>) {
     let gone = async {
         let _ = child.wait().await;
@@ -384,27 +336,32 @@ async fn end_tree(child: &mut Child, pid: Option<u32>) {
     tracing::warn!(?pid, "the stop was ignored; killing what is left");
     #[cfg(unix)]
     if let Some(group) = pid {
-        // SAFETY: `killpg` with a group we created; a failure here is not fatal.
-        unsafe {
-            libc_killpg(group as i32, 9); // SIGKILL
-        }
+        signal_group(group, libc::SIGKILL);
     }
     let _ = child.kill().await;
 }
 
 /// A pipe being read into a buffer the caller can take even if the read never ends.
 struct Reader {
-    text: std::sync::Arc<std::sync::Mutex<String>>,
+    text: Arc<Mutex<String>>,
     task: tokio::task::JoinHandle<()>,
 }
 
-/// Reads a pipe on its own task, into a shared buffer: a descendant that inherits the pipe
-/// keeps it open, and what was read before that is the output explaining why.
+impl Reader {
+    fn so_far(&self) -> String {
+        self.text
+            .lock()
+            .map(|text| text.clone())
+            .unwrap_or_default()
+    }
+}
+
+/// Reads a pipe on its own task: a descendant can keep it open after the program ends.
 fn collect<R>(pipe: R) -> Reader
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
 {
-    let text = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let text = Arc::new(Mutex::new(String::new()));
     let into = text.clone();
     let task = tokio::spawn(async move {
         each_line(pipe, |line| {
@@ -418,8 +375,7 @@ where
     Reader { text, task }
 }
 
-/// Reads a pipe to its end, whatever the encoding: giving up on a line that is not UTF-8
-/// closes the pipe, and the program dies on its next write.
+/// Reads a pipe to its end, any encoding: closing it early kills the program's next write.
 async fn each_line<R>(pipe: R, mut take: impl FnMut(&str))
 where
     R: tokio::io::AsyncRead + Unpin,
@@ -433,43 +389,41 @@ where
     }
 }
 
-/// Takes what a reader collected, waiting briefly first: a surviving descendant then costs
-/// the last line rather than all of them.
+/// Takes what a reader collected, waiting briefly for the last lines.
 async fn finish(reader: &mut Option<Reader>) -> String {
-    let Some(reader) = reader.take() else {
+    let Some(mut reader) = reader.take() else {
         return String::new();
     };
-    if tokio::time::timeout(std::time::Duration::from_secs(2), reader.task)
+    drained(&mut reader.task).await;
+    reader.so_far()
+}
+
+/// Waits briefly for a pipe's reader: a descendant that inherited the pipe can hold it open.
+async fn drained(reader: &mut tokio::task::JoinHandle<()>) {
+    if tokio::time::timeout(Duration::from_secs(2), reader)
         .await
         .is_err()
     {
         tracing::debug!("a pipe was still open after the process ended; output may be short");
     }
-    reader
-        .text
-        .lock()
-        .map(|text| text.clone())
-        .unwrap_or_default()
 }
 
-/// Windows' `ERROR_ELEVATION_REQUIRED`: `CreateProcess` returns it for a program whose
-/// manifest asks for admin rights, which must instead be requested through the shell.
+/// `ERROR_ELEVATION_REQUIRED`: the program's manifest asks for administrator rights.
 pub const ERROR_ELEVATION_REQUIRED: i32 = 740;
 
-fn spawn_error(command: &ResolvedCommand, source: std::io::Error) -> CoreError {
+fn spawn_error(verb: &str, command: &ResolvedCommand, source: std::io::Error) -> CoreError {
     if source.raw_os_error() == Some(ERROR_ELEVATION_REQUIRED) {
         return CoreError::ElevationRequired {
             program: command.program.to_string_lossy().into_owned(),
         };
     }
     CoreError::Other(format!(
-        "could not run {}: {source}",
+        "could not {verb} {}: {source}",
         command.program.to_string_lossy()
     ))
 }
 
-/// Runs a program as administrator through the shell, where UAC asks for consent. The
-/// elevated process is not our child, so only its exit code comes back.
+/// Runs a program as administrator through UAC. Only its exit code comes back.
 pub async fn run_elevated(command: &ResolvedCommand, stop: &Stopper) -> CoreResult<CapturedRun> {
     #[cfg(not(windows))]
     {
@@ -583,11 +537,10 @@ fn powershell(script: &str) -> Command {
 
 /// Windows' flag for "start this process without a console window".
 #[cfg(windows)]
-pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[cfg(any(windows, test))]
-/// What the elevation script exits with when consent was refused. From a range Windows
-/// does not use, so it cannot be read as something the installer returned.
+/// What the elevation script exits with on refused consent, from a range Windows does not use.
 const EXIT_UAC_REFUSED: i32 = 223;
 
 #[cfg(any(windows, test))]
@@ -598,8 +551,7 @@ const EXIT_NOT_STARTED: i32 = 224;
 /// Windows' `ERROR_CANCELLED`, which the shell reports for a dismissed consent dialog.
 const ERROR_CANCELLED: i32 = 1223;
 
-/// A PowerShell single-quoted string, where only quotes are special. PowerShell also reads the
-/// curly ones as quotes, and game titles are full of them.
+/// A PowerShell single-quoted string. Curly quotes count as quotes too, and titles have them.
 pub(crate) fn ps_quote(value: &str) -> String {
     let mut quoted = String::from('\'');
     for c in value.chars() {
@@ -613,8 +565,7 @@ pub(crate) fn ps_quote(value: &str) -> String {
 }
 
 #[cfg(any(windows, test))]
-/// Prints the process id, waits, and exits as the program did. Through .NET, since
-/// `Start-Process` hides which error it was.
+/// Prints the process id, waits, and exits alike. `Start-Process` hides which error it was.
 fn elevation_script(command: &ResolvedCommand) -> String {
     let with_env = (!command.env.is_empty()).then(|| with_environment(command));
     let command = with_env.as_ref().unwrap_or(command);
@@ -652,8 +603,7 @@ fn elevation_script(command: &ResolvedCommand) -> String {
 }
 
 #[cfg(any(windows, test))]
-/// The same program behind an elevated PowerShell that sets its variables first: the shell
-/// starts elevated programs with a fresh environment, so ours would be lost.
+/// Behind an elevated PowerShell that sets our variables, since UAC starts with a fresh set.
 fn with_environment(command: &ResolvedCommand) -> ResolvedCommand {
     let mut script = String::from("$ErrorActionPreference = 'Stop'; ");
     for (name, value) in &command.env {
@@ -796,11 +746,9 @@ pub struct Supervisor {
     started: Instant,
     /// Bounded tail of the child's stderr, filled by a reader task.
     stderr: SharedTail,
-    /// The task filling `stderr`, joined before the tail is read: `wait` can return while
-    /// the last of stderr is still in the pipe.
+    /// Fills `stderr`. Joined before reading the tail, which can still be in the pipe.
     reader: Option<tokio::task::JoinHandle<()>>,
-    /// The group `setsid` gave the child. Kept because the child's own pid is gone once it
-    /// exits, while a game it handed off to may still be running in that group.
+    /// The child's group, kept because a game it handed off to may outlive its pid.
     #[cfg(unix)]
     group: Option<u32>,
     /// `None` when Windows refused one, which leaves only the process we started to watch.
@@ -808,59 +756,27 @@ pub struct Supervisor {
     job: Option<windows_job::Job>,
 }
 
-type SharedTail = std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<String>>>;
+type SharedTail = Arc<Mutex<VecDeque<String>>>;
 
 /// How many lines of error output to keep. The last lines, since the failure is at the end.
 const ERROR_TAIL_LINES: usize = 40;
 
 impl Supervisor {
     pub fn spawn(command: &ResolvedCommand) -> CoreResult<Self> {
-        let mut cmd = Command::new(&command.program);
-        add_args(&mut cmd, &command.args);
-        clean_for_host(&mut cmd);
-        for (key, value) in &command.env {
-            cmd.env(key, value);
-        }
-        if let Some(dir) = &command.working_dir {
-            cmd.current_dir(dir);
-        }
-
-        // stdout discarded; stderr piped and drained continuously by the task below, since
-        // a full pipe would block the game.
+        let mut cmd = prepare(command);
+        // stderr is drained by the task below, since a full pipe would block the game.
         cmd.stdout(Stdio::null()).stderr(Stdio::piped());
 
-        // Own process group, so the whole tree can be waited on and signalled together.
         #[cfg(unix)]
-        {
-            // SAFETY: `setsid` is async-signal-safe and valid between fork and exec.
-            unsafe {
-                cmd.pre_exec(|| {
-                    if libc_setsid() == -1 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    Ok(())
-                });
-            }
-        }
-
-        let mut child = cmd.spawn().map_err(|source| {
-            if source.raw_os_error() == Some(ERROR_ELEVATION_REQUIRED) {
-                return CoreError::ElevationRequired {
-                    program: command.program.to_string_lossy().into_owned(),
-                };
-            }
-            CoreError::Other(format!(
-                "could not launch {}: {source}",
-                command.program.to_string_lossy()
-            ))
-        })?;
+        own_group(&mut cmd);
+        let mut child = cmd
+            .spawn()
+            .map_err(|source| spawn_error("launch", command, source))?;
 
         #[cfg(windows)]
         let job = windows_job::Job::holding(&child);
 
-        let stderr: SharedTail = std::sync::Arc::new(std::sync::Mutex::new(
-            std::collections::VecDeque::with_capacity(ERROR_TAIL_LINES),
-        ));
+        let stderr: SharedTail = Arc::new(Mutex::new(VecDeque::with_capacity(ERROR_TAIL_LINES)));
         let reader = child.stderr.take().map(|pipe| {
             let sink = stderr.clone();
             tokio::spawn(async move {
@@ -902,31 +818,30 @@ impl Supervisor {
         let status = self.child.wait().await?;
 
         self.wait_for_empty_tree().await;
-        self.drain_stderr().await;
-
-        Ok(Session {
-            duration: self.started.elapsed(),
-            end: SessionEnd::Exited {
-                code: status.code(),
-            },
-            error_output: self.error_tail(),
-        })
+        let code = status.code();
+        Ok(self.ended(SessionEnd::Exited { code }).await)
     }
 
-    /// Waits for the game to exit, or ends it when stopped. Ending runs the prefix teardown:
-    /// the Windows processes belong to a wineserver outside the group we signal.
+    async fn ended(&mut self, end: SessionEnd) -> Session {
+        if let Some(mut reader) = self.reader.take() {
+            drained(&mut reader).await;
+        }
+        Session {
+            duration: self.started.elapsed(),
+            end,
+            error_output: self.error_tail(),
+        }
+    }
+
+    /// Waits for the exit, or ends the game when stopped, wineserver included.
     pub async fn wait_or_stop(
         mut self,
         stop: &Stopper,
         teardown: Option<ResolvedCommand>,
     ) -> CoreResult<Session> {
-        let exited = {
-            let wait = self.child.wait();
-            tokio::pin!(wait);
-            tokio::select! {
-                status = &mut wait => Some(status?),
-                _ = stop.wait() => None,
-            }
+        let exited = tokio::select! {
+            status = self.child.wait() => Some(status?),
+            _ = stop.wait() => None,
         };
 
         if let Some(status) = exited {
@@ -937,31 +852,18 @@ impl Supervisor {
             };
 
             if !stopped_after_handoff {
-                self.drain_stderr().await;
-                return Ok(Session {
-                    duration: self.started.elapsed(),
-                    end: SessionEnd::Exited {
-                        code: status.code(),
-                    },
-                    error_output: self.error_tail(),
-                });
+                let code = status.code();
+                return Ok(self.ended(SessionEnd::Exited { code }).await);
             }
         }
 
         if let Some(teardown) = teardown {
-            tracing::info!(program = ?teardown.program, "ending the game's Wine prefix");
-            // Bounded: this is the way out of a game that will not close.
-            match tokio::time::timeout(STOP_GRACE, run_capturing(&teardown)).await {
-                Ok(Err(e)) => tracing::warn!(error = %e, "could not end the Wine prefix"),
-                Err(_) => tracing::warn!("wineserver did not return; killing anyway"),
-                Ok(Ok(_)) => {}
-            }
+            end_prefix(&teardown).await;
         }
         self.terminate().await
     }
 
-    /// A bootstrapper exits first and leaves the game behind, in its process group here and
-    /// its job on Windows, so the session lasts until that is empty.
+    /// A bootstrapper exits first, so the session lasts until its group or job is empty.
     async fn wait_for_empty_tree(&self) {
         #[cfg(unix)]
         if let Some(group) = self.group {
@@ -982,36 +884,14 @@ impl Supervisor {
         #[cfg(unix)]
         if let Some(pid) = self.group {
             // Signal the whole group so a bootstrapped game does not survive as an orphan.
-            // SAFETY: `killpg` with a valid pid; a failure here is not fatal.
-            unsafe {
-                libc_killpg(pid as i32, 15); // SIGTERM
-            }
+            signal_group(pid, libc::SIGTERM);
         }
 
         #[cfg(unix)]
         end_tree(&mut self.child, self.group).await;
         #[cfg(not(unix))]
         let _ = self.child.kill().await;
-        self.drain_stderr().await;
-        Ok(Session {
-            duration: self.started.elapsed(),
-            end: SessionEnd::Terminated,
-            error_output: self.error_tail(),
-        })
-    }
-
-    /// Wait for the stderr reader to finish so the tail is complete, with a timeout in case
-    /// a descendant inherited the pipe and outlived the process.
-    async fn drain_stderr(&mut self) {
-        let Some(reader) = self.reader.take() else {
-            return;
-        };
-        if tokio::time::timeout(std::time::Duration::from_secs(2), reader)
-            .await
-            .is_err()
-        {
-            tracing::debug!("stderr was still open after the process exited; tail may be short");
-        }
+        Ok(self.ended(SessionEnd::Terminated).await)
     }
 
     fn error_tail(&self) -> String {
@@ -1022,30 +902,20 @@ impl Supervisor {
     }
 }
 
-#[cfg(unix)]
-extern "C" {
-    #[link_name = "setsid"]
-    fn libc_setsid() -> i32;
-    #[link_name = "killpg"]
-    fn libc_killpg(pgrp: i32, sig: i32) -> i32;
-}
-
 /// How often to look for a game still running after the program we started has exited.
 #[cfg(unix)]
-const GROUP_POLL: std::time::Duration = std::time::Duration::from_millis(250);
+const GROUP_POLL: Duration = Duration::from_millis(250);
 
-/// Wait until nothing is left in a process group. A bootstrapper that hands off to the real
-/// game exits first, and the game is still in the group.
+/// Waits until a process group is empty, as a bootstrapper exits before the game.
 #[cfg(unix)]
 async fn wait_for_empty_group(group: u32) {
-    // SAFETY: signal 0 delivers nothing; `killpg` only reports whether the group has members.
-    while unsafe { libc_killpg(group as i32, 0) } == 0 {
+    while signal_group(group, 0) {
         tokio::time::sleep(GROUP_POLL).await;
     }
 }
 
 /// Variables the app set for its own window, which the programs it starts must not inherit.
-static OWN_ENV: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+static OWN_ENV: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
 
 /// Keeps `name` out of every program [`clean_for_host`] prepares.
 pub fn keep_from_children(name: &'static str) {
@@ -1054,8 +924,7 @@ pub fn keep_from_children(name: &'static str) {
     }
 }
 
-/// Strip what the app set for itself, and AppImage paths before starting a host program, or
-/// python3 and the Steam Runtime load the image's libraries instead of the system's.
+/// Strips AppImage paths, or host programs would load the image's libraries.
 pub fn clean_for_host(cmd: &mut Command) {
     // Our stdin can be a pipe that never closes; a child reading it would wait forever.
     cmd.stdin(Stdio::null());
@@ -1071,18 +940,13 @@ pub fn clean_for_host(cmd: &mut Command) {
         .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)));
     for (key, change) in appimage_changes(vars, &appdir) {
         match change {
-            Some(value) => {
-                cmd.env(key, value);
-            }
-            None => {
-                cmd.env_remove(key);
-            }
-        }
+            Some(value) => cmd.env(key, value),
+            None => cmd.env_remove(key),
+        };
     }
 }
 
-/// For each variable pointing into the AppImage: its value with those entries removed, or
-/// `None` when nothing else was in it.
+/// Variables pointing into the AppImage, without those entries. `None` when nothing is left.
 fn appimage_changes(
     vars: impl Iterator<Item = (String, String)>,
     appdir: &str,
@@ -1102,25 +966,7 @@ fn appimage_changes(
         .collect()
 }
 
-/// Address-space resource, as numbered by the Linux kernel.
-#[cfg(target_os = "linux")]
-const RLIMIT_AS: i32 = 9;
-
-#[cfg(target_os = "linux")]
-#[repr(C)]
-struct RLimit {
-    rlim_cur: u64,
-    rlim_max: u64,
-}
-
-#[cfg(target_os = "linux")]
-extern "C" {
-    #[link_name = "setrlimit64"]
-    fn setrlimit(resource: i32, rlim: *const RLimit) -> i32;
-}
-
-/// The Job Object a program and everything it starts belong to. It never kills on close, so
-/// quitting Gameyfin leaves a running game alone.
+/// The Job Object of a program. Never kills on close, so quitting Gameyfin spares the game.
 #[cfg(windows)]
 mod windows_job {
     use tokio::process::Child;
@@ -1237,8 +1083,7 @@ mod windows_job {
     }
 }
 
-/// Whether a path is a web browser. A game that opened a page leaves one in its job, which
-/// must not count as playing.
+/// Whether a path is a browser, which a game may open and which does not count as playing.
 #[cfg(any(windows, test))]
 fn is_browser(path: &str) -> bool {
     const BROWSERS: [&str; 8] = [
@@ -1327,8 +1172,7 @@ mod tests {
     #[tokio::test]
     #[cfg(unix)]
     async fn stopping_reaches_the_children_the_program_started() {
-        // The installer's real work is in the helpers it runs, so killing only the process
-        // we spawned would leave those behind holding the memory we were trying to free.
+        // Killing only our own child would leave the installer's helpers running.
         let marker = std::env::temp_dir().join(format!("gameyfin-stop-{}", std::process::id()));
         let _ = std::fs::remove_file(&marker);
 
@@ -1400,8 +1244,7 @@ mod tests {
     #[tokio::test]
     #[cfg(unix)]
     async fn output_survives_a_descendant_that_keeps_the_pipe_open() {
-        // A process escaping the group holds stdout open, so the reader never sees EOF. What
-        // it printed before that must still come back.
+        // A process outside the group keeps stdout open, so the reader never sees EOF.
         let stop = Stopper::new();
         let stopper = stop.clone();
         tokio::spawn(async move {
@@ -1475,8 +1318,7 @@ mod tests {
 
     #[test]
     fn quoting_survives_the_characters_this_app_puts_in_paths() {
-        // Backslashes are literal inside a PowerShell single-quoted string, which is why
-        // it is the right quote for a Windows path.
+        // Backslashes are literal in a PowerShell single-quoted string.
         assert_eq!(
             ps_quote("C:\\Games\\(76) Metal Slug Tactics"),
             "'C:\\Games\\(76) Metal Slug Tactics'"
@@ -1667,8 +1509,7 @@ mod tests {
     #[tokio::test]
     #[cfg(unix)]
     async fn a_failing_launch_keeps_its_error_output() {
-        // Without this, a game that never starts is indistinguishable from one the user
-        // closed at once: same duration, same cleared activity, no reason anywhere.
+        // Else a game that never starts looks like one the user closed at once.
         let supervisor = Supervisor::spawn(&command(
             "/bin/sh",
             &["-c", "echo 'could not find libfoo.so' >&2; exit 1"],
@@ -1687,8 +1528,7 @@ mod tests {
     #[tokio::test]
     #[cfg(unix)]
     async fn error_output_is_bounded_by_the_last_lines() {
-        // Wine emits pages of `fixme:` noise, so the buffer must not grow with the
-        // session, and the end is the part worth keeping.
+        // Wine emits pages of `fixme:`, so the buffer is bounded and keeps the end.
         let supervisor = Supervisor::spawn(&command(
             "/bin/sh",
             &[
@@ -1736,8 +1576,7 @@ mod tests {
 
     #[test]
     fn output_that_is_entirely_noise_still_reports_something() {
-        // Better a useless message than an empty one: "it failed and said nothing" is
-        // itself a diagnosis.
+        // A useless message still beats an empty one.
         let run = CapturedRun {
             status: Some(1),
             stdout: String::new(),

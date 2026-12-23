@@ -1,5 +1,4 @@
-//! Deciding what a game's saves need, and doing it. The decisions are pure functions over
-//! local and remote state, testable without a server or the helper; [`SaveSync`] transfers.
+//! Decides what a game's saves need, as pure functions, and has [`SaveSync`] do it.
 
 use std::path::{Path, PathBuf};
 
@@ -16,18 +15,14 @@ use serde::{Deserialize, Serialize};
 pub struct LocalSaveState {
     /// Ludusavi title this game resolved to. Absent means it was never matched.
     pub ludusavi_title: Option<String>,
-    /// Whether identification has been attempted, so a game the helper does not recognise
-    /// stops re-running the whole search on every refresh.
+    /// Whether identification was tried, so an unknown game is not searched for every time.
     pub match_attempted: bool,
-    /// Near misses from that search, kept so the user can be offered them without
-    /// searching again.
+    /// Near misses from that search, to offer without searching again.
     pub match_candidates: Vec<String>,
-    /// When the game database that search ran against was written. A newer one searches again,
-    /// since it may know the game by now.
+    /// When the database searched was written. A newer one may know the game, so searches again.
     #[serde(default)]
     pub match_manifest: Option<String>,
-    /// Save folders the user named by hand, for a game the database does not cover or
-    /// covers incompletely. Registered with Ludusavi as a custom game.
+    /// Save folders set by hand, registered with Ludusavi as a custom game.
     #[serde(default)]
     pub custom_paths: Vec<String>,
     /// The version this machine last restored from or uploaded, as the store names it.
@@ -37,8 +32,7 @@ pub struct LocalSaveState {
     pub last_backup_hash: Option<String>,
     pub last_backup_at: Option<String>,
     pub platform: Option<SavePlatform>,
-    /// The version a first-play offer was declined for. Only that version is kept out: a
-    /// newer save arriving later is offered again.
+    /// The version a first-play offer was declined for. A newer one is offered again.
     #[serde(default)]
     pub pull_offer_declined: Option<String>,
     /// A backup after playing that could not reach the store, retried until it does.
@@ -49,16 +43,13 @@ pub struct LocalSaveState {
     pub unpublished: bool,
 }
 
-/// Whether this machine has never synced this game, so save files on disk may predate sync
-/// and no backup has captured them. Restoring over them without asking is silent data loss.
+/// Whether this PC never synced this game, so restoring could overwrite saves with no backup.
 pub fn never_synced(local: &LocalSaveState) -> bool {
     local.last_synced_save_id.is_none() && local.last_backup_hash.is_none()
 }
 
 impl LocalSaveState {
-    /// Forgets what this PC last synced, so its next start is a first start again, while keeping
-    /// how the game's saves are found. A pending upload stays: its files may still be there, and
-    /// with no base the store stops it at a conflict instead of burying a newer save.
+    /// Forgets the last sync, so the next start counts as a first one. A pending upload stays.
     pub fn forget_sync(&mut self) {
         self.last_synced_save_id = None;
         self.last_backup_hash = None;
@@ -67,10 +58,7 @@ impl LocalSaveState {
     }
 }
 
-/// Whether this PC's record of its last sync is about save files that are gone: the game was
-/// installed again since, and every save file here was written after that install began, as
-/// when a fresh prefix fills the save folder with defaults. Judged by that record, such a save
-/// counts as played on top of the last sync and would be uploaded over the real one.
+/// Whether the sync record is about files since gone: all here are newer than the reinstall.
 pub fn synced_before_install(
     local: &LocalSaveState,
     install_began: Option<time::OffsetDateTime>,
@@ -93,8 +81,7 @@ pub fn synced_before_install(
 /// What a first launch on this PC does with a save already in the store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FirstStart {
-    /// Settled at launch: restored unasked with no save files here, taken as synced when they
-    /// match the stored save, and otherwise asked, since the game may predate Gameyfin here.
+    /// Settled at launch: restored if nothing is here, synced if equal, otherwise asked.
     Ask,
     /// The user already chose this PC's save over this exact version.
     KeepLocal,
@@ -108,8 +95,7 @@ pub fn first_start(local: &LocalSaveState, newest_remote_id: &str) -> FirstStart
     }
 }
 
-/// A PC whose record says in sync but that has no save files left, deleted or never really
-/// restored, needs the stored save back rather than being told it is up to date.
+/// In sync by the record but with no files left, so the stored save is needed back.
 pub fn missing_here(
     judged: SaveSyncState,
     newest: Option<&SaveVersion>,
@@ -124,68 +110,18 @@ pub fn missing_here(
     }
 }
 
-/// Drops deleted versions from what this PC remembers. One built on a deleted version moves to
-/// the newest left, or its next upload names a base the store no longer has.
+/// Drops deleted versions from the record. A base that is gone moves to the newest left.
 pub fn forget_versions(
     local: &mut LocalSaveState,
     deleted: &[String],
     newest_left: Option<String>,
 ) {
-    if local
-        .last_synced_save_id
-        .as_ref()
-        .is_some_and(|id| deleted.contains(id))
-    {
+    let gone = |id: &Option<String>| id.as_ref().is_some_and(|id| deleted.contains(id));
+    if gone(&local.last_synced_save_id) {
         local.last_synced_save_id = newest_left;
     }
-    if local
-        .pull_offer_declined
-        .as_ref()
-        .is_some_and(|id| deleted.contains(id))
-    {
+    if gone(&local.pull_offer_declined) {
         local.pull_offer_declined = None;
-    }
-}
-
-#[cfg(test)]
-mod missing_and_deleted_tests {
-    use super::*;
-
-    fn version(id: &str) -> SaveVersion {
-        serde_json::from_value(serde_json::json!({
-            "id": id, "gameId": 1, "createdAt": "2026-09-01T10:00:00Z",
-            "sizeBytes": 10, "contentHash": "h", "platform": "WINDOWS", "deviceName": "Desk"
-        }))
-        .unwrap()
-    }
-
-    #[test]
-    fn in_sync_with_no_files_here_restores() {
-        let newest = version("7");
-        let judged = SaveSyncState::InSync {
-            last_synced_at: None,
-        };
-        assert!(matches!(
-            missing_here(judged.clone(), Some(&newest), false),
-            SaveSyncState::RemoteNewer { .. }
-        ));
-        assert_eq!(missing_here(judged.clone(), Some(&newest), true), judged);
-    }
-
-    #[test]
-    fn deleting_the_version_this_pc_is_on_moves_it_to_the_newest_left() {
-        let mut local = LocalSaveState {
-            last_synced_save_id: Some("7".into()),
-            pull_offer_declined: Some("7".into()),
-            ..Default::default()
-        };
-        forget_versions(&mut local, &["7".into()], Some("5".into()));
-        assert_eq!(local.last_synced_save_id.as_deref(), Some("5"));
-        assert_eq!(local.pull_offer_declined, None);
-
-        // Deleting some other version leaves this PC where it was.
-        forget_versions(&mut local, &["3".into()], Some("5".into()));
-        assert_eq!(local.last_synced_save_id.as_deref(), Some("5"));
     }
 }
 
@@ -198,8 +134,7 @@ mod missing_and_deleted_tests {
 )]
 #[ts(export)]
 pub enum SaveSyncState {
-    /// Switched off in this app's settings. Separate from [`Self::Unsupported`]: blaming the
-    /// server for a local toggle sends people to their administrator over their own checkbox.
+    /// Switched off in this app. Separate from [`Self::Unsupported`], which blames the server.
     Off,
     /// The server has no save sync at all, so it predates the feature.
     Unsupported,
@@ -212,8 +147,7 @@ pub enum SaveSyncState {
     NeverSynced,
     /// The helper recognised the game but found no save files where it expected them.
     NothingToBackUp {
-        /// The title it searched under, which is what the user needs to judge whether the
-        /// game was matched to the wrong entry or simply has nothing saved yet.
+        /// The title searched under, so the user can tell a wrong match from no saves yet.
         title: String,
         /// Whether the helper's database had anything to say about that title at all.
         known: bool,
@@ -235,8 +169,7 @@ pub enum SaveSyncState {
         local_at: Option<String>,
         remote: Box<SaveVersion>,
     },
-    /// Only saves from a system that does not map onto this one are stored, and this PC has
-    /// nothing of its own to upload. Folders mapped by hand bridge the two.
+    /// Only saves from another system are stored, and none are here. Mapped folders bridge them.
     PlatformMismatch {
         local: SavePlatform,
         remote: SavePlatform,
@@ -268,8 +201,7 @@ pub struct ThisPc<'a> {
     pub any_platform: bool,
 }
 
-/// Decides what a game's saves need, against the newest version that restores here: a save from a
-/// system that does not map onto this one is that system's line. `local_changed` is the caller's.
+/// Decides against the newest version that restores here. `local_changed` is the caller's.
 pub fn decide(
     local: &LocalSaveState,
     versions: &[SaveVersion],
@@ -315,8 +247,7 @@ pub fn decide(
     }
 }
 
-/// Whether `newest` was written without seeing `ours`, both on top of one earlier version. A
-/// replicated folder allows that when two PCs upload before it catches up. Unknown counts as no.
+/// Whether `newest` was written without seeing `ours`, as a replicated folder allows.
 fn forked(versions: &[SaveVersion], newest: &SaveVersion, ours: Option<&str>) -> bool {
     let Some(ours) = ours else { return false };
     let Some(our_base) = versions
@@ -345,14 +276,10 @@ fn forked(versions: &[SaveVersion], newest: &SaveVersion, ours: Option<&str>) ->
 }
 
 fn platform_of(version: &SaveVersion) -> SavePlatform {
-    version
-        .platform
-        .parse::<SavePlatform>()
-        .unwrap_or(SavePlatform::Unknown)
+    version.platform.parse().unwrap_or(SavePlatform::Unknown)
 }
 
-/// Whether a stored version restores into the right places on this PC. Our own upload always
-/// does, whatever an older client tagged it: it came from these very paths.
+/// Whether a stored version restores here. Our own always does, whatever its tag.
 pub fn restorable_here(remote: &SaveVersion, here: &ThisPc) -> bool {
     let ours =
         here.installation_id.is_some() && remote.installation_id.as_deref() == here.installation_id;
@@ -366,8 +293,7 @@ pub fn newest_usable<'a>(versions: &'a [SaveVersion], here: &ThisPc) -> Option<&
         .find(|version| restorable_here(version, here))
 }
 
-/// Whether an upload built on `base` may go past the newest stored version: only when all that
-/// is newer comes from a system that does not restore here, so nothing this PC could use is buried.
+/// Whether an upload on `base` may go past newer versions: only if none restore here.
 pub fn passes_other_systems(versions: &[SaveVersion], base: Option<&str>, here: &ThisPc) -> bool {
     let usable = newest_usable(versions, here).map(|v| v.id.as_str());
     let newest = versions.first().map(|v| v.id.as_str());
@@ -382,17 +308,13 @@ pub fn needs_attention(state: &SaveSyncState) -> bool {
     )
 }
 
-/// Where a game's uploadable archive lives. Beside the staging directory, never inside
-/// it, or packing would try to include its own output.
+/// A game's uploadable archive. Beside the staging folder, or it would pack itself.
 pub fn archive_path(saves_root: &Path, game_id: i64) -> PathBuf {
     saves_root.join(format!("{game_id}.zip"))
 }
 
-/// Packs a backup directory into the archive a store holds. The whole folder, not the inner
-/// zip: a restore ignores any folder without the `mapping.yaml` written beside it.
+/// Packs the whole backup folder: a restore needs the `mapping.yaml` beside the zip.
 pub fn pack(staging: &Path, archive: &Path) -> std::io::Result<u64> {
-    use std::io::Write;
-
     if let Some(parent) = archive.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -405,23 +327,19 @@ pub fn pack(staging: &Path, archive: &Path) -> std::io::Result<u64> {
 
     let mut entries = Vec::new();
     collect_files(staging, staging, &mut entries)?;
-    // Deterministic order, so the same backup produces the same bytes and the content hash
-    // does not change for a save that did not.
+    // Sorted, so the same backup gives the same bytes and hash.
     entries.sort();
 
     for relative in entries {
-        let absolute = staging.join(&relative);
         zip.start_file(relative.to_string_lossy().replace('\\', "/"), options)?;
-        let bytes = std::fs::read(&absolute)?;
-        zip.write_all(&bytes)?;
+        std::io::copy(&mut std::fs::File::open(staging.join(&relative))?, &mut zip)?;
     }
 
     zip.finish()?;
     Ok(std::fs::metadata(archive)?.len())
 }
 
-/// Unpacks a downloaded archive into the staging directory, replacing what was there: a
-/// half-merged mixture of two machines' backups is worse than either.
+/// Unpacks into the staging folder, replacing it: two mixed backups are worse than either.
 pub fn unpack(archive: &Path, staging: &Path) -> std::io::Result<()> {
     if staging.exists() {
         std::fs::remove_dir_all(staging)?;
@@ -429,16 +347,12 @@ pub fn unpack(archive: &Path, staging: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(staging)?;
 
     let file = std::fs::File::open(archive)?;
-    let mut zip = zip::ZipArchive::new(file)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let mut zip = zip::ZipArchive::new(file)?;
 
     for index in 0..zip.len() {
-        let mut entry = zip
-            .by_index(index)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let mut entry = zip.by_index(index)?;
 
-        // `enclosed_name` rejects absolute paths and `..`, so a hostile archive cannot
-        // write outside the staging directory.
+        // `enclosed_name` rejects absolute paths and `..`.
         let Some(relative) = entry.enclosed_name() else {
             continue;
         };
@@ -529,8 +443,7 @@ impl SaveSync {
             .await
             .map_err(|e| ApiError::Other(e.to_string()))?;
 
-        // The upload is the half of a backup that was invisible in the log, so a save that
-        // scanned fine and never arrived looked identical to one that was never attempted.
+        // Logged, or a save that never arrived looks like one never attempted.
         tracing::info!(
             game_id,
             bytes,
@@ -592,8 +505,7 @@ pub async fn staged_hash(saves_root: &Path, game_id: i64) -> SaveResult<Option<S
 
 #[cfg(test)]
 mod tests {
-    /// The staging directory has to be the one Ludusavi wrote into: packing the wrong level
-    /// finds nothing and uploads an empty archive over a good backup.
+    /// Packing the wrong level would upload an empty archive over a good backup.
     #[test]
     fn staging_is_the_directory_ludusavi_backs_up_into() {
         let root = std::path::Path::new("/games/Gameyfin/Saves");
@@ -881,8 +793,7 @@ mod tests {
 
     #[test]
     fn our_own_upload_is_restorable_whatever_it_is_tagged() {
-        // Older clients tagged Proton saves LINUX. They came from these paths, so the machine
-        // that wrote them keeps using them.
+        // Older clients tagged Proton saves LINUX, though they came from these paths.
         let mut mine = remote(5, "LINUX");
         mine.installation_id = Some("this-pc".into());
         let here = ThisPc {
@@ -970,8 +881,7 @@ mod tests {
     fn a_backup_folder_round_trips_through_the_archive() {
         let root = scratch("roundtrip");
         let staging = root.join("staging");
-        // What Ludusavi actually leaves behind: a game folder with its mapping alongside
-        // the payload. A restore ignores a folder with no mapping.yaml, so both must survive.
+        // What Ludusavi leaves behind. A restore ignores a folder without `mapping.yaml`.
         std::fs::create_dir_all(staging.join("Celeste")).unwrap();
         std::fs::write(staging.join("Celeste/mapping.yaml"), b"name: Celeste").unwrap();
         std::fs::write(staging.join("Celeste/backup-1.zip"), b"payload bytes").unwrap();
@@ -1092,5 +1002,47 @@ mod first_start_tests {
                 .unwrap();
         assert_eq!(Some("Celeste".to_string()), old.ludusavi_title);
         assert_eq!(None, old.pull_offer_declined);
+    }
+}
+
+#[cfg(test)]
+mod missing_and_deleted_tests {
+    use super::*;
+
+    fn version(id: &str) -> SaveVersion {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "gameId": 1, "createdAt": "2026-09-01T10:00:00Z",
+            "sizeBytes": 10, "contentHash": "h", "platform": "WINDOWS", "deviceName": "Desk"
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn in_sync_with_no_files_here_restores() {
+        let newest = version("7");
+        let judged = SaveSyncState::InSync {
+            last_synced_at: None,
+        };
+        assert!(matches!(
+            missing_here(judged.clone(), Some(&newest), false),
+            SaveSyncState::RemoteNewer { .. }
+        ));
+        assert_eq!(missing_here(judged.clone(), Some(&newest), true), judged);
+    }
+
+    #[test]
+    fn deleting_the_version_this_pc_is_on_moves_it_to_the_newest_left() {
+        let mut local = LocalSaveState {
+            last_synced_save_id: Some("7".into()),
+            pull_offer_declined: Some("7".into()),
+            ..Default::default()
+        };
+        forget_versions(&mut local, &["7".into()], Some("5".into()));
+        assert_eq!(local.last_synced_save_id.as_deref(), Some("5"));
+        assert_eq!(local.pull_offer_declined, None);
+
+        // Deleting some other version leaves this PC where it was.
+        forget_versions(&mut local, &["3".into()], Some("5".into()));
+        assert_eq!(local.last_synced_save_id.as_deref(), Some("5"));
     }
 }

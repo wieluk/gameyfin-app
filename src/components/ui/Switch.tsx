@@ -10,7 +10,7 @@ export function Switch({
   ...aria
 }: {
   checked: boolean;
-  onChange: (next: boolean) => void | Promise<void>;
+  onChange: (next: boolean) => unknown;
   disabled?: boolean;
   /** Shown to the right, for a switch standing alone in a toolbar. */
   label?: string;
@@ -66,7 +66,7 @@ export function SwitchField({
   label: string;
   hint?: React.ReactNode;
   checked: boolean;
-  onChange: (next: boolean) => void | Promise<void>;
+  onChange: (next: boolean) => unknown;
   /** Greyed out and inert, for a setting that only applies when another one is on. */
   disabled?: boolean;
   /** Dependent settings, shown on a rail linked to this switch. */
@@ -106,7 +106,7 @@ function SwitchRow({
   label: string;
   hint?: React.ReactNode;
   checked: boolean;
-  onChange: (next: boolean) => void | Promise<void>;
+  onChange: (next: boolean) => unknown;
   disabled: boolean;
 }) {
   return (

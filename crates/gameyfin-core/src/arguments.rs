@@ -1,66 +1,60 @@
-//! Split a typed argument string into an argv, deliberately not a shell: no expansion,
-//! globbing, substitution or operators, so a text field cannot become an execution vector.
+//! Splits typed arguments into an argv. Not a shell: no expansion, globbing or operators.
 
-/// Backslash-in-double-quotes is kept literal (unlike POSIX) so pasted Windows paths like
-/// `/DIR="C:\Program Files\Thing"` survive with their separators intact.
+/// The arguments so far. `current` is `Some` once one starts, so an explicit `""` survives.
+#[derive(Default)]
+struct Splitter {
+    done: Vec<String>,
+    current: Option<String>,
+}
+
+impl Splitter {
+    fn current(&mut self) -> &mut String {
+        self.current.get_or_insert_default()
+    }
+
+    fn end_argument(&mut self) {
+        self.done.extend(self.current.take());
+    }
+
+    fn finish(mut self) -> Vec<String> {
+        self.end_argument();
+        self.done
+    }
+}
+
+/// Unlike POSIX, a backslash in double quotes is literal, so pasted Windows paths survive.
 pub fn split(input: &str) -> Vec<String> {
-    let mut arguments = Vec::new();
-    let mut current = String::new();
-    // Tracks whether `current` got any input, so an explicit `""` survives but whitespace
-    // does not produce a blank argument.
-    let mut started = false;
+    let mut out = Splitter::default();
     let mut quote: Option<char> = None;
-    let mut chars = input.chars();
+    let mut chars = input.chars().peekable();
 
     while let Some(c) = chars.next() {
         match c {
             '\\' if quote.is_none() => {
                 if let Some(next) = chars.next() {
-                    current.push(next);
-                    started = true;
+                    out.current().push(next);
                 }
             }
+            // Any other character after it makes it a Windows path separator, not an escape.
             '\\' if quote == Some('"') => {
-                match chars.clone().next() {
-                    Some(next @ ('"' | '\\')) => {
-                        chars.next();
-                        current.push(next);
-                    }
-                    // Windows path separator, not an escape.
-                    _ => current.push('\\'),
-                }
-                started = true;
+                let escaped = chars.next_if(|next| matches!(next, '"' | '\\'));
+                out.current().push(escaped.unwrap_or('\\'));
             }
             '"' | '\'' if quote.is_none() => {
                 quote = Some(c);
-                started = true;
+                out.current();
             }
             c if Some(c) == quote => quote = None,
-            c if c.is_whitespace() && quote.is_none() => {
-                if started {
-                    arguments.push(std::mem::take(&mut current));
-                    started = false;
-                }
-            }
-            c => {
-                current.push(c);
-                started = true;
-            }
+            c if c.is_whitespace() && quote.is_none() => out.end_argument(),
+            c => out.current().push(c),
         }
     }
-
-    if started {
-        arguments.push(current);
-    }
-    arguments
+    out.finish()
 }
 
-/// Split a command line the way a Windows program does, for one a Windows installer recorded:
-/// a backslash is literal unless it leads up to a double quote.
+/// Splits like Windows does: a backslash is literal unless it leads up to a double quote.
 pub fn split_windows(input: &str) -> Vec<String> {
-    let mut arguments = Vec::new();
-    let mut current = String::new();
-    let mut started = false;
+    let mut out = Splitter::default();
     let mut quoted = false;
     let mut chars = input.chars().peekable();
 
@@ -71,40 +65,25 @@ pub fn split_windows(input: &str) -> Vec<String> {
                 while chars.next_if_eq(&'\\').is_some() {
                     run += 1;
                 }
-                started = true;
-                if chars.peek() != Some(&'"') {
-                    current.extend(std::iter::repeat_n('\\', run));
-                    continue;
-                }
-                current.extend(std::iter::repeat_n('\\', run / 2));
+                let before_quote = chars.peek() == Some(&'"');
+                let literal = if before_quote { run / 2 } else { run };
+                out.current().extend(std::iter::repeat_n('\\', literal));
                 // An odd one escapes the quote, which otherwise opens or closes as usual.
-                if run % 2 == 1 {
-                    current.extend(chars.next());
+                if before_quote && run % 2 == 1 {
+                    out.current().extend(chars.next());
                 }
             }
             // Doubled inside quotes, it is a quote of its own.
-            '"' if quoted && chars.next_if_eq(&'"').is_some() => current.push('"'),
+            '"' if quoted && chars.next_if_eq(&'"').is_some() => out.current().push('"'),
             '"' => {
                 quoted = !quoted;
-                started = true;
+                out.current();
             }
-            ' ' | '\t' if !quoted => {
-                if started {
-                    arguments.push(std::mem::take(&mut current));
-                    started = false;
-                }
-            }
-            c => {
-                current.push(c);
-                started = true;
-            }
+            ' ' | '\t' if !quoted => out.end_argument(),
+            c => out.current().push(c),
         }
     }
-
-    if started {
-        arguments.push(current);
-    }
-    arguments
+    out.finish()
 }
 
 /// Render an argument list back into an editable string; the inverse of [`split`].
@@ -114,7 +93,7 @@ pub fn join(arguments: &[String]) -> String {
         .map(|argument| {
             if argument.is_empty() {
                 "\"\"".to_string()
-            } else if argument.contains([' ', '\t', '"', '\'', '\\']) {
+            } else if argument.contains(|c: char| c.is_whitespace() || "\"'\\".contains(c)) {
                 let escaped = argument.replace('\\', r"\\").replace('"', "\\\"");
                 format!("\"{escaped}\"")
             } else {
@@ -224,6 +203,7 @@ mod tests {
             r#"/DIR="C:\Program Files\Thing""#,
             r#"-a "" -b"#,
             "'one two' three",
+            "\"no\u{a0}break\"",
         ] {
             let parts = split(original);
             assert_eq!(split(&join(&parts)), parts, "round trip of {original:?}");

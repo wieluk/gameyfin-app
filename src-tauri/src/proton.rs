@@ -1,5 +1,4 @@
-//! Running Windows games through umu and Proton: the launcher, the downloaded builds, and
-//! which runtime a game gets.
+//! Runs Windows games through umu and Proton, and picks the runtime for each.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -11,7 +10,8 @@ use gameyfin_core::{RuntimeContext, WindowsRuntime};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 
-use crate::error::{blocking, CommandError, CommandResult, Context};
+use crate::error::{off_thread, CommandError, CommandResult, Context};
+use crate::sandbox::{host_flatpak, info_value};
 use crate::state::AppState;
 
 /// Tells the Steam Runtime container which extra host folders to share.
@@ -68,8 +68,7 @@ pub async fn umu_launcher() -> Result<PathBuf, String> {
         .clone()
 }
 
-/// Library folders outside home, /media, /mnt and /run/media are invisible in the container,
-/// so an installer writing there would land in a copy that vanishes.
+/// Other folders are invisible in the container, so an install there would vanish.
 pub fn container_mounts(state: &AppState, runtime: &WindowsRuntime) -> Option<(String, String)> {
     if runtime.is_wine() {
         return None;
@@ -98,6 +97,12 @@ pub async fn runtime_context(
     }
 }
 
+/// The downloaded builds, newest first.
+pub async fn installed(state: &AppState) -> Vec<InstalledProton> {
+    let config_dir = state.config_dir();
+    off_thread(move || proton::installed(&config_dir)).await
+}
+
 /// The runtime a game runs with: Proton where it can, Gameyfin's Wine otherwise.
 pub async fn runtime_for_game(
     state: &AppState,
@@ -105,10 +110,7 @@ pub async fn runtime_for_game(
     program: Option<&Path>,
 ) -> CommandResult<WindowsRuntime> {
     let ctx = runtime_context(state, Some(game_id), program).await;
-    let found = tokio::task::spawn_blocking(move || gameyfin_core::detect_windows_runtime(&ctx))
-        .await
-        .context("could not look for a runtime")?;
-    if let Some(runtime) = found {
+    if let Some(runtime) = off_thread(move || gameyfin_core::detect_windows_runtime(&ctx)).await {
         return Ok(runtime);
     }
     let hint = gameyfin_core::windows_runtime_hint();
@@ -118,8 +120,7 @@ pub async fn runtime_for_game(
     }))
 }
 
-/// Downloads UMU-Proton when there is no build yet. Not fatal: Wine remains. The caller holds
-/// the runtime lock.
+/// Downloads UMU-Proton when there is no build. Not fatal. The caller holds the runtime lock.
 pub async fn ensure_default(app: &AppHandle, state: &AppState, game_id: Option<i64>) {
     if umu_launcher().await.is_err() || !proton::installed(&state.config_dir()).is_empty() {
         return;
@@ -165,13 +166,14 @@ pub fn remove_replaced_later(app: &AppHandle) {
     });
 }
 
-/// Removes builds a newer one replaced, except those a running game loads its files from. The
-/// caller holds the runtime lock.
+/// Removes replaced builds no running game uses. The caller holds the runtime lock.
 async fn remove_replaced(app: &AppHandle) {
     let state = app.state::<AppState>();
     let (config_dir, in_use) = (state.config_dir(), state.proton_in_use());
-    let _ =
-        tokio::task::spawn_blocking(move || proton::remove_replaced(&config_dir, &in_use)).await;
+    off_thread(move || {
+        proton::remove_replaced(&config_dir, &in_use);
+    })
+    .await;
 }
 
 /// The newest tag announced per family, so a release the user skips is announced only once.
@@ -193,10 +195,7 @@ pub async fn watch_for_updates(app: AppHandle) {
 async fn announce_updates(app: &AppHandle) {
     let state = app.state::<AppState>();
     let config_dir = state.config_dir();
-    let dir = config_dir.clone();
-    let installed = tokio::task::spawn_blocking(move || proton::installed(&dir))
-        .await
-        .unwrap_or_default();
+    let installed = installed(&state).await;
     if installed.is_empty() {
         return;
     }
@@ -253,7 +252,6 @@ pub struct ProtonStatus {
 
 #[tauri::command]
 pub async fn proton_status(state: State<'_, AppState>) -> CommandResult<ProtonStatus> {
-    let config_dir = state.config_dir();
     let http = state.http();
     // An unreachable feed only hides the update offer.
     let latest = |family: ProtonFamily| {
@@ -270,12 +268,8 @@ pub async fn proton_status(state: State<'_, AppState>) -> CommandResult<ProtonSt
         latest(ProtonFamily::GeProton),
         latest(ProtonFamily::ProtonCachyos)
     );
-    let installed = blocking("could not list Proton builds", move || {
-        Ok::<_, std::convert::Infallible>(proton::installed(&config_dir))
-    })
-    .await?;
     Ok(ProtonStatus {
-        installed,
+        installed: installed(&state).await,
         latest_umu,
         latest_ge,
         latest_cachyos,
@@ -286,8 +280,7 @@ pub async fn proton_status(state: State<'_, AppState>) -> CommandResult<ProtonSt
     })
 }
 
-/// The Flatpak ref with the runtime's 32-bit libraries. Its version must match the manifest's
-/// freedesktop base, which a test checks.
+/// The runtime's 32-bit libraries. A test keeps the version in step with the manifest.
 const I386_EXTENSION: &str = "org.freedesktop.Platform.Compat.i386//25.08";
 const GL32_EXTENSION: &str = "org.freedesktop.Platform.GL32";
 /// Mesa follows the runtime, while NVIDIA's drivers stay on one branch.
@@ -304,16 +297,14 @@ fn gl32_ref(driver: &str) -> String {
     format!("{GL32_EXTENSION}.{driver}//{version}")
 }
 
-/// Flatpak never installs these with the app: neither the bundle nor our repository carries
-/// freedesktop extensions.
+/// Never installed with the app: our bundle and repository carry no such extensions.
 fn missing_i386_extension() -> bool {
     gameyfin_core::runtime::in_flatpak()
         && (!gameyfin_core::runtime::has_32bit_support()
             || !gameyfin_core::runtime::missing_32bit_drivers().is_empty())
 }
 
-/// Where a flatpak installation lives. An extension has to be installed into one that has
-/// a remote carrying it, and `--user` is not it when flathub was added system-wide.
+/// Where a flatpak installation lives. `--user` may have no remote with the extension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Scope {
     User,
@@ -338,9 +329,7 @@ impl Scope {
 
 /// Which installation this app came from: a user install lives under home, a system one under `/var`.
 fn scope_of(flatpak_info: &str) -> Option<Scope> {
-    let path = flatpak_info
-        .lines()
-        .find_map(|line| line.trim().strip_prefix("app-path="))?;
+    let path = info_value(flatpak_info, "app-path")?;
     Some(
         if path.contains("/.local/share/flatpak/") || path.starts_with("/home/") {
             Scope::User
@@ -350,38 +339,16 @@ fn scope_of(flatpak_info: &str) -> Option<Scope> {
     )
 }
 
-fn runtime_of(flatpak_info: &str) -> Option<String> {
-    flatpak_info
-        .lines()
-        .find_map(|line| line.trim().strip_prefix("runtime="))
-        .map(|runtime| runtime.trim().to_string())
-}
-
 async fn holds(scope: Scope, reference: &str) -> bool {
     host_flatpak(&["info", scope.flag(), reference])
         .await
-        .is_ok_and(|output| output.status.success())
-}
-
-/// Runs a flatpak command on the host, since it cannot run inside the sandbox.
-async fn host_flatpak(args: &[&str]) -> Result<std::process::Output, String> {
-    tokio::process::Command::new(gameyfin_core::runtime::FLATPAK_SPAWN)
-        .arg("--host")
-        .arg("flatpak")
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .output()
-        .await
-        .map_err(|e| format!("could not ask the host: {e}"))
+        .is_ok()
 }
 
 async fn has_remote(scope: Scope, name: &str) -> bool {
-    let Ok(output) = host_flatpak(&["remotes", scope.flag(), "--columns=name"]).await else {
-        return false;
-    };
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .any(|line| line.trim() == name)
+    host_flatpak(&["remotes", scope.flag(), "--columns=name"])
+        .await
+        .is_ok_and(|remotes| remotes.lines().any(|line| line.trim() == name))
 }
 
 const FLATHUB: &str = "flathub";
@@ -410,14 +377,12 @@ pub async fn install_32bit_support() -> CommandResult<String> {
     }
     let refs = wanted.join(" ");
 
-    // Where the runtime is, since this extends the runtime; then where Gameyfin is; then
-    // wherever flathub happens to be.
-    let info = std::fs::read_to_string("/.flatpak-info").unwrap_or_default();
-    let app_scope = scope_of(&info).unwrap_or(Scope::System);
-    let mut preferred = app_scope;
-    if let Some(runtime) = runtime_of(&info) {
+    // The runtime's installation first, then Gameyfin's, then any with flathub.
+    let info = crate::sandbox::info();
+    let mut preferred = scope_of(&info).unwrap_or(Scope::System);
+    if let Some(runtime) = info_value(&info, "runtime") {
         for candidate in [Scope::User, Scope::System] {
-            if holds(candidate, &runtime).await {
+            if holds(candidate, runtime).await {
                 preferred = candidate;
                 break;
             }
@@ -431,7 +396,7 @@ pub async fn install_32bit_support() -> CommandResult<String> {
         }
     }
     let Some(scope) = scope else {
-        return Err(CommandError::Message(format!(
+        return Err(CommandError::msg(format!(
             "Flathub is not set up on this system, and that is where the 32-bit libraries \
              come from. Run `flatpak remote-add --if-not-exists --user {FLATHUB} {FLATHUB_URL}` \
              and then `flatpak install --user {FLATHUB} {refs}`."
@@ -445,16 +410,9 @@ pub async fn install_32bit_support() -> CommandResult<String> {
     tracing::info!(scope = ?scope, %refs, "installing 32-bit support");
     let mut args = vec!["install", scope.flag(), "--noninteractive", FLATHUB];
     args.extend(wanted.iter().map(String::as_str));
-    let output = host_flatpak(&args)
-        .await
-        .map_err(|e| CommandError::Message(format!("{e}. {manually}")))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        let detail = if stderr.is_empty() { stdout } else { stderr };
-        // A system install asks for a password through polkit, which a session with no agent
-        // cannot answer.
+    if let Err(e) = host_flatpak(&args).await {
+        let detail = e.to_string();
+        // A system install asks through polkit, which needs an agent.
         let refused = [
             "not allowed for user",
             "polkit",
@@ -469,7 +427,7 @@ pub async fn install_32bit_support() -> CommandResult<String> {
         } else {
             ""
         };
-        return Err(CommandError::Message(format!(
+        return Err(CommandError::msg(format!(
             "the install did not finish: {detail}.{hint} {manually}"
         )));
     }
@@ -536,10 +494,10 @@ mod tests {
     fn the_runtime_is_read_from_the_sandbox_description() {
         let info = "[Application]\nname=org.gameyfin.gameyfin-app\nruntime=runtime/org.gnome.Platform/x86_64/50\n";
         assert_eq!(
-            Some("runtime/org.gnome.Platform/x86_64/50".to_string()),
-            runtime_of(info)
+            Some("runtime/org.gnome.Platform/x86_64/50"),
+            info_value(info, "runtime")
         );
-        assert_eq!(None, runtime_of("[Application]\nname=x\n"));
+        assert_eq!(None, info_value("[Application]\nname=x\n", "runtime"));
     }
 
     #[test]

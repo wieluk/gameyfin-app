@@ -1,13 +1,11 @@
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 
 import { Select } from "@/components/ui";
 import { backend } from "@/lib/backend";
-import { messageOf } from "@/lib/errors";
+import type { Run } from "@/lib/useAction";
 
 /** Which of the server's providers a download comes from. Hidden when there is only one. */
-export function DownloadProvider({ onError }: { onError: (message: string | null) => void }) {
-  const queryClient = useQueryClient();
-
+export function DownloadProvider({ run }: { run: Run }) {
   const providers = useQuery({
     queryKey: ["download-providers"],
     queryFn: () => backend.downloadProviders(),
@@ -21,15 +19,11 @@ export function DownloadProvider({ onError }: { onError: (message: string | null
 
   const selected = options.find((p) => p.selected) ?? options[0];
 
-  async function change(key: string) {
-    onError(null);
-    try {
+  const change = (key: string) =>
+    run(async () => {
       await backend.setDownloadProvider(key);
-      await queryClient.invalidateQueries({ queryKey: ["download-providers"] });
-    } catch (e) {
-      onError(messageOf(e));
-    }
-  }
+      await providers.refetch();
+    });
 
   return (
     <div className="flex items-center gap-2">

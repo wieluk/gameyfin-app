@@ -1,5 +1,4 @@
-//! Picking the executable to launch from an extracted game directory by scoring candidates,
-//! conservatively: it prefers asking over being confidently wrong.
+//! Scores candidates for the executable to launch, asking rather than being wrongly sure.
 
 use std::path::{Path, PathBuf};
 
@@ -46,8 +45,7 @@ const EXCLUDED_STEMS: &[&str] = &[
     "notification_helper",
 ];
 
-/// Subfolder levels searched below the game's folder. Release names and engine layouts
-/// (`Binaries/Win64`) nest deep; past these it is assets, not programs.
+/// Subfolder levels searched: engines nest `Binaries/Win64` deep, past that it is assets.
 const LAUNCH_DEPTH: usize = 8;
 const SETUP_DEPTH: usize = 6;
 /// Uninstallers sit at the top, or in a folder of their own just below it.
@@ -79,81 +77,62 @@ fn is_redistributable(stem: &str) -> bool {
     MARKERS.iter().any(|marker| stem.contains(marker))
 }
 
+/// The file stem in lower case, empty without one.
+fn lower_stem(path: &Path) -> String {
+    path.file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_ascii_lowercase()
+}
+
+pub(crate) fn has_extension(path: &Path, wanted: &str) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case(wanted))
+}
+
+/// Whether Windows can start it: a program, or an installer package.
+pub(crate) fn is_windows_runnable(path: &Path) -> bool {
+    has_extension(path, "exe") || has_extension(path, "msi")
+}
+
 /// Whether a filename looks like a setup program *for the game* (redistributables excluded).
 pub fn looks_like_installer(path: &Path) -> bool {
-    let Some(stem) = path
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_ascii_lowercase())
-    else {
-        return false;
-    };
-
-    // EXCLUDED_STEMS is deliberately not consulted here: it contains "setup", which is
-    // exactly what this function looks for. "uninstall" ends in "install".
+    let stem = lower_stem(path);
+    // "uninstall" ends in "install".
     if is_redistributable(&stem) || stem.starts_with("unins") {
         return false;
     }
-    let extension = path
-        .extension()
-        .map(|e| e.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
-
-    if extension == "msi" {
-        return true;
-    }
-    if extension != "exe" {
-        return false;
-    }
-
-    INSTALLER_STEMS.iter().any(|marker| {
-        stem == *marker || stem.starts_with(&format!("{marker}_")) || stem.ends_with(marker)
-    })
+    has_extension(path, "msi")
+        || has_extension(path, "exe")
+            && INSTALLER_STEMS
+                .iter()
+                .any(|marker| stem.starts_with(&format!("{marker}_")) || stem.ends_with(marker))
 }
 
-/// Whether a program looks like an update for the game, such as `PATCH.exe` or
-/// `Game.Update.v1.2.exe`. `Updater.exe` is a launcher's own tool, so whole words only.
+/// Whether a program looks like an update for the game. Whole words, so not `Updater.exe`.
 pub fn looks_like_patch(path: &Path) -> bool {
-    let Some(stem) = path.file_stem().map(|s| s.to_string_lossy()) else {
-        return false;
-    };
-    let lower = stem.to_ascii_lowercase();
-    let runnable = path
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("exe") || e.eq_ignore_ascii_case("msi"));
-    runnable
+    let lower = lower_stem(path);
+    is_windows_runnable(path)
         && !is_redistributable(&lower)
         && !lower.starts_with("unins")
-        && crate::setups::words(&stem)
+        // The original case, since a capital also starts a word.
+        && crate::setups::words(&path.file_stem().unwrap_or_default().to_string_lossy())
             .iter()
             .any(|w| PATCH_WORDS.contains(&w.as_str()))
 }
 
 pub fn looks_like_uninstaller(path: &Path) -> bool {
-    let Some(stem) = path
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_ascii_lowercase())
-    else {
-        return false;
-    };
-    let is_exe = path
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
-
-    is_exe && (stem.starts_with("unins") || stem == "uninstall" || stem == "uninstaller")
+    let stem = lower_stem(path);
+    has_extension(path, "exe")
+        && (stem.starts_with("unins") || stem == "uninstall" || stem == "uninstaller")
 }
 
-/// Find an uninstaller in a game's install directory, so registry entries and shortcuts
-/// that deleting the folder would leave behind get cleaned up.
+/// Finds an uninstaller, which cleans up registry entries and shortcuts.
 pub fn find_uninstaller(root: &Path) -> Option<PathBuf> {
-    let mut found = Vec::new();
-    walk(root, 0, UNINSTALLER_DEPTH, &mut |path| {
-        if looks_like_uninstaller(&path) {
-            found.push(path);
-        }
-    })
-    .ok()?;
-    found.sort_by_key(|p| (depth_below(root, p), p.clone()));
-    found.into_iter().next()
+    find_programs(root, UNINSTALLER_DEPTH, true, looks_like_uninstaller)
+        .ok()?
+        .into_iter()
+        .next()
 }
 
 fn depth_below(root: &Path, path: &Path) -> usize {
@@ -162,71 +141,49 @@ fn depth_below(root: &Path, path: &Path) -> usize {
         .unwrap_or(0)
 }
 
-/// Find setup programs under a directory, for archives that contain an installer rather
-/// than a ready-to-run game.
+/// Finds setup programs, for archives that hold an installer rather than a game.
 pub fn find_installers(root: &Path) -> std::io::Result<Vec<PathBuf>> {
-    find_programs(root, looks_like_installer)
+    find_programs(root, SETUP_DEPTH, true, looks_like_installer)
 }
 
-/// Setup and update programs in a download. Not for an installed game, whose own
-/// `update.exe` is part of it.
+/// Setup and update programs in a download. An installed game's `update.exe` is its own.
 pub fn find_download_setups(root: &Path) -> std::io::Result<Vec<PathBuf>> {
-    find_programs(root, |path| {
+    find_programs(root, SETUP_DEPTH, true, |path| {
         looks_like_installer(path) || looks_like_patch(path)
     })
 }
 
-/// Every program in a download, redistributables included, for picking one the names did not
-/// give away.
+/// Every program in a download, redistributables included, for picking by hand.
 pub fn find_download_programs(root: &Path) -> std::io::Result<Vec<PathBuf>> {
-    let mut found = Vec::new();
-    walk_folders(root, 0, SETUP_DEPTH, false, &mut |path| {
-        let runnable = path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("exe") || e.eq_ignore_ascii_case("msi"));
-        if runnable && !looks_like_uninstaller(&path) {
-            found.push(path);
-        }
-    })?;
-    found.sort_by_key(|p| (depth_below(root, p), p.clone()));
-    Ok(found)
+    find_programs(root, SETUP_DEPTH, false, |path| {
+        is_windows_runnable(path) && !looks_like_uninstaller(path)
+    })
 }
 
-fn find_programs(root: &Path, wanted: impl Fn(&Path) -> bool) -> std::io::Result<Vec<PathBuf>> {
+/// Matching files, shallower first: the top-level setup.exe is the one to run.
+fn find_programs(
+    root: &Path,
+    max_depth: usize,
+    skip_excluded: bool,
+    wanted: impl Fn(&Path) -> bool,
+) -> std::io::Result<Vec<PathBuf>> {
     let mut found = Vec::new();
-    walk(root, 0, SETUP_DEPTH, &mut |path| {
+    walk(root, max_depth, skip_excluded, &mut |path| {
         if wanted(&path) {
             found.push(path);
         }
     })?;
-    // Shallower first: the top-level setup.exe is the one to run.
-    found.sort_by_key(|p| (depth_below(root, p), p.clone()));
+    found.sort_by_cached_key(|p| (depth_below(root, p), p.clone()));
     Ok(found)
 }
 
-/// Walk a game directory, skipping folders that never hold anything runnable. Only the top
-/// folder must be readable: one locked subfolder would otherwise hide every program in the game.
+/// Walks a game folder. Only the top must be readable, so one locked subfolder hides nothing.
 fn walk(
     dir: &Path,
-    depth: usize,
-    max_depth: usize,
-    visit: &mut impl FnMut(PathBuf),
-) -> std::io::Result<()> {
-    walk_folders(dir, depth, max_depth, true, visit)
-}
-
-/// `skip_excluded` leaves out redistributable and prerequisite folders.
-fn walk_folders(
-    dir: &Path,
-    depth: usize,
-    max_depth: usize,
+    levels: usize,
     skip_excluded: bool,
     visit: &mut impl FnMut(PathBuf),
 ) -> std::io::Result<()> {
-    if depth > max_depth {
-        return Ok(());
-    }
-
     for entry in std::fs::read_dir(dir)?.flatten() {
         let path = entry.path();
         let Ok(file_type) = entry.file_type() else {
@@ -235,15 +192,14 @@ fn walk_folders(
 
         if file_type.is_dir() {
             let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-            if skip_excluded && EXCLUDED_DIRS.contains(&name.as_str()) {
+            if levels == 0 || (skip_excluded && EXCLUDED_DIRS.contains(&name.as_str())) {
                 continue;
             }
-            if let Err(e) = walk_folders(&path, depth + 1, max_depth, skip_excluded, visit) {
+            if let Err(e) = walk(&path, levels - 1, skip_excluded, visit) {
                 tracing::debug!(?path, error = %e, "skipping a folder that cannot be read");
             }
         } else if file_type.is_file() || (file_type.is_symlink() && path.is_file()) {
-            // A linked file, such as `game -> game.x86_64`, is followed; a linked folder is
-            // not, since it can loop.
+            // A linked file is followed; a linked folder is not, since it can loop.
             visit(path);
         }
     }
@@ -280,7 +236,7 @@ const DECISIVE_MARGIN: i32 = 15;
 /// Every launch candidate under `root`, best first, so a picker can offer the runner-up.
 pub fn candidates(root: &Path, title: &str) -> std::io::Result<Vec<Candidate>> {
     let mut candidates = Vec::new();
-    walk(root, 0, LAUNCH_DEPTH, &mut |path| {
+    walk(root, LAUNCH_DEPTH, true, &mut |path| {
         if let Some(score) = score_file(root, &path, title) {
             candidates.push(Candidate { path, score });
         }
@@ -303,15 +259,13 @@ pub fn detect(root: &Path, title: &str) -> std::io::Result<Detection> {
     }
     let mut candidates = candidates(root, title)?;
 
-    if candidates.is_empty() {
-        return Ok(Detection::None);
-    }
-
-    if candidates.len() == 1 {
-        return Ok(Detection::Confident(candidates.remove(0).path));
-    }
-    if candidates[0].score - candidates[1].score >= DECISIVE_MARGIN {
-        return Ok(Detection::Confident(candidates.remove(0).path));
+    let decisive = match candidates.as_slice() {
+        [] => return Ok(Detection::None),
+        [_] => true,
+        [first, second, ..] => first.score - second.score >= DECISIVE_MARGIN,
+    };
+    if decisive {
+        return Ok(Detection::Confident(candidates.swap_remove(0).path));
     }
     if let Some(path) = named_after_title(root, &candidates, title) {
         return Ok(Detection::Confident(path));
@@ -320,8 +274,7 @@ pub fn detect(root: &Path, title: &str) -> std::io::Result<Detection> {
     Ok(Detection::Ambiguous(candidates))
 }
 
-/// A program named exactly after the game, wherever it sits. Copies of it (a dev build, a
-/// backup folder) defer to the shallowest, and a tie at the same depth is left to the user.
+/// A program named exactly after the game, the shallowest one. A tie is left to the user.
 fn named_after_title(root: &Path, candidates: &[Candidate], title: &str) -> Option<PathBuf> {
     let title = normalize(title);
     if title.is_empty() {
@@ -360,16 +313,10 @@ fn score_file(root: &Path, path: &Path, title: &str) -> Option<i32> {
     let mut score = 0;
 
     // Shallower is better: the launcher usually sits at the top of the game folder.
-    let depth = path
-        .strip_prefix(root)
-        .ok()?
-        .components()
-        .count()
-        .saturating_sub(1);
-    score += match depth {
-        0 => 30,
-        1 => 18,
-        2 => 8,
+    score += match depth_below(root, path) {
+        1 => 30,
+        2 => 18,
+        3 => 8,
         _ => 0,
     };
 
@@ -387,7 +334,7 @@ fn score_file(root: &Path, path: &Path, title: &str) -> Option<i32> {
     }
 
     // Common conventions for the real entry point.
-    if stem == "start" || stem == "launch" || stem == "launcher" || stem == "play" {
+    if matches!(stem.as_str(), "start" | "launch" | "launcher" | "play") {
         score += 10;
     }
 
@@ -409,20 +356,8 @@ fn is_executable(path: &Path) -> bool {
         .map(|e| e.to_string_lossy().to_ascii_lowercase())
     {
         Some(ext) => matches!(ext.as_str(), "exe" | "x86_64" | "x86" | "sh" | "appimage"),
-        None => {
-            // Extensionless: only interesting if the OS marks it executable.
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::metadata(path)
-                    .map(|m| m.permissions().mode() & 0o111 != 0)
-                    .unwrap_or(false)
-            }
-            #[cfg(not(unix))]
-            {
-                false
-            }
-        }
+        // Extensionless: only interesting if the OS marks it executable.
+        None => cfg!(unix) && crate::runtime::is_executable_file(path),
     }
 }
 
@@ -438,33 +373,23 @@ fn normalize(value: &str) -> String {
 const COMPOUND_FILE: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
 
 /// Whether a file is a Windows Installer package by its name and its first bytes.
-pub fn is_msi_package(path: &std::path::Path) -> bool {
-    use std::io::Read;
-
-    let mut signature = [0u8; 8];
-    crate::launch::is_msi(path)
-        && std::fs::File::open(path)
-            .and_then(|mut file| file.read_exact(&mut signature))
-            .is_ok()
-        && signature == COMPOUND_FILE
+pub fn is_msi_package(path: &Path) -> bool {
+    crate::launch::is_msi(path) && starts_with(path, &COMPOUND_FILE)
 }
 
-/// Whether a file starts with the `MZ` signature or is an installer package, checked up front so a non-PE file gets an
-/// actionable message instead of Wine's buried `Bad format`. Shallow: not a PE validation.
-pub fn looks_like_windows_program(path: &std::path::Path) -> bool {
+/// Whether Windows can start a file, checked early for a better message than Wine's.
+pub fn looks_like_windows_program(path: &Path) -> bool {
+    is_msi_package(path) || starts_with(path, b"MZ")
+}
+
+fn starts_with<const N: usize>(path: &Path, signature: &[u8; N]) -> bool {
     use std::io::Read;
 
-    if is_msi_package(path) {
-        return true;
-    }
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return false;
-    };
-    let mut signature = [0u8; 2];
-    match file.read_exact(&mut signature) {
-        Ok(()) => &signature == b"MZ",
-        Err(_) => false,
-    }
+    let mut start = [0u8; N];
+    std::fs::File::open(path)
+        .and_then(|mut file| file.read_exact(&mut start))
+        .is_ok()
+        && start == *signature
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -475,10 +400,8 @@ pub enum WindowsArch {
     Other,
 }
 
-/// Read the machine field of a PE header: `MZ`, the offset at 0x3c, then `PE\0\0`.
-///
-/// `None` when the file is not a PE at all, which is not the same as an unknown machine.
-pub fn windows_arch(path: &std::path::Path) -> Option<WindowsArch> {
+/// The machine field of a PE header. `None` when the file is not a PE at all.
+pub fn windows_arch(path: &Path) -> Option<WindowsArch> {
     use std::io::{Read, Seek, SeekFrom};
 
     let mut file = std::fs::File::open(path).ok()?;
@@ -509,7 +432,7 @@ pub fn windows_arch(path: &std::path::Path) -> Option<WindowsArch> {
 }
 
 /// Whether a program is 32-bit, which is what decides if it needs 32-bit libraries.
-pub fn is_32bit_windows_program(path: &std::path::Path) -> bool {
+pub fn is_32bit_windows_program(path: &Path) -> bool {
     windows_arch(path) == Some(WindowsArch::X86)
 }
 

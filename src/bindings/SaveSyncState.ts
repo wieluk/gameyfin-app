@@ -7,8 +7,7 @@ import type { SaveVersion } from "./SaveVersion";
  */
 export type SaveSyncState = { "kind": "off" } | { "kind": "unsupported" } | { "kind": "disabled" } | { "kind": "unmatched", candidates: Array<string>, } | { "kind": "never-synced" } | { "kind": "nothing-to-back-up", 
 /**
- * The title it searched under, which is what the user needs to judge whether the
- * game was matched to the wrong entry or simply has nothing saved yet.
+ * The title searched under, so the user can tell a wrong match from no saves yet.
  */
 title: string, 
 /**

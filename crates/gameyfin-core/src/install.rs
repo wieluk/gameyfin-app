@@ -1,25 +1,27 @@
-//! Where games live on disk. The game id is encoded in the directory name (`(123) Celeste`)
-//! so a library can be reconstructed from bare folders after a lost config.
+//! Where games live. The id is in the folder name, so a lost config can be rebuilt.
 
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
 pub struct InstallLayout {
+    /// The `Gameyfin` folder inside the library folder.
     root: PathBuf,
 }
 
 impl InstallLayout {
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into().join("Gameyfin"),
+        }
     }
 
     /// The folder every download lands in, one directory per game beneath it.
     pub fn downloads_root(&self) -> PathBuf {
-        self.root.join("Gameyfin").join("Downloads")
+        self.root.join("Downloads")
     }
 
     pub fn installs_root(&self) -> PathBuf {
-        self.root.join("Gameyfin").join("Installations")
+        self.root.join("Installations")
     }
 
     pub fn downloads_dir(&self, game_id: i64, title: &str) -> PathBuf {
@@ -27,24 +29,22 @@ impl InstallLayout {
             .join(Self::folder_name(game_id, title))
     }
 
-    /// In the library folder, not the config directory, so a Wine outside the sandbox sees the
-    /// same path and a user can find a broken prefix.
+    /// In the library folder, so a Wine outside the sandbox sees the same path.
     pub fn prefix_dir(&self, game_id: i64) -> PathBuf {
         self.prefixes_root().join(game_id.to_string())
     }
 
     pub fn prefixes_root(&self) -> PathBuf {
-        self.root.join("Gameyfin").join("Prefixes")
+        self.root.join("Prefixes")
     }
 
     pub fn install_dir(&self, game_id: i64, title: &str) -> PathBuf {
         self.installs_root().join(Self::folder_name(game_id, title))
     }
 
-    /// Save backup staging, one directory per game. In the library folder for the reason
-    /// prefixes are: it is user data, and a Wine outside the sandbox has to reach it.
+    /// Save backup staging per game. In the library folder for the same reason as prefixes.
     pub fn saves_root(&self) -> PathBuf {
-        self.root.join("Gameyfin").join("Saves")
+        self.root.join("Saves")
     }
 
     pub fn saves_dir(&self, game_id: i64) -> PathBuf {
@@ -56,8 +56,7 @@ impl InstallLayout {
         format!("({game_id}) {}", sanitize(title))
     }
 
-    /// The game id in a folder name, which is what re-attaches an install to its game after
-    /// the local records are lost or a folder is copied from another machine.
+    /// The game id in a folder name, which re-attaches an install after records are lost.
     pub fn game_id_from_dir(dir: &Path) -> Option<i64> {
         let name = dir.file_name()?.to_str()?;
         let inner = name.strip_prefix('(')?;
@@ -66,20 +65,9 @@ impl InstallLayout {
     }
 }
 
-/// Strips characters no filename may hold. Windows' rules everywhere, so a library on a
-/// shared drive produces identical names on both systems.
+/// Strips characters no filename may hold. Windows' rules everywhere, for shared drives.
 fn sanitize(title: &str) -> String {
-    let cleaned: String = title
-        .chars()
-        .map(|c| {
-            if crate::prefix::is_illegal_filename_char(c) {
-                ' '
-            } else {
-                c
-            }
-        })
-        .collect();
-
+    let cleaned = title.replace(crate::prefix::is_illegal_filename_char, " ");
     // Windows also refuses names ending in a dot or space.
     let trimmed = cleaned.trim().trim_end_matches('.').trim_end();
     if trimmed.is_empty() {

@@ -1,13 +1,11 @@
-//! Progress on the taskbar button, so a download is visible with the window covered. Windows
-//! draws it on the taskbar entry, GNOME on the dock icon.
+//! Progress on the taskbar button or GNOME's dock icon.
 
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use tauri::window::{ProgressBarState, ProgressBarStatus};
 use tauri::{AppHandle, Manager};
 
-/// The percentage last drawn, or -1 for a hidden bar. Each update crosses to the compositor
-/// or to COM, so only a change is sent.
+/// The percentage last drawn, -1 when hidden. Only a change is sent.
 static SHOWN: AtomicI64 = AtomicI64::new(-1);
 
 /// Draws the bar again on a window that never had it, such as one just rebuilt.

@@ -1,27 +1,19 @@
-import { memo } from "react";
+import { memo, type ReactNode } from "react";
 import { Icon } from "./Icon";
-import { isInstalled, primaryAction } from "@/lib/actions";
+import { STAGE_FAILURE, isInstalled, primaryAction } from "@/lib/actions";
 import {
   formatBytes,
   formatEta,
   formatInstallProgress,
   formatPlaytime,
   formatSpeed,
+  percentOf,
 } from "@/lib/format";
 import { CoverArt } from "./CoverArt";
-import type { LibraryEntry, TransferProgress } from "@/types";
+import type { GameState, LibraryEntry, TransferProgress } from "@/types";
 import { blurhashBackground } from "@/lib/blurhash";
 
-/** A library tile; 2:3 cover art so the grid reads as a shelf, not a table. */
-/** What to call a failure, by the step that failed. */
-const STAGE_FAILURE = {
-  download: "Download failed",
-  extract: "Extract failed",
-  install: "Install failed",
-  launch: "Launch failed",
-} as const;
-
-// Memoized: progress patches one entry five times a second, and only that card should redraw.
+/** A library tile. Memoized: progress patches one entry five times a second, and only it should redraw. */
 export const GameCard = memo(function GameCard({
   entry,
   coverSizes,
@@ -43,17 +35,14 @@ export const GameCard = memo(function GameCard({
   const action = primaryAction(entry.state);
 
   return (
-    // `content-visibility` skips offscreen cards; keeps scrolling smooth in the CPU-composited Flatpak webview.
-    // So hover is not animated and adds no shadow: each frame of either is a full repaint there.
-    // `data-pad-hold`: holding X on the focused tile presses its action button.
+    // Offscreen cards are skipped. `data-pad-hold`: holding X presses the action button.
     <article data-pad-hold className="group relative flex flex-col gap-2 [contain-intrinsic-size:auto_320px] [content-visibility:auto]">
       <div
         role="button"
         aria-label={game.title}
         tabIndex={0}
         onClick={(e) => {
-          // A mouse click focuses the tile too, and the Escape that closes the game would then
-          // light its keyboard ring. Keyboard and controller opens (detail 0) keep their place.
+          // Else the Escape that closes the game lights the keyboard ring. Detail 0 is a keyboard or pad.
           if (e.detail > 0) e.currentTarget.blur();
           onOpen(entry);
         }}
@@ -109,8 +98,7 @@ export const GameCard = memo(function GameCard({
   );
 });
 
-/** Widths the backend scales covers to. The webview takes the smallest that fills the card at
- * this screen's density, since a full-size cover decoded for a small tile is memory thrown away. */
+/** Widths the backend scales covers to, so no full-size cover is decoded for a small tile. */
 const COVER_WIDTHS = [320, 480, 640, 960, 1280, 1920];
 
 function coverSrcSet(url: string): string {
@@ -118,159 +106,133 @@ function coverSrcSet(url: string): string {
   return COVER_WIDTHS.map((width) => `${url}${separator}w=${width} ${width}w`).join(", ");
 }
 
-function InstallingBadge({ progress }: { progress?: TransferProgress }) {
-  const percent =
-    progress && progress.totalBytes > 0 ? (progress.receivedBytes / progress.totalBytes) * 100 : undefined;
+/** Progress along the bottom of the cover. No blur or animated width, which would repaint it all along. */
+function Strip({
+  left,
+  right,
+  percent,
+  bar = "bg-primary",
+  title,
+}: {
+  left: string;
+  right?: string | null;
+  percent: number;
+  bar?: string;
+  title?: string;
+}) {
   return (
-    <div className="absolute inset-x-0 bottom-0 bg-black/80 px-2.5 py-1.5">
+    <div className="absolute inset-x-0 bottom-0 bg-black/80 px-2.5 py-1.5" title={title}>
       <div className="mb-1 flex justify-between text-[0.625rem] text-white/80">
-        <span>Installing</span>
-        {progress ? <span>{formatInstallProgress(progress)}</span> : null}
+        <span>{left}</span>
+        {right && <span>{right}</span>}
       </div>
       <div className="h-1 overflow-hidden rounded-full bg-white/20">
-        <div
-          className={`h-full rounded-full bg-warning ${percent === undefined ? "animate-pulse" : ""}`}
-          style={{ width: `${percent ?? 100}%` }}
-        />
+        <div className={`h-full rounded-full ${bar}`} style={{ width: `${percent}%` }} />
       </div>
     </div>
   );
 }
 
-// No backdrop blur and no width transition: with progress landing five times a second, either
-// one keeps the webview repainting the cover for the whole download.
-function StateBadge({ entry }: { entry: LibraryEntry }) {
-  const { state } = entry;
+/** A word or two in the corner of the cover. */
+function Pill({ tone = "bg-black/75", title, children }: { tone?: string; title?: string; children: ReactNode }) {
+  return (
+    <span
+      title={title}
+      className={`absolute left-2 top-2 flex items-center gap-1.5 rounded-md px-2 py-0.5 text-[0.625rem] font-medium text-white ${tone}`}
+    >
+      {children}
+    </span>
+  );
+}
 
-  if (state.kind === "downloading") {
-    const percent = state.totalBytes > 0 ? (state.receivedBytes / state.totalBytes) * 100 : 0;
-    const eta = formatEta(state.receivedBytes, state.totalBytes, state.bytesPerSecond);
-    return (
-      <div className="absolute inset-x-0 bottom-0 bg-black/80 px-2.5 py-1.5">
-        <div className="mb-1 flex justify-between text-[0.625rem] text-white/80">
-          <span>{formatSpeed(state.bytesPerSecond)}</span>
-          {eta ? <span>{eta}</span> : null}
-        </div>
-        <div className="h-1 overflow-hidden rounded-full bg-white/20">
-          <div className="h-full rounded-full bg-primary" style={{ width: `${percent}%` }} />
-        </div>
-      </div>
-    );
-  }
+function InstallingStrip({ progress }: { progress?: TransferProgress }) {
+  const percent = percentOf(progress);
+  return (
+    <Strip
+      left="Installing"
+      right={progress && formatInstallProgress(progress)}
+      percent={percent ?? 100}
+      bar={`bg-warning ${percent === undefined ? "animate-pulse" : ""}`}
+    />
+  );
+}
 
-  if (state.kind === "queued") {
-    return <span className="absolute left-2 top-2 rounded-md bg-black/75 px-2 py-0.5 text-[0.625rem] font-medium text-white">Queued #{state.position}</span>;
-  }
-  if (state.kind === "paused") {
-    const percent = state.totalBytes > 0 ? (state.receivedBytes / state.totalBytes) * 100 : 0;
-    return (
-      <div className="absolute inset-x-0 bottom-0 bg-black/80 px-2.5 py-1.5">
-        <div className="mb-1 text-[0.625rem] text-white/80">Paused</div>
-        <div className="h-1 overflow-hidden rounded-full bg-white/20">
-          <div className="h-full rounded-full bg-white/50" style={{ width: `${percent}%` }} />
-        </div>
-      </div>
-    );
-  }
-
-  if (state.kind === "installing") return <InstallingBadge progress={state.progress} />;
-
-  if (state.kind === "downloaded") {
-    return (
-      <span className="absolute left-2 top-2 rounded-md bg-warning/90 px-2 py-0.5 text-[0.625rem] font-medium text-white shadow-sm">
-        Ready to {state.extractable ? "extract" : "install"}
-      </span>
-    );
-  }
-
-  if (state.kind === "failed") {
-    return (
-      <div
-        className="absolute inset-x-0 bottom-0 bg-danger/90 px-2.5 py-1.5"
-        title={state.message}
-      >
-        <p className="truncate text-[0.625rem] font-medium text-white">
-          {STAGE_FAILURE[state.stage]}
-        </p>
-        <p className="truncate text-[0.625rem] text-white/80">{state.message}</p>
-      </div>
-    );
-  }
-
-  if (state.kind === "running") {
-    return (
-      <span className="absolute left-2 top-2 flex items-center gap-1.5 rounded-md bg-success px-2 py-0.5 text-[0.625rem] font-semibold text-white shadow-sm">
-        <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-white" />
-        Running
-      </span>
-    );
-  }
-
-  if (state.kind === "installed") {
-    const busy = state.busy;
-    const download = busy?.kind === "preparing" ? busy.progress : undefined;
-    if (download && download.totalBytes > 0) {
+function StateBadge({ entry: { state } }: { entry: LibraryEntry }) {
+  switch (state.kind) {
+    case "downloading":
       return (
-        <div
-          className="absolute inset-x-0 bottom-0 bg-black/80 px-2.5 py-1.5"
-          title={busy?.kind === "preparing" ? busy.message : undefined}
-        >
-          <div className="mb-1 flex justify-between text-[0.625rem] text-white/80">
-            <span>Setting up</span>
-            <span>{formatSpeed(download.bytesPerSecond)}</span>
-          </div>
-          <div className="h-1 overflow-hidden rounded-full bg-white/20">
-            <div
-              className="h-full rounded-full bg-primary"
-              style={{ width: `${(download.receivedBytes / download.totalBytes) * 100}%` }}
-            />
-          </div>
+        <Strip
+          left={formatSpeed(state.bytesPerSecond)}
+          right={formatEta(state.receivedBytes, state.totalBytes, state.bytesPerSecond)}
+          percent={percentOf(state) ?? 0}
+        />
+      );
+    case "paused":
+      return <Strip left="Paused" percent={percentOf(state) ?? 0} bar="bg-white/50" />;
+    case "queued":
+      return <Pill>Queued #{state.position}</Pill>;
+    case "installing":
+      return <InstallingStrip progress={state.progress} />;
+    case "downloaded":
+      return <Pill tone="bg-warning/90 shadow-sm">Ready to {state.extractable ? "extract" : "install"}</Pill>;
+    case "failed":
+      return (
+        <div className="absolute inset-x-0 bottom-0 bg-danger/90 px-2.5 py-1.5" title={state.message}>
+          <p className="truncate text-[0.625rem] font-medium text-white">{STAGE_FAILURE[state.stage]}</p>
+          <p className="truncate text-[0.625rem] text-white/80">{state.message}</p>
         </div>
       );
-    }
-    if (busy?.kind === "installing" && busy.progress) {
-      return <InstallingBadge progress={busy.progress} />;
-    }
-    if (busy) {
+    case "running":
       return (
-        <span
-          title={busy.kind === "installing" ? undefined : busy.message}
-          className={`absolute left-2 top-2 rounded-md px-2 py-0.5 text-[0.625rem] font-medium text-white ${
-            busy.kind === "failed" ? "bg-danger/85" : "bg-black/80"
-          }`}
-        >
-          {busy.kind === "preparing"
-            ? "Setting up…"
-            : busy.kind === "installing"
-              ? "Installing…"
-              : "Setup failed"}
-        </span>
+        <Pill tone="bg-success shadow-sm">
+          <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-white" />
+          Running
+        </Pill>
+      );
+    case "installed":
+      return <InstalledBadge busy={state.busy} />;
+    default:
+      return null;
+  }
+}
+
+function InstalledBadge({ busy }: { busy: Extract<GameState, { kind: "installed" }>["busy"] }) {
+  switch (busy?.kind) {
+    case undefined:
+      return <Pill>Installed</Pill>;
+    case "failed":
+      return <Pill tone="bg-danger/85" title={busy.message}>Setup failed</Pill>;
+    case "installing":
+      return busy.progress ? <InstallingStrip progress={busy.progress} /> : <Pill>Installing…</Pill>;
+    case "preparing": {
+      const percent = percentOf(busy.progress);
+      if (percent === undefined || !busy.progress) return <Pill title={busy.message}>Setting up…</Pill>;
+      return (
+        <Strip
+          left="Setting up"
+          right={formatSpeed(busy.progress.bytesPerSecond)}
+          percent={percent}
+          title={busy.message}
+        />
       );
     }
-    return (
-      <span className="absolute left-2 top-2 rounded-md bg-black/75 px-2 py-0.5 text-[0.625rem] font-medium text-white/90">
-        Installed
-      </span>
-    );
   }
-
-  return null;
 }
 
 /** The line under a tile. Each form says what its number is, since they sit side by side. */
-export function cardSubtitle(entry: LibraryEntry): string {
-  if (entry.state.kind === "downloading") {
-    return `${formatBytes(entry.state.receivedBytes)} of ${formatBytes(entry.state.totalBytes)}`;
+export function cardSubtitle({ state, minutesPlayed, game }: LibraryEntry): string {
+  switch (state.kind) {
+    case "downloading":
+      return `${formatBytes(state.receivedBytes)} of ${formatBytes(state.totalBytes)}`;
+    case "paused":
+      return `Paused, ${formatBytes(state.receivedBytes)} of ${formatBytes(state.totalBytes)}`;
+    case "downloaded":
+      return `Downloaded (${formatBytes(state.bytes)})`;
+    case "installing":
+      return "Installing";
   }
-  if (entry.state.kind === "paused") {
-    return `Paused, ${formatBytes(entry.state.receivedBytes)} of ${formatBytes(entry.state.totalBytes)}`;
-  }
-  if (entry.state.kind === "downloaded") {
-    return `Downloaded (${formatBytes(entry.state.bytes)})`;
-  }
-  if (entry.state.kind === "installing") return "Installing";
-  if (entry.minutesPlayed > 0) return `${formatPlaytime(entry.minutesPlayed)} played`;
-  if (isInstalled(entry)) return "Not played yet";
-  const size = entry.game.metadata.fileSize;
+  if (minutesPlayed > 0) return `${formatPlaytime(minutesPlayed)} played`;
+  if (isInstalled({ state })) return "Not played yet";
+  const size = game.metadata.fileSize;
   return size > 0 ? `${formatBytes(size)} download` : "Not installed";
 }

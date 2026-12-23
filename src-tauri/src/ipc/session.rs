@@ -6,7 +6,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Manager, State};
 
 use crate::auth_flow::{self, ServerProbe};
-use crate::error::{blocking, CommandError, CommandResult, Context};
+use crate::error::{off_thread, CommandError, CommandResult, Context};
 use crate::settings::{PublicSettings, Settings, SettingsPatch};
 use crate::state::AppState;
 
@@ -39,25 +39,16 @@ pub struct ConnectionStatus {
 
 #[tauri::command]
 pub async fn connection_status(state: State<'_, AppState>) -> CommandResult<ConnectionStatus> {
-    // Answering from the defaults startup has not overwritten yet would report a signed-in
-    // user as configured-from-scratch, and the window would show the wizard.
+    // Before startup has read the settings, a signed-in user would see the wizard.
     if !state.wait_until_restored().await {
         tracing::warn!("startup has not read the settings yet; reporting what is in memory");
     }
     let settings = state.settings();
     let (authenticated, offline) = state.check_session(settings.has_session()).await;
-    let login = if settings
-        .device_token
-        .as_deref()
-        .is_some_and(gameyfin_api::is_api_key)
-    {
-        Some(LoginKind::ApiKey)
-    } else if settings.device_token.is_some() {
-        Some(LoginKind::DeviceToken)
-    } else if !settings.cookies.is_empty() {
-        Some(LoginKind::Session)
-    } else {
-        None
+    let login = match settings.device_token.as_deref() {
+        Some(token) if gameyfin_api::is_api_key(token) => Some(LoginKind::ApiKey),
+        Some(_) => Some(LoginKind::DeviceToken),
+        None => (!settings.cookies.is_empty()).then_some(LoginKind::Session),
     };
     Ok(ConnectionStatus {
         configured: settings.is_configured(),
@@ -119,7 +110,7 @@ pub async fn begin_login(
         .settings()
         .server_url
         .ok_or_else(|| CommandError::msg("No server configured yet."))?;
-    auth_flow::open_login_window(&app, &url, direct.unwrap_or(false)).map_err(CommandError::Message)
+    auth_flow::open_login_window(&app, &url, direct.unwrap_or(false)).map_err(Into::into)
 }
 
 #[derive(Serialize, ts_rs::TS)]
@@ -230,14 +221,13 @@ pub async fn keep_library(
     Ok(())
 }
 
-/// Clears the sign-in data and its session, or the app stays signed in as the account being
-/// left. Unlike signing out, a failure to clear is reported.
+/// Clears the sign-in data and its session. Unlike signing out, a failure is reported.
 #[tauri::command]
 pub async fn reset_login(app: AppHandle, state: State<'_, AppState>) -> CommandResult<()> {
     forget_session(&state).await?;
     auth_flow::reset_login_profile(&app)
         .await
-        .map_err(CommandError::Message)
+        .map_err(Into::into)
 }
 
 #[tauri::command]
@@ -250,8 +240,7 @@ pub async fn cancel_login(app: AppHandle) -> CommandResult<()> {
 #[tauri::command]
 pub async fn sign_out(app: AppHandle, state: State<'_, AppState>) -> CommandResult<()> {
     forget_session(&state).await?;
-    // Otherwise the next sign-in silently reuses this account's provider session. Only
-    // logged: the user is signed out either way.
+    // Else the next sign-in reuses this account's session. Only logged: they are signed out.
     if let Err(e) = auth_flow::reset_login_profile(&app).await {
         tracing::warn!("{e}");
     }
@@ -323,7 +312,7 @@ pub async fn update_settings(
     }
 
     if let Some(level) = patch.log_level {
-        crate::set_log_level(level).map_err(CommandError::Message)?;
+        crate::set_log_level(level)?;
     }
     if patch.touches_gamepad() {
         state.apply_gamepad_settings();
@@ -356,7 +345,7 @@ pub async fn reset_settings(app: AppHandle, state: State<'_, AppState>) -> Comma
             Ok(s.clone())
         })
         .await?;
-    crate::set_log_level(settings.log_level).map_err(CommandError::Message)?;
+    crate::set_log_level(settings.log_level)?;
     state.apply_gamepad_settings();
     state
         .download_limit()
@@ -408,9 +397,7 @@ pub async fn image_cache_size(state: State<'_, AppState>) -> CommandResult<u64> 
     let Some(cache) = state.image_cache() else {
         return Ok(0);
     };
-    Ok(tokio::task::spawn_blocking(move || cache.size())
-        .await
-        .unwrap_or(0))
+    Ok(off_thread(move || cache.size()).await)
 }
 
 #[tauri::command]
@@ -519,30 +506,22 @@ pub struct LibraryRoot {
 #[tauri::command]
 pub async fn list_library_roots(state: State<'_, AppState>) -> CommandResult<Vec<LibraryRoot>> {
     let roots = state.settings().library_roots();
-    blocking("could not read your games folders", move || {
-        Ok::<_, std::convert::Infallible>(
-            roots
-                .into_iter()
-                .enumerate()
-                .map(|(index, path)| {
-                    let dir = PathBuf::from(&path);
-                    // An unmounted drive reports nothing, not its mount point's space.
-                    let space = dir
-                        .exists()
-                        .then(|| gameyfin_core::download::disk_space(&dir))
-                        .flatten();
-                    LibraryRoot {
-                        is_default: index == 0,
-                        free_bytes: space.map(|s| s.available),
-                        total_bytes: space.map(|s| s.total),
-                        exists: dir.is_dir(),
-                        path,
-                    }
-                })
-                .collect(),
-        )
-    })
-    .await
+    let describe = |(index, path): (usize, String)| {
+        let dir = PathBuf::from(&path);
+        // An unmounted drive reports nothing, not its mount point's space.
+        let space = dir
+            .exists()
+            .then(|| gameyfin_core::download::disk_space(&dir))
+            .flatten();
+        LibraryRoot {
+            is_default: index == 0,
+            free_bytes: space.map(|s| s.available),
+            total_bytes: space.map(|s| s.total),
+            exists: dir.is_dir(),
+            path,
+        }
+    };
+    Ok(off_thread(move || roots.into_iter().enumerate().map(describe).collect()).await)
 }
 
 #[tauri::command]
@@ -556,10 +535,7 @@ pub async fn add_library_root(state: State<'_, AppState>, path: String) -> Comma
     if state.settings().is_library_root(&path) {
         return Ok(());
     }
-    state
-        .settings()
-        .check_root_owner(&path)
-        .map_err(CommandError::Message)?;
+    state.settings().check_root_owner(&path)?;
     crate::sandbox::ensure_shared(&dir)?;
     tokio::fs::create_dir_all(&dir)
         .await

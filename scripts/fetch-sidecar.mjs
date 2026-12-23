@@ -22,10 +22,7 @@ import { fileURLToPath } from "node:url";
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const OUT_DIR = join(ROOT, "src-tauri", "binaries");
 
-/**
- * The pinned helpers. `sha256` is of the downloaded archive: run this script after a
- * version bump and it prints the hash it got, which is what goes here.
- */
+/** The pinned helpers. `sha256` is the archive's: after a bump, run this and copy its hash. */
 const SIDECARS = {
   ludusavi: {
     // renovate: datasource=github-releases depName=mtkennerly/ludusavi
@@ -87,8 +84,7 @@ const SIDECARS = {
         sha256: "eb590691841f7fad3fc3ad8fd5db4ccb87849fe7948e62b28ece7a4ee48cc851",
       },
     },
-    // Bundled only on Linux, and never run here: a downloaded program is not something to
-    // execute on the build machine just to ask its version, so the marker file answers.
+    // Linux only. Downloaded programs are not run here, so a marker file says the version.
     onlyOn: "linux",
   },
 };
@@ -113,8 +109,7 @@ async function fetchSidecar(name, sidecar) {
   const { version } = sidecar;
   const suffix = process.platform === "win32" ? ".exe" : "";
   const binary = join(OUT_DIR, `${target.name ?? name}-${target.triple}${suffix}`);
-  // The marker covers the helpers there is no safe way to ask, and the probe catches a
-  // version bump that would otherwise leave the old build in place.
+  // The marker covers helpers we cannot ask; the probe catches a version bump.
   const marker = `${binary}.version`;
   const present = sidecar.installed
     ? sidecar.installed(binary) === version
@@ -142,8 +137,7 @@ async function fetchSidecar(name, sidecar) {
 
   const archive = join(tmpDir, asset);
   writeFileSync(archive, bytes);
-  // `tar` reads zip on modern Windows and on the Linux runners, so no extra dependency. Named in
-  // full on Windows: Git Bash puts GNU tar first, which reads `D:\...` as a remote host.
+  // Windows' own `tar` reads zip. By full path, since Git Bash puts GNU tar first.
   const tar =
     process.platform === "win32" ? join(process.env.SystemRoot ?? "C:\\Windows", "System32", "tar.exe") : "tar";
   execFileSync(tar, ["-xf", archive, "-C", tmpDir], { stdio: "inherit" });

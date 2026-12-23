@@ -1,9 +1,11 @@
-//! Unpacking a downloaded game. Formats come from the file's own bytes, since naming is
-//! inconsistent, and every entry path is checked to stay inside the destination.
+//! Unpacks a download. Formats come from the bytes, and every path stays inside the folder.
 
 use std::fs::File;
-use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 
 use crate::error::{CoreError, CoreResult};
 
@@ -93,7 +95,7 @@ pub(crate) fn is_disc_image(file: &mut File) -> CoreResult<bool> {
 fn disc_format(file: &mut File) -> CoreResult<Option<DiscFormat>> {
     file.seek(SeekFrom::Start(VOLUME_DESCRIPTORS_OFFSET))?;
     let mut descriptors = Vec::new();
-    file.by_ref()
+    Read::by_ref(file)
         .take(DESCRIPTOR_SECTORS * SECTOR as u64)
         .read_to_end(&mut descriptors)?;
 
@@ -101,12 +103,11 @@ fn disc_format(file: &mut File) -> CoreResult<Option<DiscFormat>> {
         .chunks(SECTOR)
         .filter_map(|sector| sector.get(1..6))
         .collect();
-    Ok(if ids.iter().any(|id| *id == b"NSR02" || *id == b"NSR03") {
+    let named = |id: &[u8]| ids.contains(&id);
+    Ok(if named(b"NSR02") || named(b"NSR03") {
         Some(DiscFormat::Udf)
-    } else if ids.contains(&&b"CD001"[..]) {
-        Some(DiscFormat::Iso9660)
     } else {
-        None
+        named(b"CD001").then_some(DiscFormat::Iso9660)
     })
 }
 
@@ -138,8 +139,7 @@ pub(crate) fn detect_bytes(magic: &[u8]) -> ArchiveKind {
     ArchiveKind::None
 }
 
-/// The archive a download can be unpacked from as it arrives. A 7z keeps its index at the end
-/// and a rar needs an external tool, so both wait until the file is complete.
+/// The archive kind if it can unpack as it arrives. A 7z has its index last, a rar needs a tool.
 pub fn streamable_kind(head: &[u8]) -> Option<ArchiveKind> {
     let marker = TAR_MAGIC_OFFSET as usize;
     match detect_bytes(head) {
@@ -150,8 +150,7 @@ pub fn streamable_kind(head: &[u8]) -> Option<ArchiveKind> {
     }
 }
 
-/// Unpacks a download as it arrives, for a kind [`streamable_kind`] accepted. Only a zip moves
-/// `mark` on, so only a zip can resume part way.
+/// Unpacks a download as it arrives. Only a zip moves `mark`, so only a zip can resume.
 pub fn unpack_stream<R: Read>(
     kind: ArchiveKind,
     reader: R,
@@ -163,13 +162,9 @@ pub fn unpack_stream<R: Read>(
         ArchiveKind::Zip => {
             crate::zip_stream::extract_stream_from(reader, destination, cancel, mark)
         }
-        ArchiveKind::Tar(compression) => unpack_tar(reader, destination, compression, |_| {
-            if cancel.is_cancelled() {
-                Err(CoreError::Cancelled)
-            } else {
-                Ok(())
-            }
-        }),
+        ArchiveKind::Tar(compression) => {
+            unpack_tar(reader, destination, compression, |_| cancel.check())
+        }
         other => Err(CoreError::CannotStream(format!(
             "a {} cannot be unpacked while it downloads",
             other.label()
@@ -177,8 +172,7 @@ pub fn unpack_stream<R: Read>(
     }
 }
 
-/// Whether a download is BitTorrent metainfo rather than the game: the torrent provider
-/// answers with a 40 KB `.torrent` that opens as nothing.
+/// Whether a download is a `.torrent` rather than the game, as the torrent provider answers.
 pub fn is_torrent_metainfo(path: &Path) -> bool {
     let Ok(mut file) = File::open(path) else {
         return false;
@@ -191,8 +185,7 @@ pub fn is_torrent_metainfo(path: &Path) -> bool {
 }
 
 pub(crate) fn is_torrent_bytes(head: &[u8]) -> bool {
-    // Bencode has no magic number, so this leans on the shape: a metainfo file is one
-    // dictionary, and every torrent has an `info` key whatever else it carries.
+    // Bencode has no magic number, but every torrent is one dictionary with an `info` key.
     head.first() == Some(&b'd') && head.windows(6).any(|w| w == b"4:info" || w == b"8:announ")
 }
 
@@ -206,8 +199,7 @@ pub struct ExtractProgress {
 }
 
 impl ExtractProgress {
-    /// Completion, by bytes where possible: a game archive is often one huge file, so entry
-    /// counts leave the bar stuck at zero.
+    /// By bytes where possible: one huge file would leave an entry count at zero.
     pub fn percent(&self) -> f64 {
         if self.bytes_total > 0 {
             return ((self.bytes_written as f64 / self.bytes_total as f64) * 100.0)
@@ -220,8 +212,7 @@ impl ExtractProgress {
     }
 }
 
-/// Join an archive entry path onto a destination, returning `None` (skip the entry, don't
-/// fail the extraction) for absolute paths, drive prefixes or `..` traversal.
+/// Joins an entry path, `None` for absolute paths, drive prefixes and `..`, which are skipped.
 pub fn safe_join(destination: &Path, entry: &str) -> Option<PathBuf> {
     // Archives use forward slashes, but a Windows-built one may contain backslashes.
     let normalised = entry.replace('\\', "/");
@@ -241,8 +232,7 @@ pub fn safe_join(destination: &Path, entry: &str) -> Option<PathBuf> {
     out.starts_with(destination).then_some(out)
 }
 
-/// Keep only the executable bit an archive asked for: setuid, setgid and group or world
-/// write bits have no place in a game's files.
+/// Keeps only the executable bit: setuid and world write have no place in a game's files.
 #[cfg(unix)]
 pub(crate) fn set_mode(target: &Path, mode: u32) {
     use std::os::unix::fs::PermissionsExt;
@@ -251,8 +241,7 @@ pub(crate) fn set_mode(target: &Path, mode: u32) {
     let _ = std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o644 | executable));
 }
 
-/// Sets the mode an archive asked for. Zips from Windows and from the Gameyfin server carry
-/// none, so there a program is told by its first bytes.
+/// Sets the archive's mode. Zips from Windows carry none, so programs are told by their bytes.
 #[cfg(unix)]
 pub(crate) fn apply_mode(target: &Path, mode: Option<u32>) {
     match mode {
@@ -291,7 +280,7 @@ pub fn make_runnable(program: &Path) {
 }
 
 /// Whether a Unix mode marks a symbolic link, whose content is the path it points to.
-pub(crate) fn is_link_mode(mode: u32) -> bool {
+fn is_link_mode(mode: u32) -> bool {
     mode & 0o170_000 == 0o120_000
 }
 
@@ -303,8 +292,7 @@ pub(crate) fn create_file(path: &Path) -> std::io::Result<File> {
     File::create(path)
 }
 
-/// Links found while unpacking, made once every file is there: no entry can then be written
-/// through one, and Windows has something to copy.
+/// Links, made last so no entry is written through one and Windows has something to copy.
 #[derive(Default)]
 pub(crate) struct Links {
     hard: Vec<(PathBuf, PathBuf)>,
@@ -312,16 +300,24 @@ pub(crate) struct Links {
 }
 
 impl Links {
-    pub(crate) fn hard(&mut self, target: PathBuf, source: PathBuf) {
+    fn hard(&mut self, target: PathBuf, source: PathBuf) {
         self.hard.push((target, source));
     }
 
-    pub(crate) fn soft(&mut self, target: PathBuf, link: PathBuf) {
+    fn soft(&mut self, target: PathBuf, link: PathBuf) {
         self.soft.push((target, link));
     }
 
+    /// Settles an unpacked file by its mode: a link kept for later, or what it may do.
+    pub(crate) fn file_or_link(&mut self, path: PathBuf, mode: Option<u32>) {
+        match mode {
+            Some(mode) if is_link_mode(mode) => self.soft_from_file(path),
+            mode => apply_mode(&path, mode),
+        }
+    }
+
     /// Takes a link that was unpacked as a small file holding the path it points to.
-    pub(crate) fn soft_from_file(&mut self, target: PathBuf) {
+    fn soft_from_file(&mut self, target: PathBuf) {
         const LONGEST: u64 = 4096;
         let short = std::fs::metadata(&target).is_ok_and(|meta| meta.len() <= LONGEST);
         match std::fs::read(&target) {
@@ -367,8 +363,7 @@ where
     extract_with(archive, destination, None, on_progress)
 }
 
-/// Unpack an archive that may be encrypted. The optional password applies to every format
-/// that has one and is harmless for an archive that turns out not to need it.
+/// Unpacks an archive. The password is harmless when it turns out not to be needed.
 pub fn extract_with<F>(
     archive: &Path,
     destination: &Path,
@@ -413,43 +408,30 @@ where
     let mut zip = zip::ZipArchive::new(file)
         .map_err(|e| CoreError::Other(format!("could not read the zip archive: {e}")))?;
 
-    let entries_total = zip.len() as u64;
-
-    // The central directory knows every uncompressed size, so the total is available
-    // before a single byte is written, which is what makes byte-based progress possible.
+    // The central directory knows every uncompressed size, so progress can count bytes.
     let bytes_total: u64 = (0..zip.len())
         .filter_map(|i| zip.by_index_raw(i).ok().map(|e| e.size()))
         .sum();
-
-    let mut written = 0u64;
-    let mut entries_done = 0u64;
-
-    // Report the starting point immediately so the UI shows a real total rather than
-    // sitting blank until the first chunk lands.
-    on_progress(ExtractProgress {
-        entries_done: 0,
+    let entries_total = zip.len() as u64;
+    let progress = |entries_done, bytes_written| ExtractProgress {
+        entries_done,
         entries_total,
-        bytes_written: 0,
+        bytes_written,
         bytes_total,
-    });
+    };
+    // At once, so the UI shows a real total before the first chunk lands.
+    on_progress(progress(0, 0));
 
-    let mut buffer = vec![0u8; 128 * 1024];
-    let mut links = Links::default();
-
+    let mut unpacker = Unpacker::new(destination);
     for index in 0..zip.len() {
+        let done = index as u64;
         let mut entry = match password {
             Some(password) => zip.by_index_decrypt(index, password.as_bytes()),
             None => zip.by_index(index),
         }
         .map_err(|e| match e {
-            // Worth saying plainly: the difference between a corrupt download and a
-            // missing password is not obvious from "could not read archive entry".
             zip::result::ZipError::UnsupportedArchive(zip::result::ZipError::PASSWORD_REQUIRED) => {
-                CoreError::Other(
-                    "this archive is password protected. Set the password in Settings, under \
-                 Downloads, and try again."
-                        .to_string(),
-                )
+                password_needed()
             }
             e => CoreError::Other(format!("could not read archive entry: {e}")),
         })?;
@@ -462,52 +444,21 @@ where
                 "skipping unsafe archive entry: {}",
                 entry.name().unwrap_or_default()
             );
-            entries_done += 1;
             continue;
         };
 
         if entry.is_dir() {
             std::fs::create_dir_all(&target)?;
         } else {
-            if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            let mut out = create_file(&target)?;
-
-            // Chunked so a single multi-gigabyte entry still reports progress.
-            loop {
-                let read = entry.read(&mut buffer)?;
-                if read == 0 {
-                    break;
-                }
-                std::io::Write::write_all(&mut out, &buffer[..read])?;
-                written += read as u64;
-                on_progress(ExtractProgress {
-                    entries_done,
-                    entries_total,
-                    bytes_written: written,
-                    bytes_total,
-                });
-            }
-
-            drop(out);
-            match entry.unix_mode() {
-                Some(mode) if is_link_mode(mode) => links.soft_from_file(target),
-                mode => apply_mode(&target, mode),
-            }
+            let mode = entry.unix_mode();
+            unpacker.file(target, &mut entry, mode, |written| {
+                on_progress(progress(done, written));
+                CoreResult::Ok(())
+            })?;
         }
-
-        entries_done += 1;
-        on_progress(ExtractProgress {
-            entries_done,
-            entries_total,
-            bytes_written: written,
-            bytes_total,
-        });
+        on_progress(progress(done + 1, unpacker.written));
     }
-    links.place(destination);
-
-    Ok(written)
+    Ok(unpacker.finish())
 }
 
 fn extract_7z<F>(
@@ -519,8 +470,7 @@ fn extract_7z<F>(
 where
     F: FnMut(ExtractProgress),
 {
-    // Entry-by-entry rather than `decompress_file`, which reports nothing until it
-    // finishes, leaving a long extraction showing 0% and then jumping straight to done.
+    // Entry by entry: `decompress_file` reports nothing until it is done.
     let key = match password {
         Some(password) => sevenz_rust2::Password::from(password),
         None => sevenz_rust2::Password::empty(),
@@ -528,96 +478,127 @@ where
     let mut reader = sevenz_rust2::ArchiveReader::open(archive, key)
         .map_err(|e| CoreError::Other(format!("could not read the 7z archive: {e}")))?;
 
-    let entries_total = reader.archive().files.len() as u64;
-    let bytes_total: u64 = reader
-        .archive()
-        .files
+    let files = &reader.archive().files;
+    let entries_total = files.len() as u64;
+    let bytes_total: u64 = files
         .iter()
         .filter(|f| f.has_stream())
         .map(|f| f.size())
         .sum();
-
-    on_progress(ExtractProgress {
-        entries_done: 0,
+    let progress = |entries_done, bytes_written| ExtractProgress {
+        entries_done,
         entries_total,
-        bytes_written: 0,
+        bytes_written,
         bytes_total,
-    });
+    };
+    on_progress(progress(0, 0));
 
-    let mut written = 0u64;
     let mut entries_done = 0u64;
-    let mut links = Links::default();
-
+    let mut unpacker = Unpacker::new(destination);
     reader
         .for_each_entries(|entry, reader| {
             entries_done += 1;
-
-            let Some(target) = safe_join(destination, entry.name()) else {
-                tracing::warn!("skipping unsafe archive entry: {}", entry.name());
+            let Some(target) = unpacker.target(entry.name()) else {
                 return Ok(true);
             };
-
             if entry.is_directory() {
                 std::fs::create_dir_all(&target)?;
             } else {
-                if let Some(parent) = target.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                let mut out = create_file(&target)?;
-
-                // Chunked: a 7z holding one large file would otherwise report nothing until done.
-                let mut buffer = vec![0u8; 256 * 1024];
-                loop {
-                    let read = reader.read(&mut buffer)?;
-                    if read == 0 {
-                        break;
-                    }
-                    std::io::Write::write_all(&mut out, &buffer[..read])?;
-                    written += read as u64;
-                    on_progress(ExtractProgress {
-                        entries_done,
-                        entries_total,
-                        bytes_written: written,
-                        bytes_total,
-                    });
-                }
-                drop(out);
                 // 7-Zip keeps the Unix mode in the high half, and says so with this flag.
                 const HAS_UNIX_MODE: u32 = 0x8000;
                 let attributes = entry.windows_attributes();
                 let mode = (attributes & HAS_UNIX_MODE != 0).then_some(attributes >> 16);
-                match mode {
-                    Some(mode) if is_link_mode(mode) => links.soft_from_file(target),
-                    mode => apply_mode(&target, mode),
-                }
+                unpacker.file(target, reader, mode, |written| {
+                    on_progress(progress(entries_done, written));
+                    Result::<_, sevenz_rust2::Error>::Ok(())
+                })?;
             }
-
-            on_progress(ExtractProgress {
-                entries_done,
-                entries_total,
-                bytes_written: written,
-                bytes_total,
-            });
+            on_progress(progress(entries_done, unpacker.written));
             Ok(true)
         })
         .map_err(|e| CoreError::Other(format!("could not extract the 7z archive: {e}")))?;
-    links.place(destination);
-
-    Ok(written)
+    Ok(unpacker.finish())
 }
 
-/// A reader that counts what passes through it. Wrapped around the file rather than the
-/// decompressed stream, whose total nothing knows in advance.
+/// Writes entries below one folder, for every format unpacked in process.
+struct Unpacker<'a> {
+    destination: &'a Path,
+    links: Links,
+    buffer: Vec<u8>,
+    written: u64,
+}
+
+impl<'a> Unpacker<'a> {
+    fn new(destination: &'a Path) -> Self {
+        Self {
+            destination,
+            links: Links::default(),
+            buffer: vec![0u8; 256 * 1024],
+            written: 0,
+        }
+    }
+
+    /// Where an entry goes, or `None` for one that would leave the destination.
+    fn target(&self, name: &str) -> Option<PathBuf> {
+        let target = safe_join(self.destination, name);
+        if target.is_none() {
+            tracing::warn!("skipping unsafe archive entry: {name}");
+        }
+        target
+    }
+
+    /// Writes one file. `after_chunk` gets the total so far and can stop the unpack with an error.
+    fn file<E: From<std::io::Error>>(
+        &mut self,
+        target: PathBuf,
+        reader: &mut (impl Read + ?Sized),
+        mode: Option<u32>,
+        mut after_chunk: impl FnMut(u64) -> Result<(), E>,
+    ) -> Result<(), E> {
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut out = create_file(&target)?;
+        loop {
+            let read = reader.read(&mut self.buffer)?;
+            if read == 0 {
+                break;
+            }
+            out.write_all(&self.buffer[..read])?;
+            self.written += read as u64;
+            after_chunk(self.written)?;
+        }
+        drop(out);
+        self.links.file_or_link(target, mode);
+        Ok(())
+    }
+
+    /// Makes the links found on the way and returns the bytes written.
+    fn finish(self) -> u64 {
+        self.links.place(self.destination);
+        self.written
+    }
+}
+
+/// Said plainly: a missing password otherwise reads as a broken download.
+fn password_needed() -> CoreError {
+    CoreError::Other(
+        "this archive is password protected. Set the password in Settings, under Downloads, and \
+         try again."
+            .to_string(),
+    )
+}
+
+/// Counts what passes through. Around the file, since the unpacked total is not known.
 struct Counting<R> {
     inner: R,
-    read: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    read: Arc<AtomicU64>,
 }
 
 impl<R: Read> Read for Counting<R> {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
         let read = self.inner.read(buffer)?;
-        self.read
-            .fetch_add(read as u64, std::sync::atomic::Ordering::Relaxed);
+        self.read.fetch_add(read as u64, Ordering::Relaxed);
         Ok(read)
     }
 }
@@ -633,7 +614,7 @@ where
     F: FnMut(ExtractProgress),
 {
     let bytes_total = std::fs::metadata(archive)?.len();
-    let consumed = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let consumed = Arc::new(AtomicU64::new(0));
     let file = Counting {
         inner: BufReader::new(File::open(archive)?),
         read: consumed.clone(),
@@ -642,15 +623,14 @@ where
         on_progress(ExtractProgress {
             entries_done,
             entries_total: 0,
-            bytes_written: consumed.load(std::sync::atomic::Ordering::Relaxed),
+            bytes_written: consumed.load(Ordering::Relaxed),
             bytes_total,
         });
         Ok(())
     })
 }
 
-/// Unpack a tar from any reader, decompressing on the way. `after_chunk` runs as data lands and
-/// can stop the unpack by returning an error.
+/// Unpacks a tar from any reader. `after_chunk` can stop it by returning an error.
 fn unpack_tar<'a, R: Read + 'a>(
     reader: R,
     destination: &Path,
@@ -678,11 +658,8 @@ fn unpack_tar<'a, R: Read + 'a>(
         .entries()
         .map_err(|e| CoreError::Other(format!("could not read the tar archive: {e}")))?;
 
-    let mut written = 0u64;
     let mut entries_done = 0u64;
-    let mut buffer = vec![0u8; 256 * 1024];
-    let mut links = Links::default();
-
+    let mut unpacker = Unpacker::new(destination);
     for entry in entries {
         // A bad first header means the compressed data was never a tar at all.
         let mut entry = entry.map_err(|e| match entries_done {
@@ -694,35 +671,18 @@ fn unpack_tar<'a, R: Read + 'a>(
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
 
-        let Some(target) = safe_join(destination, &name) else {
-            tracing::warn!("skipping unsafe archive entry: {name}");
+        let Some(target) = unpacker.target(&name) else {
             entries_done += 1;
             continue;
         };
 
         let kind = entry.header().entry_type();
-
         if kind.is_dir() {
             std::fs::create_dir_all(&target)?;
         } else if kind.is_file() {
-            if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            let mut out = create_file(&target)?;
-
-            // Chunked so a single multi-gigabyte entry still reports progress.
-            loop {
-                let read = entry.read(&mut buffer)?;
-                if read == 0 {
-                    break;
-                }
-                std::io::Write::write_all(&mut out, &buffer[..read])?;
-                written += read as u64;
-                after_chunk(entries_done)?;
-            }
-
-            drop(out);
-            apply_mode(&target, entry.header().mode().ok());
+            // Without type bits, which a tar keeps elsewhere.
+            let mode = entry.header().mode().ok().map(|mode| mode & 0o7777);
+            unpacker.file(target, &mut entry, mode, |_| after_chunk(entries_done))?;
         } else if kind.is_symlink() || kind.is_hard_link() {
             if let Some(parent) = target.parent() {
                 std::fs::create_dir_all(parent)?;
@@ -733,28 +693,24 @@ fn unpack_tar<'a, R: Read + 'a>(
             };
             // A hard link names another entry, a symbolic one a path relative to itself.
             if kind.is_symlink() {
-                links.soft(target, link.into_owned());
+                unpacker.links.soft(target, link.into_owned());
             } else if let Some(source) = safe_join(destination, &link.to_string_lossy()) {
-                links.hard(target, source);
+                unpacker.links.hard(target, source);
             } else {
                 tracing::warn!("skipping link {name}: it points outside the folder");
             }
         } else {
-            // Character devices, fifos and the like have no business in a game archive,
-            // and creating them needs privileges this app does not want.
+            // Devices and fifos have no business in a game archive and need privileges.
             tracing::warn!("skipping {name}: not a file, directory or link");
         }
 
         entries_done += 1;
         after_chunk(entries_done)?;
     }
-    links.place(destination);
-
-    Ok(written)
+    Ok(unpacker.finish())
 }
 
-/// Resolve a link target without touching the disk. Allows `..`, which shared-library links
-/// use, but never an absolute target or one outside `destination`.
+/// Resolves a link target without the disk. `..` is fine, leaving `destination` is not.
 fn resolve_link(destination: &Path, base: &Path, link: &Path) -> Option<PathBuf> {
     let normalised = link.to_string_lossy().replace('\\', "/");
 
@@ -796,8 +752,7 @@ fn place_link(_link: &Path, resolved: &Path, target: &Path) {
     }
 }
 
-/// Unpack a RAR in-process with UnRAR. Windows has no reliable tool to hand: its `tar.exe`
-/// reads only some RARs, and 7-Zip or WinRAR are often not installed.
+/// Unpacks a RAR in-process with UnRAR: Windows often has no tool that can.
 #[cfg(windows)]
 fn extract_rar<F>(
     archive: &Path,
@@ -820,16 +775,18 @@ where
     })
 }
 
-/// The total unpacked size, for progress. `None` when the headers are encrypted and no
-/// password was given.
 #[cfg(any(windows, test))]
-fn rar_unpacked_size(archive: &Path, password: Option<&str>) -> Option<u64> {
-    let listing = match password {
+fn open_rar<'a>(archive: &'a Path, password: Option<&'a str>) -> unrar::Archive<'a> {
+    match password {
         Some(password) => unrar::Archive::with_password(archive, password),
         None => unrar::Archive::new(archive),
     }
-    .open_for_listing()
-    .ok()?;
+}
+
+/// The total unpacked size. `None` when encrypted headers get no password.
+#[cfg(any(windows, test))]
+fn rar_unpacked_size(archive: &Path, password: Option<&str>) -> Option<u64> {
+    let listing = open_rar(archive, password).open_for_listing().ok()?;
     listing
         .map(|entry| entry.ok().map(|e| e.unpacked_size))
         .sum()
@@ -838,12 +795,9 @@ fn rar_unpacked_size(archive: &Path, password: Option<&str>) -> Option<u64> {
 /// Entry by entry rather than UnRAR's own paths, so every name goes through [`safe_join`].
 #[cfg(any(windows, test))]
 fn unrar_into(archive: &Path, destination: &Path, password: Option<&str>) -> CoreResult<()> {
-    let mut cursor = match password {
-        Some(password) => unrar::Archive::with_password(archive, password),
-        None => unrar::Archive::new(archive),
-    }
-    .open_for_processing()
-    .map_err(unrar_error)?;
+    let mut cursor = open_rar(archive, password)
+        .open_for_processing()
+        .map_err(unrar_error)?;
 
     while let Some(header) = cursor.read_header().map_err(unrar_error)? {
         let entry = header.entry();
@@ -873,12 +827,7 @@ fn unrar_into(archive: &Path, destination: &Path, password: Option<&str>) -> Cor
 fn unrar_error(e: unrar::error::UnrarError) -> CoreError {
     use unrar::error::Code;
     match e.code {
-        // Said plainly, as for a zip: a missing password otherwise reads as a broken download.
-        Code::MissingPassword | Code::BadPassword => CoreError::Other(
-            "this archive is password protected. Set the password in Settings, under \
-             Downloads, and try again."
-                .to_string(),
-        ),
+        Code::MissingPassword | Code::BadPassword => password_needed(),
         _ => CoreError::Other(format!("could not unpack the rar archive: {e}")),
     }
 }
@@ -898,8 +847,7 @@ const RAR_TOOLS: &[(&str, &[&str])] = &[
 #[cfg(not(windows))]
 const EXTRACTS_INTO_WORKING_DIR: &[&str] = &["unrar", "bsdtar"];
 
-/// Every installed tool from [`RAR_TOOLS`], in preference order: installed is not able, and
-/// Debian's `p7zip` ships without the RAR codec.
+/// Every installed tool from [`RAR_TOOLS`]: Debian's `p7zip` is there but lacks the codec.
 #[cfg(not(windows))]
 fn installed_rar_tools() -> Vec<(&'static str, &'static [&'static str])> {
     RAR_TOOLS
@@ -909,8 +857,7 @@ fn installed_rar_tools() -> Vec<(&'static str, &'static [&'static str])> {
         .collect()
 }
 
-/// What to install when no RAR tool is present. `unar` first: it needs no separate codec,
-/// which is exactly what the packaged 7z on Debian and Ubuntu is missing.
+/// What to install for RAR. `unar` first, since it needs no separate codec.
 #[cfg(not(windows))]
 pub fn rar_tool_hint() -> String {
     format!(
@@ -921,8 +868,7 @@ pub fn rar_tool_hint() -> String {
     )
 }
 
-/// Unpack a RAR with whichever installed tool manages it. The password is not passed on:
-/// each tool asks for it differently, and they are only a fallback here.
+/// Tries the installed RAR tools in turn. Each takes a password differently, so none is passed.
 #[cfg(not(windows))]
 fn extract_rar<F>(
     archive: &Path,
@@ -951,8 +897,7 @@ where
         }
     }
 
-    // "Unsupported Method" from a codec-less 7z reads as a broken archive on its own, so
-    // what to install is spelled out alongside it.
+    // A codec-less 7z only says "Unsupported Method", so name what to install.
     let reported = first_failure.unwrap_or_else(rar_tool_hint);
     Err(CoreError::Other(if has_unar {
         reported
@@ -961,8 +906,7 @@ where
     }))
 }
 
-/// Unpack with one named external tool, a RAR or a disc image. See [`extract_rar`], which
-/// tries several in turn.
+/// Unpacks with one named tool, a RAR or a disc image.
 #[cfg(not(windows))]
 fn run_unpack_tool<F>(
     tool: &str,
@@ -978,11 +922,8 @@ where
         .ok_or_else(|| CoreError::Other(format!("{tool} is not installed")))?;
 
     let mut command = std::process::Command::new(&program);
-    // Piped so the child does not inherit our stdio, and so failures can be reported. No stdin,
-    // so a tool that stops to ask fails instead of waiting forever.
+    // No stdin, so a tool that stops to ask fails instead of waiting forever.
     command.stdin(std::process::Stdio::null());
-    command.stdout(std::process::Stdio::piped());
-    command.stderr(std::process::Stdio::piped());
     for flag in flags {
         // The 7-Zip family joins the output directory to its flag with no separator.
         if *flag == "-o" {
@@ -1006,8 +947,7 @@ where
         "unpacking with an external tool"
     );
 
-    // Last in `RAR_TOOLS` because libarchive's RAR support is partial: it can unpack
-    // "successfully" into files that are not what the archive held. Better said than inferred.
+    // libarchive's RAR support is partial and can "succeed" with wrong files.
     if tool == "bsdtar" {
         tracing::warn!(
             "falling back to bsdtar for a RAR; install unar if this archive unpacks \
@@ -1019,23 +959,17 @@ where
     let expected = std::fs::metadata(archive).map(|m| m.len()).unwrap_or(0);
     let tool = tool.to_string();
     with_sampled_progress(destination, expected, on_progress, move || {
-        // `wait_with_output` drains the pipes: a verbose extractor fills a pipe buffer at
-        // once, and waiting without reading would deadlock there.
         let output = command
-            .spawn()
-            .and_then(|child| child.wait_with_output())
+            .output()
             .map_err(|e| CoreError::Other(format!("could not run {tool}: {e}")))?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = stderr.trim();
         // 7-Zip exits with 1 for a warning, such as padding after the end of a disc image.
         if tool.starts_with("7z") && output.status.code() == Some(1) {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            tracing::warn!(tool, warning = %stderr.trim(), "unpacked with warnings");
-            return Ok(());
-        }
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
+            tracing::warn!(tool, warning = %stderr, "unpacked with warnings");
+        } else if !output.status.success() {
             return Err(CoreError::Other(format!(
-                "{tool} could not unpack the archive: {}",
-                stderr.trim()
+                "{tool} could not unpack the archive: {stderr}"
             )));
         }
         Ok(())
@@ -1054,8 +988,7 @@ fn disc_image_tool_hint() -> String {
     )
 }
 
-/// Named explicitly, since a file without an extension leaves 7-Zip guessing, and on a bridge
-/// disc it may pick the ISO side with its short names.
+/// Named, since 7-Zip guesses without an extension and may pick a bridge disc's ISO side.
 #[cfg(not(windows))]
 fn extract_disc_image<F>(image: &Path, destination: &Path, on_progress: &mut F) -> CoreResult<u64>
 where
@@ -1113,8 +1046,7 @@ fn copy_tree(source: &Path, destination: &Path) -> CoreResult<()> {
     Ok(())
 }
 
-/// A disc image mounted for unpacking, dismounted again when dropped. One the user had
-/// already mounted is read where it is and left mounted.
+/// A mounted disc image, dismounted on drop unless the user had it mounted already.
 #[cfg(windows)]
 struct MountedImage {
     image: PathBuf,
@@ -1125,8 +1057,7 @@ struct MountedImage {
 #[cfg(windows)]
 impl MountedImage {
     fn mount(image: &Path) -> CoreResult<Self> {
-        // `-StorageType ISO` covers UDF too, and lets a file without the `.iso` extension mount.
-        // The drive letter can lag the mount by a moment.
+        // `-StorageType ISO` covers UDF and other extensions. The drive letter can lag.
         const SCRIPT: &str = "$ErrorActionPreference = 'Stop'
 $image = Get-DiskImage -ImagePath $env:GAMEYFIN_IMAGE -StorageType ISO
 $ours = -not $image.Attached
@@ -1229,8 +1160,7 @@ fn make_writable(dir: &Path) -> CoreResult<()> {
     Ok(())
 }
 
-/// Run an unpack that reports nothing itself on its own thread, sampling the destination's
-/// size against `expected` meanwhile, then one step on completion.
+/// Runs a silent unpack on its own thread, sampling the destination's size meanwhile.
 fn with_sampled_progress<F>(
     destination: &Path,
     expected: u64,
@@ -1240,15 +1170,15 @@ fn with_sampled_progress<F>(
 where
     F: FnMut(ExtractProgress),
 {
-    let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let finished = Arc::new(AtomicBool::new(false));
     let (tx, rx) = std::sync::mpsc::channel::<ExtractProgress>();
 
     let sampler = {
         let finished = finished.clone();
         let destination = destination.to_path_buf();
         std::thread::spawn(move || {
-            while !finished.load(std::sync::atomic::Ordering::Relaxed) {
-                std::thread::sleep(std::time::Duration::from_millis(400));
+            while !finished.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(400));
                 let written = directory_size(&destination).unwrap_or(0);
                 if tx
                     .send(ExtractProgress {
@@ -1267,12 +1197,12 @@ where
 
     let worker = std::thread::spawn(work);
     while !worker.is_finished() {
-        if let Ok(progress) = rx.recv_timeout(std::time::Duration::from_millis(500)) {
+        if let Ok(progress) = rx.recv_timeout(Duration::from_millis(500)) {
             on_progress(progress);
         }
     }
 
-    finished.store(true, std::sync::atomic::Ordering::Relaxed);
+    finished.store(true, Ordering::Relaxed);
     let _ = sampler.join();
 
     worker
@@ -1289,8 +1219,7 @@ where
     Ok(written)
 }
 
-/// Total size of everything under a directory. Links are counted, never followed: an
-/// archive may contain one that points back at a parent, and following it would not return.
+/// Total size under a directory. Links are not followed: one may point at a parent.
 pub fn directory_size(path: &Path) -> std::io::Result<u64> {
     let mut total = 0;
     for entry in std::fs::read_dir(path)? {
@@ -1598,8 +1527,7 @@ mod tests {
 
     #[test]
     fn a_plain_tar_is_recognised_by_the_marker_inside_its_header() {
-        // Nothing identifies a tar at offset zero, so this only works by seeking; a
-        // detector that reads the first eight bytes alone reports "not an archive".
+        // Nothing identifies a tar at offset zero, so the detector has to seek.
         let dir = scratch("tar-detect");
         let archive = dir.join("game.tar");
         {
@@ -1655,8 +1583,7 @@ mod tests {
             "hello"
         );
         assert!(dest.join("bin/game.sh").exists());
-        // Progress is counted against the compressed file, so it starts from a real
-        // total and ends having consumed all of it.
+        // Counted against the compressed file, whose total is known.
         assert_eq!(
             samples.first().unwrap().bytes_total,
             std::fs::metadata(&archive).unwrap().len()
@@ -1674,8 +1601,7 @@ mod tests {
             let mut header = tar::Header::new_gnu();
             header.set_size(4);
             header.set_mode(0o644);
-            // Written into the header directly: the `tar` builder refuses to *create* a
-            // traversing entry, which is exactly the entry a hostile archive contains.
+            // Written into the header, since the `tar` builder refuses to create such an entry.
             let name = b"../escaped.txt";
             header.as_mut_bytes()[..name.len()].copy_from_slice(name);
             header.set_cksum();
@@ -1828,8 +1754,7 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn directory_size_does_not_follow_a_link_that_loops() {
-        // An archive may hold a link pointing back at its own parent, which is inside the
-        // destination and so allowed; following it would recurse forever.
+        // A link to its own parent is allowed, and following it would recurse forever.
         let dir = scratch("loop");
         std::fs::create_dir_all(dir.join("game")).unwrap();
         std::fs::write(dir.join("game/one.bin"), vec![0u8; 10]).unwrap();

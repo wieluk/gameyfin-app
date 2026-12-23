@@ -9,18 +9,16 @@ import { readStored, writeStored } from "@/lib/storage";
 import { useDismissOnEscape } from "@/lib/useDismiss";
 import { usePadScope } from "@/lib/usePadScope";
 import { formatBytes } from "@/lib/format";
+import { keys } from "@/lib/queries";
 
-/** The configured games folders. Invalidated as `["library-roots"]`. */
+/** The configured games folders. */
 export function useLibraryRoots() {
-  return useQuery({ queryKey: ["library-roots"], queryFn: () => backend.listLibraryRoots() });
+  return useQuery({ queryKey: keys.libraryRoots, queryFn: () => backend.listLibraryRoots() });
 }
 
 const LAST_ROOT_KEY = "gameyfin.lastRoot";
 
-/**
- * Asks which games folder a download should go to. Shown only when there is more than
- * one; a dialog rather than a dropdown so the free space on each is visible.
- */
+/** Asks which games folder to use. A dialog, so each one's free space shows. */
 export function RootChooser({
   title,
   requiredBytes,

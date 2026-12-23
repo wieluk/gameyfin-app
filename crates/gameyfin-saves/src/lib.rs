@@ -1,5 +1,4 @@
-//! Save backup/restore: wraps Ludusavi and adds deterministic game identification plus
-//! machine-portable backup config.
+//! Wraps Ludusavi, adding exact game identification and portable backups.
 
 pub mod api;
 pub mod config;
@@ -12,7 +11,7 @@ pub mod staging;
 
 pub use config::ConfigBuilder;
 pub use error::{SaveError, SaveResult};
-pub use ludusavi::{BackupFormat, GameQuery, Ludusavi};
+pub use ludusavi::{GameQuery, Ludusavi};
 pub use platform::SavePlatform;
 pub use resolve::{resolve, Candidate, GameIdentity, TitleMatch};
 pub use runner::ProcessRunner;

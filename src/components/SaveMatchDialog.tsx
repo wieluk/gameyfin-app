@@ -3,7 +3,8 @@ import { Alert } from "@/components/Alert";
 import { Button, TextInput } from "@/components/ui";
 import { backend } from "@/lib/backend";
 import { messageOf } from "@/lib/errors";
-import { Modal } from "./Modal";
+import { useAction } from "@/lib/useAction";
+import { Modal, ModalFooter } from "./Modal";
 
 /** Choosing which save-manifest game a library game is, when the automatic search will not guess. */
 export function SaveMatchDialog({
@@ -20,12 +21,10 @@ export function SaveMatchDialog({
   onClose: () => void;
   onChosen: () => void;
 }) {
-
   const [query, setQuery] = useState(gameTitle);
   const [results, setResults] = useState<string[] | null>(null);
   const [searching, setSearching] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const { run, busy, error, setError } = useAction();
 
   // Searching shells out to the backup helper, so it waits for a pause in typing.
   useEffect(() => {
@@ -39,7 +38,9 @@ export function SaveMatchDialog({
       setSearching(true);
       try {
         const found = await backend.searchSaveTitles(gameId, needle);
-        if (!cancelled) setResults(found);
+        if (cancelled) return;
+        setResults(found);
+        setError(null);
       } catch (e) {
         if (!cancelled) setError(messageOf(e));
       } finally {
@@ -51,20 +52,14 @@ export function SaveMatchDialog({
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [query, gameId]);
+  }, [query, gameId, setError]);
 
-  async function choose(title: string) {
-    setBusy(true);
-    setError(null);
-    try {
+  function choose(title: string) {
+    void run(async () => {
       await backend.setSaveTitle(gameId, title);
       onChosen();
       onClose();
-    } catch (e) {
-      setError(messageOf(e));
-    } finally {
-      setBusy(false);
-    }
+    });
   }
 
   // Before a search returns, the near misses already found are better than nothing.
@@ -111,11 +106,11 @@ export function SaveMatchDialog({
 
       {error && <Alert className="mx-5 my-2">{error}</Alert>}
 
-      <div className="flex justify-end gap-2 border-t border-default-200/60 px-5 py-3">
+      <ModalFooter>
         <Button variant="ghost" onClick={onClose} disabled={busy}>
           Cancel
         </Button>
-      </div>
+      </ModalFooter>
     </Modal>
   );
 }

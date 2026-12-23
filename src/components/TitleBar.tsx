@@ -3,10 +3,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { GamepadIndicator } from "./GamepadOverlay";
 import { Icon } from "./Icon";
 
-/**
- * Custom window chrome. Tauri moves the window via `data-tauri-drag-region`; the CSS
- * `-webkit-app-region` property used by Electron has no effect here.
- */
+/** Custom window chrome, moved through `data-tauri-drag-region`. */
 export function TitleBar({ extra }: { extra?: React.ReactNode }) {
   return (
     <header

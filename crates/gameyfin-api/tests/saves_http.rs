@@ -1,5 +1,4 @@
-//! Save sync against a real HTTP server, covering the status codes the routes add:
-//! 204 for unchanged content, 409 for a conflict, 405 when the feature is off, 413 over quota.
+//! Save sync over real HTTP, for its status codes: 204 unchanged, 409 conflict, 405 off, 413 full.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -221,8 +220,7 @@ async fn a_server_with_the_feature_off_is_reported_as_disabled() {
 
 #[tokio::test]
 async fn a_server_predating_the_feature_is_told_apart_from_one_with_it_switched_off() {
-    // A stock server has no route at all and answers 404. The remedy differs from a 405,
-    // so the two must not collapse into one error.
+    // A stock server answers 404. The remedy differs from a 405, so they stay two errors.
     let mut server = mockito::Server::new_async().await;
     server
         .mock("GET", "/saves/game/42")
@@ -240,8 +238,7 @@ async fn a_server_predating_the_feature_is_told_apart_from_one_with_it_switched_
 
 #[tokio::test]
 async fn a_missing_version_is_still_an_ordinary_not_found() {
-    // Listing cannot legitimately 404 on a supporting server, but downloading a version
-    // that has been pruned can, and that must not read as "the server lacks the feature".
+    // A 404 on a pruned version must not read as "the server lacks the feature".
     let mut server = mockito::Server::new_async().await;
     server
         .mock("GET", "/saves/game/42/7")
@@ -354,8 +351,7 @@ async fn deletes_several_saves_by_their_numeric_ids() {
     mock.assert_async().await;
 }
 
-/// A stock Gameyfin server has no save routes and refuses them with 403, which must not be
-/// reported to the user as a session that needs signing in again.
+/// A stock server refuses save routes with 403, which must not read as a dead session.
 #[tokio::test]
 async fn a_refused_save_route_on_a_live_session_reads_as_unsupported() {
     let mut server = mockito::Server::new_async().await;

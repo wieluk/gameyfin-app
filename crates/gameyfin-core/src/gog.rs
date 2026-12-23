@@ -1,5 +1,4 @@
-//! GOG's own record of how a game starts. Its DOSBox and ScummVM releases need it: the program
-//! is the emulator, and the arguments name the game.
+//! GOG's record of how a game starts, needed for DOSBox and ScummVM releases.
 
 use std::path::{Path, PathBuf};
 
@@ -63,11 +62,11 @@ pub fn task_for(root: &Path, program: &Path) -> Option<PlayTask> {
         .skip(1)
         .take_while(|dir| dir.starts_with(root))
         .find_map(|dir| {
-            let mut tasks = play_tasks(dir);
-            tasks.retain(|task| task.program == program);
             // One emulator can serve several tasks, such as the game and its settings.
-            let chosen = tasks.iter().position(|task| task.primary).unwrap_or(0);
-            (chosen < tasks.len()).then(|| tasks.swap_remove(chosen))
+            play_tasks(dir)
+                .into_iter()
+                .filter(|task| task.program == program)
+                .min_by_key(|task| !task.primary)
         })
 }
 
@@ -113,8 +112,7 @@ fn read(file: &Path) -> Option<Info> {
         .ok()
 }
 
-/// A Windows path below `dir`, under the names on disk: the file's case need not match them.
-/// `None` when it is missing or leads out of `dir`.
+/// A Windows path below `dir` under its names on disk. `None` when missing or outside `dir`.
 fn resolve(dir: &Path, windows_path: &str) -> Option<PathBuf> {
     let mut resolved = dir.to_path_buf();
     for part in windows_path.split(['\\', '/']) {

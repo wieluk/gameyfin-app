@@ -1,7 +1,4 @@
-/**
- * Prefers a user-local rustup when the configured `RUSTUP_HOME` is read-only, so cargo
- * doesn't fail trying to install a toolchain into a directory it cannot write.
- */
+/** Prefers a user-local rustup when the configured `RUSTUP_HOME` is read-only. */
 
 import { accessSync, constants, existsSync } from "node:fs";
 import { homedir } from "node:os";

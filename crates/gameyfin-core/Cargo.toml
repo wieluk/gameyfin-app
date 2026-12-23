@@ -34,6 +34,9 @@ ash = "0.38"
 # Shortcut icons from covers and Windows executables. Already in the tree through Tauri.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "ico"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(target_os = "linux")'.dependencies]
 # Already in the tree through gilrs; watches for the DLL an installer is about to call.
 inotify = "0.11"

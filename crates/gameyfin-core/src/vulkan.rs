@@ -1,5 +1,4 @@
-//! What Vulkan this machine can actually do, which is what decides the DXVK generation a
-//! prefix gets. Probed in a child process: a broken ICD segfaults whoever loads it.
+//! What Vulkan this machine can do. Probed in a child, since a broken ICD segfaults.
 
 use std::path::Path;
 
@@ -41,8 +40,7 @@ impl VulkanSupport {
     }
 }
 
-/// Upstream's floors: DXVK 3.x needs Vulkan 1.4, 2.x needs 1.3, older hardware the 1.10.3
-/// branch. vkd3d-proton needs 1.3 whatever DXVK is used.
+/// Upstream's floors: DXVK 3.x needs Vulkan 1.4, 2.x and vkd3d-proton 1.3, 1.10.3 anything less.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum GraphicsTier {
@@ -79,46 +77,36 @@ impl GraphicsTier {
 
 /// Ask a copy of this program to probe Vulkan. Out of process, since loading a driver can abort.
 pub async fn detect_with(program: &Path) -> VulkanSupport {
+    run_probe(program).await.unwrap_or_else(|reason| {
+        tracing::warn!("{reason}; treating Vulkan as unavailable");
+        VulkanSupport::default()
+    })
+}
+
+async fn run_probe(program: &Path) -> Result<VulkanSupport, String> {
     let run = tokio::process::Command::new(program)
         .arg(PROBE_FLAG)
         .stdin(std::process::Stdio::null())
         .output();
 
-    let output = match tokio::time::timeout(PROBE_TIMEOUT, run).await {
-        Ok(Ok(output)) => output,
-        Ok(Err(e)) => {
-            tracing::warn!(error = %e, "could not run the Vulkan probe");
-            return VulkanSupport::default();
-        }
-        Err(_) => {
-            tracing::warn!("the Vulkan probe did not finish; treating Vulkan as unavailable");
-            return VulkanSupport::default();
-        }
-    };
-
+    let output = tokio::time::timeout(PROBE_TIMEOUT, run)
+        .await
+        .map_err(|_| "the Vulkan probe did not finish")?
+        .map_err(|e| format!("could not run the Vulkan probe: {e}"))?;
     if !output.status.success() {
-        tracing::warn!(status = ?output.status, "the Vulkan probe failed");
-        return VulkanSupport::default();
+        return Err(format!("the Vulkan probe failed: {}", output.status));
     }
-
-    match serde_json::from_slice(&output.stdout) {
-        Ok(support) => support,
-        Err(e) => {
-            tracing::warn!(error = %e, "the Vulkan probe returned nothing readable");
-            VulkanSupport::default()
-        }
-    }
+    serde_json::from_slice(&output.stdout)
+        .map_err(|e| format!("the Vulkan probe returned nothing readable: {e}"))
 }
 
 /// Only ever called in the probe child process, never in the app's own.
 pub fn probe() -> VulkanSupport {
-    match unsafe { probe_inner() } {
-        Ok(support) => support,
-        Err(e) => {
-            tracing::debug!(error = %e, "no usable Vulkan");
-            VulkanSupport::default()
-        }
-    }
+    // SAFETY: a driver that crashes takes down only this one-shot process.
+    unsafe { probe_inner() }.unwrap_or_else(|e| {
+        tracing::debug!(error = %e, "no usable Vulkan");
+        VulkanSupport::default()
+    })
 }
 
 /// # Safety
@@ -128,40 +116,29 @@ unsafe fn probe_inner() -> Result<VulkanSupport, Box<dyn std::error::Error>> {
 
     let entry = ash::Entry::load()?;
 
-    // A 1.0 instance is accepted by every loader, and physical devices still report their
-    // own real apiVersion, which is the number that decides the DXVK generation.
+    // Every loader accepts 1.0, and devices still report their real version.
     let app_info = vk::ApplicationInfo::default().api_version(vk::make_api_version(0, 1, 0, 0));
     let create_info = vk::InstanceCreateInfo::default().application_info(&app_info);
     let instance = entry.create_instance(&create_info, None)?;
 
-    let mut best: Option<(u32, u32, String)> = None;
+    let mut best = VulkanSupport::default();
     for device in instance.enumerate_physical_devices()? {
         let props = instance.get_physical_device_properties(device);
-        let version = (
+        let version = Some((
             vk::api_version_major(props.api_version),
             vk::api_version_minor(props.api_version),
-        );
-        let name = std::ffi::CStr::from_ptr(props.device_name.as_ptr())
-            .to_string_lossy()
-            .into_owned();
-
-        if best
-            .as_ref()
-            .is_none_or(|(major, minor, _)| version > (*major, *minor))
-        {
-            best = Some((version.0, version.1, name));
+        ));
+        if version > best.api_version {
+            let name = std::ffi::CStr::from_ptr(props.device_name.as_ptr());
+            best = VulkanSupport {
+                api_version: version,
+                device: Some(name.to_string_lossy().into_owned()),
+            };
         }
     }
 
     instance.destroy_instance(None);
-
-    Ok(match best {
-        Some((major, minor, device)) => VulkanSupport {
-            api_version: Some((major, minor)),
-            device: Some(device),
-        },
-        None => VulkanSupport::default(),
-    })
+    Ok(best)
 }
 
 #[cfg(test)]
@@ -200,8 +177,7 @@ mod tests {
 
     #[test]
     fn direct3d_12_needs_vulkan_1_3_even_when_dxvk_would_run() {
-        // The legacy DXVK branch still renders D3D9 through 11, so the two questions are
-        // separate: a 1.1 driver gets DXVK and no vkd3d-proton.
+        // Two questions: a 1.1 driver gets DXVK and no vkd3d-proton.
         assert!(GraphicsTier::Legacy.supports_dxvk());
         assert!(!GraphicsTier::Legacy.supports_d3d12());
         assert!(GraphicsTier::Vulkan13.supports_d3d12());

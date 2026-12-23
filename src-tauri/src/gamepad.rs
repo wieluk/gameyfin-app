@@ -1,5 +1,4 @@
-//! Reading controllers on a dedicated thread, since `gilrs` polls and is not `Send`. Directions
-//! repeat here, where the cadence is steady; what a button does is the frontend's call.
+//! Reads controllers on their own thread and repeats directions. Buttons are the frontend's.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -11,12 +10,10 @@ use tauri::{AppHandle, Emitter, Manager, WindowEvent};
 /// How often the pad is sampled. 60Hz: fast enough that a press never feels dropped.
 const POLL_INTERVAL: Duration = Duration::from_millis(16);
 
-/// The pace with no pad, reading off or the window behind another: quick enough to notice a pad
-/// arriving, slow enough that an idle app is not waking the CPU sixty times a second.
+/// The pace when idle: quick enough to notice a pad, slow enough to spare the CPU.
 const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
-/// How long a direction is held before repeating: long enough that one deliberate press
-/// moves exactly one item.
+/// How long before a held direction repeats, so one press moves one item.
 const REPEAT_DELAY: Duration = Duration::from_millis(400);
 
 /// The cadence once repeating has started.
@@ -28,8 +25,7 @@ const REPEAT_SPEEDUP_AFTER: Duration = Duration::from_millis(1000);
 /// The cadence after speeding up.
 const REPEAT_FAST_INTERVAL: Duration = Duration::from_millis(80);
 
-/// How far the left stick must be pushed to count as a direction. Well past the dead zone, so
-/// a stick resting near it, or springing back through the centre, does not move the focus.
+/// How far the stick counts as a direction, well past where a resting one drifts.
 const STICK_PRESS: f32 = 0.5;
 
 /// How far a held direction may ease off before it counts as released.
@@ -44,8 +40,7 @@ const TRIGGER_PRESS: f32 = 0.65;
 /// Below this, it counts as released. The gap stops a half-held trigger chattering.
 const TRIGGER_RELEASE: f32 = 0.45;
 
-/// How long the pad in use must rest before another takes over. A mirrored copy of it
-/// (Steam Input, a streaming host) reports the same input within this, so it never counts.
+/// How long a pad rests before another takes over, so a mirrored copy never counts.
 const SWITCH_IDLE: Duration = Duration::from_millis(1000);
 
 /// How far another pad's stick must go to take over, so drift or a nudge on the shelf cannot.
@@ -215,6 +210,12 @@ impl Handle {
         self.connected.store(name.is_some(), Ordering::Relaxed);
     }
 
+    /// Remembers the pad in use and tells the window.
+    fn announce(&self, app: &AppHandle, name: Option<&str>) {
+        self.set_connection(name);
+        let _ = app.emit("gamepad-connection", self.connection());
+    }
+
     fn focused(&self) -> bool {
         self.focused.load(Ordering::Relaxed)
     }
@@ -246,8 +247,7 @@ fn map_button(button: gilrs::Button) -> Option<Button> {
     })
 }
 
-/// The direction a stick position means, given the one it meant last poll. The larger axis
-/// wins, so a diagonal push moves focus once rather than twice.
+/// The direction a stick means. The larger axis wins, so a diagonal moves focus once.
 fn stick_direction(x: f32, y: f32, deadzone: f32, held: Option<Button>) -> Option<Button> {
     let press = STICK_PRESS.max(deadzone);
     if x.abs().max(y.abs()) >= press {
@@ -358,8 +358,7 @@ impl TriggerState {
     }
 }
 
-/// Which pad drives the app. The one in use keeps it until it rests, and only its input counts,
-/// so a copy of it cannot double a press. Generic so the rules are testable without pads.
+/// Which pad drives the app, so a mirrored copy cannot double a press. Generic for tests.
 struct PadChoice<Id> {
     current: Option<Id>,
     /// None while the current pad was only picked as a fallback, so any pad may take over.
@@ -407,8 +406,7 @@ impl<Id: Copy + PartialEq> PadChoice<Id> {
     }
 }
 
-/// Starts the polling thread. A plain thread, not a task: `gilrs` is not `Send` and wants
-/// polling rather than awaiting.
+/// Starts the polling thread. Not a task, as `gilrs` is not `Send`.
 pub fn spawn(app: AppHandle, handle: Handle) {
     std::thread::Builder::new()
         .name("gamepad".into())
@@ -434,8 +432,7 @@ fn run(app: AppHandle, handle: Handle) {
     let mut gilrs = match gilrs::Gilrs::new() {
         Ok(gilrs) => gilrs,
         Err(e) => {
-            // Entirely survivable: a machine with no input devices, or a sandbox without
-            // permission to read them. The app works from the keyboard and mouse.
+            // No input devices, or a sandbox without access. Keyboard and mouse still work.
             tracing::info!("controller support unavailable: {e}");
             return;
         }
@@ -461,12 +458,8 @@ fn run(app: AppHandle, handle: Handle) {
         };
         std::thread::sleep(interval);
 
-        // Events must be drained even while disabled, or the queue grows without bound
-        // and re-enabling replays every press made in between.
-        let mut events = Vec::new();
-        while let Some(event) = gilrs.next_event() {
-            events.push(event);
-        }
+        // Drained even while disabled, or re-enabling replays every press.
+        let mut events: Vec<_> = std::iter::from_fn(|| gilrs.next_event()).collect();
         // The current pad first, so its mirrored copy in the same batch cannot take over.
         events.sort_by_key(|event| choice.current != Some(event.id));
 
@@ -480,8 +473,7 @@ fn run(app: AppHandle, handle: Handle) {
                         continue;
                     }
                     if let Some(mapped) = map_button(button) {
-                        // Directions are driven by the held-state scan below so the d-pad and
-                        // the stick repeat identically; a raw press here would double them up.
+                        // The held-state scan below drives these, so a press here would double.
                         if !mapped.repeats() {
                             pressed.push(mapped);
                         }
@@ -516,14 +508,7 @@ fn run(app: AppHandle, handle: Handle) {
             if connected {
                 connected = false;
                 announced = None;
-                handle.set_connection(None);
-                let _ = app.emit(
-                    "gamepad-connection",
-                    ConnectionEvent {
-                        connected: false,
-                        name: None,
-                    },
-                );
+                handle.announce(&app, None);
             }
             continue;
         }
@@ -545,15 +530,8 @@ fn run(app: AppHandle, handle: Handle) {
             if connected {
                 connected = false;
                 announced = None;
-                handle.set_connection(None);
                 tracing::info!("controller disconnected");
-                let _ = app.emit(
-                    "gamepad-connection",
-                    ConnectionEvent {
-                        connected: false,
-                        name: None,
-                    },
-                );
+                handle.announce(&app, None);
             }
             continue;
         };
@@ -572,19 +550,10 @@ fn run(app: AppHandle, handle: Handle) {
             stick_held = None;
             left_trigger = TriggerState::default();
             right_trigger = TriggerState::default();
-            handle.set_connection(Some(pad.name()));
-            let _ = app.emit(
-                "gamepad-connection",
-                ConnectionEvent {
-                    connected: true,
-                    name: Some(pad.name().to_string()),
-                },
-            );
+            handle.announce(&app, Some(pad.name()));
         }
 
-        // A pad is read from the device rather than from the window, so presses keep arriving
-        // while another program has focus. They are still tracked, only not delivered: a button
-        // meant for the game in front must not also drive the library behind it.
+        // Tracked but not delivered while another program has focus, such as the game.
         let deliver = handle.focused();
         let send = |button, phase| {
             if deliver {
@@ -605,8 +574,7 @@ fn run(app: AppHandle, handle: Handle) {
             }
         }
 
-        // Triggers are axes on most pads and buttons on some, so both are read and the
-        // hysteresis state settles which it was.
+        // Triggers are axes on some pads and buttons on others, so both are read.
         let lt =
             axis(&pad, gilrs::Axis::LeftZ).max(button_value(&pad, gilrs::Button::LeftTrigger2));
         let rt =
@@ -626,8 +594,7 @@ fn run(app: AppHandle, handle: Handle) {
             deadzone,
             stick_held,
         );
-        let stick = stick_held;
-        let direction = dpad.or(stick);
+        let direction = dpad.or(stick_held);
         if let Some((button, repeat)) = repeater.update(direction) {
             send(button, if repeat { Phase::Repeat } else { Phase::Press });
         }
@@ -657,8 +624,7 @@ fn run(app: AppHandle, handle: Handle) {
     }
 }
 
-/// The axes a resting pad cannot move by itself. Triggers are left out: some rest at full
-/// travel, so a value past the threshold says nothing about a hand on them.
+/// The axes a resting pad cannot move. Not the triggers: some rest at full travel.
 fn takes_over(axis: gilrs::Axis) -> bool {
     use gilrs::Axis as A;
     matches!(
@@ -678,17 +644,11 @@ fn button_value(pad: &gilrs::Gamepad<'_>, button: gilrs::Button) -> f32 {
 }
 
 fn held_direction(pad: &gilrs::Gamepad<'_>) -> Option<Button> {
-    for (button, direction) in [
-        (gilrs::Button::DPadUp, Button::Up),
-        (gilrs::Button::DPadDown, Button::Down),
-        (gilrs::Button::DPadLeft, Button::Left),
-        (gilrs::Button::DPadRight, Button::Right),
-    ] {
-        if pad.is_pressed(button) {
-            return Some(direction);
-        }
-    }
-    None
+    use gilrs::Button as G;
+    [G::DPadUp, G::DPadDown, G::DPadLeft, G::DPadRight]
+        .into_iter()
+        .find(|button| pad.is_pressed(*button))
+        .and_then(map_button)
 }
 
 #[cfg(test)]
@@ -790,8 +750,7 @@ mod tests {
 
     #[test]
     fn a_stick_inside_the_dead_zone_is_not_a_direction() {
-        // A worn stick rests off centre; without this it reads as a held direction
-        // forever and the focus never stops moving.
+        // A worn stick rests off centre and would read as held forever.
         assert_eq!(stick_direction(0.1, 0.1, 0.25, None), None);
         assert_eq!(stick_direction(0.0, 0.0, 0.25, None), None);
     }
@@ -946,8 +905,7 @@ mod tests {
     fn the_face_buttons_map_to_their_logical_names() {
         assert_eq!(map_button(gilrs::Button::South), Some(Button::South));
         assert_eq!(map_button(gilrs::Button::DPadLeft), Some(Button::Left));
-        // Shoulder and trigger naming in gilrs is off by one from what people say aloud:
-        // `LeftTrigger` is the bumper and `LeftTrigger2` the analogue trigger.
+        // In gilrs `LeftTrigger` is the bumper and `LeftTrigger2` the trigger.
         assert_eq!(
             map_button(gilrs::Button::LeftTrigger),
             Some(Button::LeftBumper)

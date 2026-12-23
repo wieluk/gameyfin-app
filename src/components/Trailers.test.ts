@@ -16,8 +16,7 @@ describe("youtubeId", () => {
   });
 
   it("rejects a lookalike host", () => {
-    // Parsed as a URL rather than matched with a pattern precisely so that this cannot
-    // become an embed pointing at somebody else's server.
+    // Parsed as a URL, so this cannot embed somebody else's server.
     expect(youtubeId("https://youtube.com.evil.example/watch?v=abc123")).toBeNull();
     expect(youtubeId("https://notyoutube.com/watch?v=abc123")).toBeNull();
   });

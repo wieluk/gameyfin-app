@@ -1,7 +1,4 @@
-/**
- * Escape closes the topmost dialog. A stack, so a nested dialog and the one behind it do not
- * both close on one press. Controller Back arrives here as a dispatched Escape.
- */
+/** Escape closes only the topmost dialog. Controller Back arrives as Escape too. */
 
 import { useEffect, useRef } from "react";
 

@@ -1,43 +1,43 @@
-//! Preparing a Wine or Proton prefix: the games folder gets a drive letter so an installer
-//! path lands where the app expects, and the DPI follows the real screen.
+//! Prepares a Wine or Proton prefix: a drive letter for the games folder, and the real DPI.
 
+use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::CoreResult;
+use crate::error::{CoreError, CoreResult};
+use crate::launch::{ResolvedCommand, DEFAULT_UMU_ID};
 use crate::runtime::WindowsRuntime;
+use crate::umu::NO_STORE;
 
-/// Wine DLL overrides. A type rather than a string because three sources combine: the
-/// prompts always suppressed, the prefix's graphics DLLs, and a game's own options.
+/// Wine DLL overrides from three sources: silenced prompts, graphics DLLs, the game's own.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct DllOverrides(std::collections::BTreeMap<String, String>);
+pub struct DllOverrides(BTreeMap<String, String>);
 
 impl DllOverrides {
-    /// Stops a fresh prefix popping up "install Mono?"/"install Gecko?" dialogs that appear
-    /// off-screen and block the prefix update until answered. Games rarely need either.
-    pub fn no_prompts() -> Self {
+    fn all(names: &[&str], mode: &str) -> Self {
         Self(
-            ["mscoree", "mshtml"]
+            names
                 .iter()
-                .map(|dll| ((*dll).to_string(), String::new()))
+                .map(|dll| (dll.to_string(), mode.to_string()))
                 .collect(),
         )
+    }
+
+    /// Stops the "install Mono/Gecko?" dialogs, which open off-screen and block the prefix.
+    pub fn no_prompts() -> Self {
+        Self::all(&["mscoree", "mshtml"], "")
     }
 
     /// Prefer the copies installed in the prefix over Wine's own, for DXVK and vkd3d-proton.
     pub fn native(names: &[&str]) -> Self {
-        Self(
-            names
-                .iter()
-                .map(|dll| ((*dll).to_string(), "native,builtin".to_string()))
-                .collect(),
-        )
+        Self::all(names, "native,builtin")
     }
 
     /// Read a `WINEDLLOVERRIDES` value, as a user would paste one from a wiki.
     pub fn parse(value: &str) -> Self {
-        let mut out = std::collections::BTreeMap::new();
+        let mut out = BTreeMap::new();
         for entry in value.split(';') {
             let Some((names, mode)) = entry.split_once('=') else {
                 continue;
@@ -58,8 +58,7 @@ impl DllOverrides {
         self
     }
 
-    /// The `WINEDLLOVERRIDES` value. `;` separates entries; a comma inside one joins names
-    /// that share a mode, so `mscoree=,mshtml=` would set nothing for mshtml.
+    /// The `WINEDLLOVERRIDES` value. `;` separates entries, a comma joins names sharing a mode.
     pub fn to_env(&self) -> String {
         self.0
             .iter()
@@ -79,17 +78,28 @@ impl DllOverrides {
     }
 }
 
-/// Keep the desktop's input method out of Wine: with ibus or fcitx, XIM holds key presses back
-/// from games reading key state. The cost is composing CJK text inside a game.
-pub fn without_input_method(env: &mut std::collections::BTreeMap<String, String>) {
-    env.insert("XMODIFIERS".to_string(), "@im=none".to_string());
+/// The environment for Windows programs. No XIM: with ibus or fcitx it holds back key presses.
+pub(crate) fn wine_env(
+    runtime: &WindowsRuntime,
+    overrides: &DllOverrides,
+) -> BTreeMap<String, String> {
+    // Proton brings wine-mono and gecko, so suppressing them there breaks .NET games.
+    let overrides = if runtime.is_wine() {
+        DllOverrides::no_prompts().merged_with(overrides.clone())
+    } else {
+        overrides.clone()
+    };
+    let mut env = BTreeMap::from([("XMODIFIERS".to_string(), "@im=none".to_string())]);
+    if !overrides.is_empty() {
+        env.insert("WINEDLLOVERRIDES".to_string(), overrides.to_env());
+    }
+    env
 }
 
 /// Marker recording that a prefix has been prepared, so it happens once.
 const READY_MARKER: &str = ".gameyfin-ready";
 
-/// Where `drive_c` and `dosdevices` live: the prefix itself for Wine, a `pfx` subdirectory
-/// for Proton.
+/// Where `drive_c` lives: the prefix itself for Wine, `pfx` for Proton.
 pub fn wine_root(prefix: &Path) -> PathBuf {
     let proton = prefix.join("pfx");
     if proton.is_dir() {
@@ -99,32 +109,33 @@ pub fn wine_root(prefix: &Path) -> PathBuf {
     }
 }
 
+/// The prefix's C drive, which exists once the prefix has been booted.
+pub fn drive_c(prefix: &Path) -> PathBuf {
+    wine_root(prefix).join("drive_c")
+}
+
 /// What the marker holds, and therefore what a change to re-prepares a prefix.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct PrefixState {
     pub dpi: u32,
-    /// The Wine build the prefix was made with. A different one reinstalls the builtin
-    /// Direct3D DLLs on its first `wineboot`, silently reverting the graphics copies.
+    /// The Wine build that made the prefix. A different one reverts the graphics DLLs.
     pub runtime: String,
     pub dxvk: Option<String>,
     pub vkd3d: Option<String>,
 }
 
-/// The Windows user home inside a prefix, so a save can cross between Windows and Proton.
-/// Proton uses `steamuser`, Wine the host username; `None` when ambiguous.
+/// The Windows user home in a prefix: `steamuser` or the host's name. `None` when ambiguous.
 pub fn prefix_home(prefix: &Path) -> Option<PathBuf> {
-    let users = wine_root(prefix).join("drive_c").join("users");
+    let users = drive_c(prefix).join("users");
 
     let mut candidates: Vec<PathBuf> = std::fs::read_dir(&users)
         .ok()?
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| path.is_dir())
+        .flatten()
         // `Public` is Windows' shared profile, never the user's own.
-        .filter(|path| !matches!(file_name_of(path).as_deref(), Some("Public")))
+        .filter(|entry| entry.file_name() != "Public" && entry.path().is_dir())
+        .map(|entry| entry.path())
         .collect();
-    candidates.sort();
 
     if candidates.len() == 1 {
         return candidates.pop();
@@ -132,20 +143,13 @@ pub fn prefix_home(prefix: &Path) -> Option<PathBuf> {
     // Several accounts in one prefix: Proton's is the one a game actually runs as.
     candidates
         .into_iter()
-        .find(|path| file_name_of(path).as_deref() == Some("steamuser"))
+        .find(|path| path.ends_with("steamuser"))
 }
 
-fn file_name_of(path: &Path) -> Option<String> {
-    path.file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-}
-
-/// Whether a prefix is prepared exactly as `wanted` describes. An older marker does not
-/// parse and so reads as unprepared, which costs one slow launch and nothing else.
+/// Whether a prefix is prepared as `wanted`. An older marker does not parse, so reads as no.
 pub fn is_prepared(prefix: &Path, wanted: &PrefixState) -> bool {
-    // `drive_c` is checked as well as the marker: a prefix marked ready but missing it is
-    // unusable, and reusing it would repeat the failure on every launch.
-    if !wine_root(prefix).join("drive_c").is_dir() {
+    // A prefix marked ready but missing `drive_c` would fail every launch.
+    if !drive_c(prefix).is_dir() {
         return false;
     }
     std::fs::read_to_string(prefix.join(READY_MARKER))
@@ -155,31 +159,24 @@ pub fn is_prepared(prefix: &Path, wanted: &PrefixState) -> bool {
 }
 
 pub fn mark_prepared(prefix: &Path, state: &PrefixState) -> CoreResult<()> {
-    let text = serde_json::to_string_pretty(state).map_err(|e| {
-        crate::error::CoreError::Other(format!("could not record the prefix state: {e}"))
-    })?;
+    let text = serde_json::to_string_pretty(state)
+        .map_err(|e| CoreError::Other(format!("could not record the prefix state: {e}")))?;
     std::fs::write(prefix.join(READY_MARKER), text)?;
     Ok(())
 }
 
-pub fn boot_command(runtime: &WindowsRuntime, prefix: &Path) -> crate::launch::ResolvedCommand {
+pub fn boot_command(runtime: &WindowsRuntime, prefix: &Path) -> ResolvedCommand {
     registry_command(runtime, prefix, &["wineboot", "-u"])
 }
 
-/// The command that opens a Wine tool against a prefix. Needs [`boot_command`]'s
-/// environment, or `winecfg` configures the default prefix instead of the game's.
-pub fn tool_command(
-    runtime: &WindowsRuntime,
-    prefix: &Path,
-    tool: &str,
-) -> crate::launch::ResolvedCommand {
+/// Opens a Wine tool on a prefix. Without [`boot_command`]'s environment it opens the default one.
+pub fn tool_command(runtime: &WindowsRuntime, prefix: &Path, tool: &str) -> ResolvedCommand {
     registry_command(runtime, prefix, &[tool])
 }
 
 const MAX_WINETRICKS_VERBS: usize = 20;
 
-/// Splits typed winetricks verbs, refusing anything but a plain verb so the input can never
-/// become an option or a path.
+/// Splits typed winetricks verbs, refusing anything that could be an option or a path.
 pub fn winetricks_verbs(input: &str) -> Result<Vec<String>, String> {
     let verbs: Vec<String> = input.split_whitespace().map(str::to_string).collect();
     if verbs.is_empty() {
@@ -202,16 +199,13 @@ pub fn winetricks_verbs(input: &str) -> Result<Vec<String>, String> {
     Ok(verbs)
 }
 
-/// Installs winetricks verbs into a prefix without prompts. umu-run fetches winetricks itself;
-/// Wine needs one installed on this system, so `None` without it.
+/// Installs winetricks verbs. umu-run fetches winetricks itself; Wine needs one, else `None`.
 pub fn winetricks_command(
     runtime: &WindowsRuntime,
     prefix: &Path,
     verbs: &[String],
     winetricks: Option<&Path>,
-) -> Option<crate::launch::ResolvedCommand> {
-    use std::ffi::OsString;
-
+) -> Option<ResolvedCommand> {
     match runtime {
         WindowsRuntime::Umu { .. } => {
             let args: Vec<&str> = ["winetricks", "-q"]
@@ -235,13 +229,8 @@ pub fn winetricks_command(
     }
 }
 
-/// The command that sets a prefix's DPI, applied through the runtime since Wine rewrites
-/// `user.reg` on start and an appended fragment can be lost.
-pub fn dpi_command(
-    runtime: &WindowsRuntime,
-    prefix: &Path,
-    dpi: u32,
-) -> crate::launch::ResolvedCommand {
+/// Sets a prefix's DPI through the runtime, since Wine rewrites `user.reg` on start.
+pub fn dpi_command(runtime: &WindowsRuntime, prefix: &Path, dpi: u32) -> ResolvedCommand {
     registry_command(
         runtime,
         prefix,
@@ -260,13 +249,12 @@ pub fn dpi_command(
     )
 }
 
-/// Records DLL overrides in the prefix registry, which covers what a game's own launcher
-/// starts as well as the launch this app controls.
+/// Records DLL overrides in the registry, so a game's own launcher passes them on too.
 pub fn override_commands(
     runtime: &WindowsRuntime,
     prefix: &Path,
     overrides: &DllOverrides,
-) -> Vec<crate::launch::ResolvedCommand> {
+) -> Vec<ResolvedCommand> {
     const KEY: &str = "HKCU\\Software\\Wine\\DllOverrides";
 
     overrides
@@ -281,23 +269,17 @@ pub fn override_commands(
         .collect()
 }
 
-/// Where wine.inf installs the theme Wine bundles, relative to the prefix root.
-const AERO_THEME: &str = "drive_c/windows/resources/themes/aero/aero.msstyles";
-
+/// Where wine.inf installs the theme Wine bundles, on the C drive.
+const AERO_THEME: &str = "windows/resources/themes/aero/aero.msstyles";
 const AERO_THEME_WINDOWS: &str = "C:\\windows\\resources\\themes\\aero\\aero.msstyles";
 
-/// Whether this prefix has the bundled theme, since a stripped Wine build can omit
-/// `aero.msstyles` and pointing the registry at a missing file does nothing.
+/// Whether this prefix has the bundled theme, which a stripped Wine build can omit.
 pub fn has_bundled_theme(prefix: &Path) -> bool {
-    wine_root(prefix).join(AERO_THEME).is_file()
+    drive_c(prefix).join(AERO_THEME).is_file()
 }
 
-/// Turns on Wine's bundled theme where `wine.inf` did not. `ColorName` is "Blue", the name
-/// inside Wine's theme, not the usual "NormalColor".
-pub fn theme_commands(
-    runtime: &WindowsRuntime,
-    prefix: &Path,
-) -> Vec<crate::launch::ResolvedCommand> {
+/// Turns on Wine's bundled theme. "Blue" is its colour name, not the usual "NormalColor".
+pub fn theme_commands(runtime: &WindowsRuntime, prefix: &Path) -> Vec<ResolvedCommand> {
     const KEY: &str = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\ThemeManager";
 
     [
@@ -317,109 +299,56 @@ pub fn theme_commands(
     .collect()
 }
 
-fn registry_command(
-    runtime: &WindowsRuntime,
-    prefix: &Path,
-    args: &[&str],
-) -> crate::launch::ResolvedCommand {
-    registry_command_with(runtime, prefix, &DllOverrides::default(), args)
-}
+fn registry_command(runtime: &WindowsRuntime, prefix: &Path, args: &[&str]) -> ResolvedCommand {
+    let text = |path: &Path| path.to_string_lossy().into_owned();
 
-fn registry_command_with(
-    runtime: &WindowsRuntime,
-    prefix: &Path,
-    overrides: &DllOverrides,
-    args: &[&str],
-) -> crate::launch::ResolvedCommand {
-    use std::collections::BTreeMap;
-
-    let mut env = BTreeMap::new();
-    // Proton ships wine-mono and gecko and installs them itself, so the prompt suppression
-    // is Wine's alone: applied to Proton it breaks .NET games instead.
-    let overrides = if runtime.is_wine() {
-        DllOverrides::no_prompts().merged_with(overrides.clone())
-    } else {
-        overrides.clone()
-    };
-    if !overrides.is_empty() {
-        env.insert("WINEDLLOVERRIDES".to_string(), overrides.to_env());
-    }
-    without_input_method(&mut env);
-    env.insert(
-        "WINEPREFIX".to_string(),
-        prefix.to_string_lossy().into_owned(),
-    );
-
+    let mut env = wine_env(runtime, &DllOverrides::default());
+    env.insert("WINEPREFIX".to_string(), text(prefix));
     if let WindowsRuntime::Umu { proton, .. } = runtime {
-        env.insert(
-            "PROTONPATH".to_string(),
-            proton.to_string_lossy().into_owned(),
-        );
-        env.insert(
-            "GAMEID".to_string(),
-            crate::launch::DEFAULT_UMU_ID.to_string(),
-        );
-        env.insert("STORE".to_string(), "none".to_string());
+        env.insert("PROTONPATH".to_string(), text(proton));
+        env.insert("GAMEID".to_string(), DEFAULT_UMU_ID.to_string());
+        env.insert("STORE".to_string(), NO_STORE.to_string());
     }
 
-    crate::launch::ResolvedCommand {
-        program: runtime.program().to_path_buf().into_os_string(),
-        args: args.iter().map(std::ffi::OsString::from).collect(),
+    ResolvedCommand {
+        program: runtime.program().into(),
+        args: args.iter().map(OsString::from).collect(),
         env,
         working_dir: None,
     }
 }
 
-/// Where the setup registry file is written: inside the prefix, which the Steam Runtime
-/// container always sees.
+/// The setup registry file goes inside the prefix, which the Steam Runtime always sees.
 pub const REGISTRY_FILE: &str = ".gameyfin-setup.reg";
 
-/// A `.reg` file carrying the prefix setup, imported in one run. Through umu every command
-/// starts the Steam Runtime container, so one import beats a command per value.
+/// A `.reg` file with the whole setup: through umu each command would start a container.
 pub fn registry_file(dpi: u32) -> String {
     format!(
         "REGEDIT4\r\n\r\n[HKEY_CURRENT_USER\\Control Panel\\Desktop]\r\n\"LogPixels\"=dword:{dpi:08x}\r\n"
     )
 }
 
-pub fn import_command(
-    runtime: &WindowsRuntime,
-    prefix: &Path,
-    file: &Path,
-) -> crate::launch::ResolvedCommand {
+pub fn import_command(runtime: &WindowsRuntime, prefix: &Path, file: &Path) -> ResolvedCommand {
     registry_command(runtime, prefix, &["regedit", "/S", &z_drive_path(file)])
 }
 
-/// A host path as Wine sees it through `Z:`, which maps the root of the filesystem. A bare
-/// Unix path handed to a Windows program reads as relative to the current drive.
+/// A host path through Wine's `Z:`. A bare Unix path would read as relative.
 pub fn z_drive_path(path: &Path) -> String {
     format!("Z:{}", path.to_string_lossy().replace('/', "\\"))
 }
 
-/// The games folder's drive letter inside a prefix: `G`, far enough down the alphabet to
-/// miss the letters Windows software assumes are taken.
+/// The games folder's drive letter: `G`, past those Windows software assumes are taken.
 pub const GAMES_DRIVE: char = 'G';
 
-/// The installer source folder's drive letter, so it sees a clean path rather than our
-/// `(id) Title` naming. Not `S`: Proton owns that one and clears it on every run.
+/// The installer source's drive letter. Not `S`: Proton owns it and clears it on every run.
 pub const SOURCE_DRIVE: char = 'R';
 
 /// Make a directory name safe for a Windows installer and the shells it invokes.
 pub fn windows_safe_name(title: &str) -> String {
-    let cleaned: String = title
-        .chars()
-        .map(|c| {
-            if is_illegal_filename_char(c) || is_shell_metachar(c) {
-                ' '
-            } else {
-                c
-            }
-        })
-        .collect();
-
+    let cleaned = title.replace(|c| is_illegal_filename_char(c) || is_shell_metachar(c), " ");
     // Collapse the runs of spaces the replacements leave behind.
     let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
-    let trimmed = collapsed.trim().trim_end_matches('.').trim();
+    let trimmed = collapsed.trim_end_matches('.').trim_end();
     if trimmed.is_empty() {
         "Game".to_string()
     } else {
@@ -432,8 +361,7 @@ pub fn is_illegal_filename_char(c: char) -> bool {
     matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || (c as u32) < 0x20
 }
 
-/// Legal on Windows, but metacharacters to `cmd`, which installers invoke for their own
-/// helper scripts. A path containing them can fail deep inside an install with no error.
+/// Legal in Windows names, but special to `cmd`, which installers run helper scripts with.
 pub fn is_shell_metachar(c: char) -> bool {
     matches!(
         c,
@@ -441,19 +369,14 @@ pub fn is_shell_metachar(c: char) -> bool {
     )
 }
 
-/// The Windows path a user should type to install a game. The drive is mapped to the
-/// installations root with a per-game subfolder, since Inno Setup rejects a bare `G:\`.
+/// The path to type when installing. A per-game subfolder, as Inno Setup rejects a bare `G:\`.
 pub fn games_drive_path(folder: &str) -> String {
     format!("{GAMES_DRIVE}:\\{folder}")
 }
 
-/// Where a game sits inside its own prefix: `C:\Games\<title>`, the folder repacks install to
-/// and their patches look in. A link to the game's real folder, so the two are one.
+/// Where a game sits in its prefix: `C:\Games\<title>`, where repacks and patches look.
 pub fn game_link(prefix: &Path, title: &str) -> PathBuf {
-    wine_root(prefix)
-        .join("drive_c")
-        .join("Games")
-        .join(windows_safe_name(title))
+    drive_c(prefix).join("Games").join(windows_safe_name(title))
 }
 
 /// The same folder as a Windows program sees it.
@@ -461,8 +384,7 @@ pub fn game_windows_path(title: &str) -> String {
     format!("C:\\Games\\{}", windows_safe_name(title))
 }
 
-/// Makes `link` point at `target`, replacing an old link or an empty folder. A folder with files
-/// in it is refused, so nothing an installer wrote there is lost.
+/// Points `link` at `target`. A folder with files in it is refused, so nothing is lost.
 #[cfg(unix)]
 pub fn link_folder(link: &Path, target: &Path) -> CoreResult<()> {
     if let Some(parent) = link.parent() {
@@ -480,7 +402,7 @@ pub fn link_folder(link: &Path, target: &Path) -> CoreResult<()> {
 
 #[cfg(windows)]
 pub fn link_folder(_link: &Path, _target: &Path) -> CoreResult<()> {
-    Err(crate::error::CoreError::Other(
+    Err(CoreError::Other(
         "folders are only linked inside a Wine prefix".into(),
     ))
 }
@@ -489,8 +411,7 @@ pub fn map_drive(prefix: &Path, target: &Path) -> CoreResult<PathBuf> {
     map_drive_letter(prefix, GAMES_DRIVE, target, true)
 }
 
-/// Point any drive letter at a directory via a `dosdevices` symlink. `create` makes a
-/// missing target (right for a destination, wrong for a source that should exist).
+/// Points a drive letter at a directory. `create` makes a missing target.
 #[cfg(unix)]
 pub fn map_drive_letter(
     prefix: &Path,
@@ -498,8 +419,7 @@ pub fn map_drive_letter(
     target: &Path,
     create: bool,
 ) -> CoreResult<PathBuf> {
-    // Wine reads this from inside its own prefix, which for Proton is `pfx`, not the
-    // compat data directory we were given.
+    // Wine reads this from its own prefix, which for Proton is `pfx`.
     let dosdevices = wine_root(prefix).join("dosdevices");
     std::fs::create_dir_all(&dosdevices)?;
     if create {
@@ -510,18 +430,14 @@ pub fn map_drive_letter(
 
     // Replace any previous mapping: the games folder can move between installs.
     match std::fs::remove_file(&link) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e.into()),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
     }
-
     std::os::unix::fs::symlink(target, &link)?;
-
     Ok(link)
 }
 
-/// Refused on Windows, where a `g:` symlink means nothing and `Path::join` would read it
-/// as a drive specifier and drop the rest of the path.
+/// Refused on Windows, where `Path::join` would read `g:` as a drive.
 #[cfg(windows)]
 pub fn map_drive_letter(
     _prefix: &Path,
@@ -529,13 +445,12 @@ pub fn map_drive_letter(
     _target: &Path,
     _create: bool,
 ) -> CoreResult<PathBuf> {
-    Err(crate::error::CoreError::Other(
+    Err(CoreError::Other(
         "drive letters are only mapped inside a Wine prefix".into(),
     ))
 }
 
-/// Screen DPI from a scale factor and logical height. Wine's baseline is 96 DPI at 100%,
-/// and GTK reports only whole factors, so the height has to make up for a dense screen.
+/// Screen DPI from scale and height, as GTK reports only whole scale factors.
 pub fn dpi_for_screen(scale: f64, logical_height: Option<u32>) -> u32 {
     let from_scale = 96.0 * scale;
     // The share of the screen an installer takes at 1080p, in Windows' 25% steps.
@@ -612,8 +527,7 @@ mod tests {
 
     #[test]
     fn windows_safe_names_drop_metacharacters_without_emptying() {
-        // `(63) Artisan TD` is legal on Windows but breaks the batch scripts a repack
-        // installer runs internally. A name made only of those falls back to "Game".
+        // Legal on Windows, but breaks repack batch scripts. An empty result becomes "Game".
         for (title, expected) in [
             ("(63) Artisan TD", "63 Artisan TD"),
             ("Command & Conquer", "Command Conquer"),
@@ -701,8 +615,7 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn remapping_replaces_the_previous_target() {
-        // The games folder can move, and a stale symlink would send an installer to the
-        // wrong place.
+        // The games folder can move, and a stale link would install to the wrong place.
         let dir = scratch("remap");
         let prefix = dir.join("pfx");
 
@@ -860,8 +773,7 @@ mod tests {
 
     #[test]
     fn the_theme_commands_name_wines_own_theme() {
-        // "Blue" is the colour name inside Wine's aero.msstyles. The "NormalColor" that
-        // most Windows themes use is silently ignored, leaving the classic look.
+        // Other names, like the usual "NormalColor", are silently ignored.
         let runtime = WindowsRuntime::Wine {
             path: PathBuf::from("/usr/bin/wine"),
         };
@@ -903,8 +815,7 @@ mod tests {
 
     #[test]
     fn a_wine_or_component_change_alone_re_runs_preparation() {
-        // `wineboot` puts Wine's own Direct3D DLLs back, so a build change has to reinstall
-        // the graphics layer even when nothing else moved.
+        // `wineboot` puts Wine's own Direct3D DLLs back, so a new build reinstalls ours.
         let dir = scratch("versions");
         std::fs::create_dir_all(dir.join("drive_c")).unwrap();
         let state = PrefixState {
@@ -957,8 +868,7 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn a_proton_prefix_is_found_inside_pfx() {
-        // Proton builds the real prefix in `pfx`; Wine's layout at the top level would read as
-        // broken and put drive mappings where Wine never looks.
+        // Proton's real prefix is `pfx`; at the top level it would read as broken.
         let dir = std::env::temp_dir().join(format!("gameyfin-pfx-{}", std::process::id()));
         // Cleared first: a panicked earlier run leaves exactly the state checked here.
         let _ = std::fs::remove_dir_all(&dir);
@@ -1107,8 +1017,7 @@ mod prefix_home_tests {
 
     #[test]
     fn an_ambiguous_prefix_gives_up_rather_than_guessing() {
-        // Two real accounts and no steamuser: picking one could restore a save into the
-        // wrong profile, which is worse than declining.
+        // Two accounts and no steamuser: a guess could restore into the wrong profile.
         let dir = prefix("ambiguous");
         with_users(&dir, &["alice", "bob"]);
 

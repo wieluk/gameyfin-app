@@ -1,12 +1,10 @@
-//! Helper programs shipped beside the app as Tauri sidecars: Ludusavi everywhere, umu-run
-//! on Linux. One lookup, so every package format finds them the same way.
+//! Helpers shipped as Tauri sidecars: Ludusavi everywhere, umu-run on Linux.
 
 use std::path::PathBuf;
 
 use tauri::{AppHandle, Manager};
 
-/// Locates a bundled helper by its plain name. Bundling renames it beside the executable,
-/// while a `cargo run` build keeps the target triple, so both spellings are tried.
+/// Finds a bundled helper. A `cargo run` build keeps the target triple in its name.
 pub fn bundled(app: &AppHandle, name: &str) -> Option<PathBuf> {
     let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
 
@@ -28,8 +26,7 @@ pub fn bundled(app: &AppHandle, name: &str) -> Option<PathBuf> {
         }
     }
 
-    // The development layout, where the fetch scripts put it. A release build must never
-    // look at a path baked in on the build machine.
+    // The development layout. A release build must never use the build machine's path.
     if cfg!(debug_assertions) {
         let checkout = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("binaries")

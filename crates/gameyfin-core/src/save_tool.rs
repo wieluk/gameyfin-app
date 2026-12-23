@@ -1,12 +1,11 @@
-//! A user-installed save backup helper. The pinned copy beside the app is read-only in a
-//! Flatpak, so an update lands in the config directory and takes precedence, as Wine does.
+//! A downloaded save helper in the config folder, which wins over the bundled, read-only one.
 
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use sha2::Sha256;
 
 use crate::error::{CoreError, CoreResult};
+use crate::github;
 
 const RELEASES_API: &str = "https://api.github.com/repos/mtkennerly/ludusavi/releases";
 
@@ -49,16 +48,10 @@ pub struct SaveToolStatus {
 }
 
 impl SaveToolStatus {
-    /// Whether a newer version exists. Unknown when the feed could not be read: unreachable
-    /// is not up to date, and saying otherwise hides a pending update.
+    /// Whether a newer version exists. Unknown when unreachable, which is not up to date.
     pub fn update_available(&self) -> bool {
-        let Some(latest) = &self.latest else {
-            return false;
-        };
-        match self.in_use() {
-            Some(current) => current != latest.version,
-            None => true,
-        }
+        let latest = self.latest.as_ref();
+        latest.is_some_and(|latest| self.in_use() != Some(&latest.version))
     }
 
     /// The version actually being run: an installed copy wins over the bundled one.
@@ -82,8 +75,7 @@ fn binary_name() -> &'static str {
     }
 }
 
-/// The downloaded database of where games keep their saves. Separate from the helper's
-/// version: it changes far more often, and an unrecognised game is usually waiting for it.
+/// The database of save locations. Updated apart from the helper, since it changes more often.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -93,8 +85,7 @@ pub struct ManifestInfo {
     pub bytes: u64,
 }
 
-/// What the helper knows, read from the file rather than from a record of the last check:
-/// a failed update must not look like a fresh one.
+/// What the helper knows, read from the file so a failed update does not look fresh.
 pub fn manifest_info(ludusavi_config_dir: &Path) -> Option<ManifestInfo> {
     let metadata = std::fs::metadata(ludusavi_config_dir.join("manifest.yaml")).ok()?;
     Some(ManifestInfo {
@@ -132,62 +123,22 @@ fn asset_for(version: &str) -> CoreResult<String> {
 }
 
 pub async fn releases(http: &reqwest::Client, limit: usize) -> CoreResult<Vec<SaveToolRelease>> {
-    // GitHub answers 403 without a user agent, which reads as a permissions problem.
-    let feed: Vec<serde_json::Value> = http
-        .get(format!("{RELEASES_API}?per_page={limit}"))
-        .header(reqwest::header::USER_AGENT, "Gameyfin-App")
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
-
     let mut found = Vec::new();
-    for entry in feed {
+    for entry in github::releases(http, RELEASES_API, limit).await? {
+        let Some(asset) = entry.asset(&asset_for(&entry.tag_name)?) else {
+            continue;
+        };
         // Pre-releases are opt-in upstream and not something to offer by default.
-        if entry.get("prerelease").and_then(serde_json::Value::as_bool) == Some(true) {
-            continue;
+        if !entry.prerelease {
+            found.push(SaveToolRelease {
+                asset: asset.name.clone(),
+                url: asset.url.clone(),
+                size_bytes: asset.size,
+                sha256: asset.sha256(),
+                version: entry.tag_name.clone(),
+            });
         }
-        let Some(version) = entry
-            .get("tag_name")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string)
-        else {
-            continue;
-        };
-        let Ok(wanted) = asset_for(&version) else {
-            continue;
-        };
-        let Some(assets) = entry.get("assets").and_then(serde_json::Value::as_array) else {
-            continue;
-        };
-        let Some(asset) = assets
-            .iter()
-            .find(|a| a.get("name").and_then(serde_json::Value::as_str) == Some(wanted.as_str()))
-        else {
-            continue;
-        };
-
-        found.push(SaveToolRelease {
-            version,
-            asset: wanted,
-            url: asset
-                .get("browser_download_url")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-            size_bytes: asset
-                .get("size")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0),
-            sha256: asset
-                .get("digest")
-                .and_then(serde_json::Value::as_str)
-                .and_then(|d| d.strip_prefix("sha256:"))
-                .map(str::to_string),
-        });
     }
-
     if found.is_empty() {
         return Err(CoreError::Other(
             "no save helper build was published for this system".into(),
@@ -207,50 +158,28 @@ where
     F: FnMut(crate::download::Progress) + Send,
 {
     let root = save_tool_root(config_dir);
-    tokio::fs::create_dir_all(&root).await?;
-    let archive = root.join(&release.asset);
-
-    downloader
-        .download(&release.url, &archive, |req| req, on_progress)
+    let package = github::Package {
+        root: &root,
+        url: &release.url,
+        asset: &release.asset,
+        label: "save helper",
+        checksum: release.sha256.clone().map(github::Checksum::Sha256),
+    };
+    let unpack = |archive: &Path, into: &Path| {
+        crate::extract::extract(archive, into, |_| {})?;
+        find_binary(into)
+    };
+    let place = |_: &Path| root.join(binary_name());
+    let target = package
+        .install(downloader, on_progress, unpack, place)
         .await?;
-
-    if let Some(expected) = &release.sha256 {
-        let actual = crate::checksum::file_hex::<Sha256>(&archive).await?;
-        if !actual.eq_ignore_ascii_case(expected) {
-            // Left behind, a partial file would be resumed rather than refetched.
-            let _ = tokio::fs::remove_file(&archive).await;
-            return Err(CoreError::Other(
-                "the downloaded save helper did not match its checksum".into(),
-            ));
-        }
-    }
-
-    let staging = root.join(".unpacking");
-    let _ = tokio::fs::remove_dir_all(&staging).await;
-    tokio::fs::create_dir_all(&staging).await?;
-
-    // Decompression is CPU-bound and would otherwise stall the async runtime.
-    let archive_for_unpack = archive.clone();
-    let staging_for_unpack = staging.clone();
-    tokio::task::spawn_blocking(move || unpack(&archive_for_unpack, &staging_for_unpack))
-        .await
-        .map_err(|e| CoreError::Other(format!("unpacking the save helper panicked: {e}")))??;
-
-    let unpacked = find_binary(&staging)?;
-    let target = root.join(binary_name());
-    let _ = tokio::fs::remove_file(&target).await;
-    tokio::fs::rename(&unpacked, &target).await?;
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mut permissions = tokio::fs::metadata(&target).await?.permissions();
-        permissions.set_mode(0o755);
-        tokio::fs::set_permissions(&target, permissions).await?;
+        let runnable = std::fs::Permissions::from_mode(0o755);
+        tokio::fs::set_permissions(&target, runnable).await?;
     }
-
-    let _ = tokio::fs::remove_dir_all(&staging).await;
-    let _ = tokio::fs::remove_file(&archive).await;
 
     let record = InstalledSaveTool {
         version: release.version.clone(),
@@ -275,23 +204,7 @@ pub async fn remove(config_dir: &Path) -> CoreResult<()> {
     Ok(())
 }
 
-fn unpack(archive: &Path, into: &Path) -> CoreResult<()> {
-    let file = std::fs::File::open(archive)?;
-
-    if archive.extension().and_then(|e| e.to_str()) == Some("zip") {
-        let mut zip = zip::ZipArchive::new(file)
-            .map_err(|e| CoreError::Other(format!("the download is not a zip: {e}")))?;
-        zip.extract(into)
-            .map_err(|e| CoreError::Other(format!("could not unpack the save helper: {e}")))?;
-    } else {
-        let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(file));
-        tar.unpack(into)?;
-    }
-    Ok(())
-}
-
-/// The helper executable in the unpacked tree, searched rather than assumed: the layout is
-/// upstream's to change, and a wrong guess surfaces much later.
+/// The helper in the unpacked tree. Searched, since the layout is upstream's to change.
 fn find_binary(root: &Path) -> CoreResult<PathBuf> {
     let wanted = binary_name();
     let mut stack = vec![root.to_path_buf()];

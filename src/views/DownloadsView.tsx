@@ -1,5 +1,4 @@
 import { useMemo, useState } from "react";
-import { useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "react-router-dom";
 import { Alert } from "@/components/Alert";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
@@ -11,15 +10,16 @@ import { SpeedLimit, labelFor } from "@/components/SpeedLimit";
 import { Modal, ModalFooter, ModalHeader } from "@/components/Modal";
 import { UntrackedFolders } from "@/components/UntrackedFolders";
 import { Button, Select } from "@/components/ui";
-import { isInDownloads, isStopped, needsChooser, primaryAction } from "@/lib/actions";
+import { STAGE_FAILURE, isInDownloads, isStopped, needsChooser, primaryAction } from "@/lib/actions";
 import { backend } from "@/lib/backend";
-import { formatBytes, formatEta, formatInstallProgress, formatSpeed } from "@/lib/format";
+import { formatBytes, formatEta, formatInstallProgress, formatSpeed, percentOf, plural } from "@/lib/format";
 import { outOfSpace } from "@/lib/diskUsage";
 import { messageOf } from "@/lib/errors";
 import type { LibraryEntry } from "@/types";
 import { Empty, NoMatch } from "@/components/Empty";
-import { keys, useEntries, useAppSettings } from "@/lib/queries";
+import { keys, useAppSettings, useEntries, useInvalidate } from "@/lib/queries";
 import { useRescanOnOpen } from "@/lib/rescan";
+import { useAction } from "@/lib/useAction";
 import { usePreloaded } from "@/lib/usePreloaded";
 import { GameListHeader, GameRow, ListFilters, RowText, type Tone } from "@/components/GameList";
 
@@ -62,6 +62,9 @@ const NAMED = 6;
 export function DownloadsView() {
   const entries = useEntries();
   const settings = useAppSettings();
+  // Awaited throughout, since a dropped rejection is a click that silently does nothing.
+  const { run, error, setError } = useAction();
+  const invalidate = useInvalidate();
   const queue = (action: string, id?: number, limit?: number, anchorId?: number) => run(async () => {
     await backend.changeQueue(action, id, limit, anchorId);
     await Promise.all([settings.refetch(), entries.refetch()]);
@@ -73,21 +76,15 @@ export function DownloadsView() {
   const [clearing, setClearing] = useState<LibraryEntry[] | null>(null);
   const [removing, setRemoving] = useState(false);
   const [query, setQuery] = useState("");
-  const [error, setError] = useState<string | null>(null);
-  const queryClient = useQueryClient();
 
   useRescanOnOpen();
 
-  async function confirmDelete() {
-    const target = deleting;
+  function confirmDelete({ game }: LibraryEntry) {
     setDeleting(null);
-    if (!target) return;
-    try {
-      await backend.deleteDownload(target.game.id);
-      await queryClient.invalidateQueries({ queryKey: ["entries"] });
-    } catch (e) {
-      setError(messageOf(e));
-    }
+    void run(async () => {
+      await backend.deleteDownload(game.id);
+      await invalidate(keys.entries);
+    });
   }
 
   const rows = useMemo(
@@ -120,7 +117,7 @@ export function DownloadsView() {
         {canResume && (paused || !canPause) ? (
           <Button variant="primary" onClick={() => void queue("resume")}>Resume all</Button>
         ) : canPause && <Button onClick={() => void queue("pause")}>Pause all</Button>}
-        <FolderActions folder="downloads" needle={needle} onError={setError}
+        <FolderActions folder="downloads" needle={needle} run={run}
           items={[
             ...(canResume && !paused && canPause ? [
               { label: "Resume all", onSelect: () => void queue("resume") },
@@ -142,8 +139,8 @@ export function DownloadsView() {
         <Modal label="Transfer settings" onDismiss={() => setTransfers(false)}>
           <ModalHeader title="Transfer settings" description="Changes apply immediately. The speed limit applies to each download." />
           <div className="flex flex-col gap-4 px-5 pb-5 text-xs">
-            <DownloadProvider onError={setError} />
-            <SpeedLimit onError={setError} />
+            <DownloadProvider run={run} />
+            <SpeedLimit run={run} />
             <label className="flex items-center gap-2">Simultaneous downloads
               <Select value={settings.data?.parallelDownloads ?? 1}
                 onChange={e => void queue("limit", undefined, Number(e.target.value))}>
@@ -181,33 +178,11 @@ export function DownloadsView() {
     );
   }
 
-  // Awaited throughout: a dropped rejection leaves the click doing nothing, saying nothing
-  // and logging nothing.
-  async function run(work: () => Promise<unknown>) {
-    setError(null);
-    try {
-      await work();
-    } catch (e) {
-      setError(messageOf(e));
-    }
+  function confirmCancel({ game }: LibraryEntry) {
+    setCancelling(null);
+    void run(() => backend.cancelDownload(game.id));
   }
 
-  // The download folder specifically, even for a game installed elsewhere too.
-  const openFolder = (gameId: number) => run(() => backend.openGameFolder(gameId, "downloads"));
-  // Windows will not let this app elevate a program itself, so the retry goes back out
-  // through the shell and Windows shows its own consent dialog.
-  const runAsAdministrator = (gameId: number) =>
-    run(async () => {
-      await backend.runSetupElevated(gameId);
-      await queryClient.invalidateQueries({ queryKey: keys.entries });
-    });
-  const pauseDownload = (entry: LibraryEntry) => run(() => backend.pauseDownload(entry.game.id));
-  const resumeDownload = (entry: LibraryEntry) => run(() => backend.startDownload(entry.game.id));
-  function confirmCancel() {
-    const target = cancelling;
-    setCancelling(null);
-    if (target) void run(() => backend.cancelDownload(target.game.id));
-  }
   async function removeStopped(targets: LibraryEntry[]) {
     setClearing(null);
     setRemoving(true);
@@ -235,7 +210,6 @@ export function DownloadsView() {
     if (failures.length > 0) setError(`Could not remove ${failures.join(" ")}`);
     setRemoving(false);
   }
-  const stopInstall = (entry: LibraryEntry) => run(() => backend.stopGame(entry.game.id));
 
   return (
     <>
@@ -250,12 +224,7 @@ export function DownloadsView() {
             onInstall={(target) => void run(() => install.open(target))}
             opening={install.loading?.game.id === entry.game.id}
             onDelete={setDeleting}
-            onPause={pauseDownload}
-            onResume={resumeDownload}
             onCancel={setCancelling}
-            onStopInstall={stopInstall}
-            onOpenFolder={openFolder}
-            onElevate={runAsAdministrator}
             onRun={(work) => void run(work)}
           />
         ))}
@@ -288,14 +257,14 @@ export function DownloadsView() {
           title={`Cancel the download of ${cancelling.game.title}?`}
           body={<>What has arrived so far is deleted. Pause keeps it instead.</>}
           confirmLabel="Cancel download"
-          onConfirm={confirmCancel}
+          onConfirm={() => confirmCancel(cancelling)}
           onCancel={() => setCancelling(null)}
         />
       )}
 
       {clearing && (
         <ConfirmDialog
-          title={`Remove ${clearing.length} stopped ${clearing.length === 1 ? "download" : "downloads"}?`}
+          title={`Remove ${plural(clearing.length, "stopped download")}?`}
           body={<StoppedList entries={clearing} search={needle && query.trim()} filter={active} />}
           confirmLabel="Remove stopped"
           onConfirm={() => void removeStopped(clearing)}
@@ -313,7 +282,7 @@ export function DownloadsView() {
             </>
           }
           confirmLabel="Delete download"
-          onConfirm={() => void confirmDelete()}
+          onConfirm={() => confirmDelete(deleting)}
           onCancel={() => setDeleting(null)}
         />
       )}
@@ -358,12 +327,7 @@ function DownloadRow({
   entry,
   onInstall,
   onDelete,
-  onPause,
-  onResume,
   onCancel,
-  onStopInstall,
-  onOpenFolder,
-  onElevate,
   onRun,
   opening,
 }: {
@@ -372,38 +336,36 @@ function DownloadRow({
   opening: boolean;
   onInstall: (entry: LibraryEntry) => void;
   onDelete: (entry: LibraryEntry) => void;
-  onPause: (entry: LibraryEntry) => void;
-  onResume: (entry: LibraryEntry) => void;
   onCancel: (entry: LibraryEntry) => void;
-  onStopInstall: (entry: LibraryEntry) => void;
-  onOpenFolder: (gameId: number) => void;
-  onElevate: (gameId: number) => void;
+  /** Does something, with a failure shown in the header. */
   onRun: (work: () => Promise<unknown>) => void;
 }) {
   const { game, state } = entry;
   const action = primaryAction(state);
   const navigate = useNavigate();
-  // A plain "Retry install" would fail in exactly the same way, so when Windows asked
-  // for administrator rights that is the button offered instead.
+  const invalidate = useInvalidate();
+  // A plain "Retry install" would only fail the same way again.
   const needsElevation = state.kind === "failed" && Boolean(state.elevationRequired);
 
   const [expanded, setExpanded] = useState(false);
   const progress = state.kind === "installing" || state.kind === "preparing" ? state.progress : undefined;
   const transfer = state.kind === "downloading" || state.kind === "paused";
   const bar = transfer || state.kind === "extracting" || state.kind === "installing" || progress;
-  const percent = progressPercent(entry);
+  // Unknown while the total is, and the bar pulses.
+  const percent = state.kind === "extracting" ? state.percent
+    : percentOf(state.kind === "downloading" || state.kind === "paused" ? state : progress);
   const ready = state.kind === "downloaded" || state.kind === "extracted";
   const tone: Tone = state.kind === "failed" ? "error" : ready ? "success"
     : state.kind === "paused" ? "muted" : "active";
   const status = ready ? "Ready" : state.kind === "downloading" ? "Downloading"
-    : state.kind === "paused" ? "Paused" : statusText(entry);
+    : state.kind === "paused" ? "Paused" : statusText(state);
 
   function details() {
     switch (state.kind) {
       case "downloading":
       case "paused":
         return [
-          state.totalBytes ? statusText(entry) : formatBytes(state.receivedBytes),
+          state.totalBytes ? statusText(state) : formatBytes(state.receivedBytes),
           state.kind === "downloading" && formatSpeed(state.bytesPerSecond),
         ].filter(Boolean).join(" • ");
       case "extracting": return `${Math.round(state.percent)}%`;
@@ -414,7 +376,7 @@ function DownloadRow({
         progress?.bytesPerSecond && formatSpeed(progress.bytesPerSecond),
       ].filter(Boolean).join(" • ");
       case "failed": return state.message;
-      default: return statusText(entry);
+      default: return statusText(state);
     }
   }
 
@@ -439,12 +401,16 @@ function DownloadRow({
           )}
         </>}
         action={<>
-          {state.kind === "downloading" && <Button onClick={() => onPause(entry)}
+          {state.kind === "downloading" && <Button onClick={() => onRun(() => backend.pauseDownload(game.id))}
             title={state.resumable ? undefined : "This server cannot resume downloads, so it will start over."}>Pause</Button>}
-          {state.kind === "paused" && <Button variant="primary" onClick={() => onResume(entry)}>Resume</Button>}
-          {state.kind === "installing" && <Button variant="destructive" onClick={() => onStopInstall(entry)}>Stop</Button>}
+          {state.kind === "paused" && <Button variant="primary" onClick={() => onRun(() => backend.startDownload(game.id))}>Resume</Button>}
+          {state.kind === "installing" && <Button variant="destructive" onClick={() => onRun(() => backend.stopGame(game.id))}>Stop</Button>}
           {needsElevation ? (
-            <Button variant="primary" onClick={() => onElevate(game.id)}>Run as administrator</Button>
+            // Through the shell, so Windows shows its own consent dialog.
+            <Button variant="primary" onClick={() => onRun(async () => {
+              await backend.runSetupElevated(game.id);
+              await invalidate(keys.entries);
+            })}>Run as administrator</Button>
           ) : (ready || state.kind === "failed") && (
             <Button variant="primary" disabled={opening} onClick={() => {
               if (needsChooser(state)) onInstall(entry);
@@ -454,7 +420,7 @@ function DownloadRow({
         </>}>
         <div className="flex flex-wrap items-center gap-2 border-t border-default-200/60 p-3">
           {needsElevation && <p className="w-full text-xs">Windows will ask for permission to change the system.</p>}
-          <Button icon="folder" onClick={() => onOpenFolder(game.id)}>Open folder</Button>
+          <Button icon="folder" onClick={() => onRun(() => backend.openGameFolder(game.id, "downloads"))}>Open folder</Button>
           {state.kind === "failed" && outOfSpace(state.message) && (
             <Button icon="drive" onClick={() => navigate("/settings?tab=storage")}>Free up space</Button>
           )}
@@ -468,21 +434,7 @@ function DownloadRow({
   );
 }
 
-/** Undefined when the total is unknown, so the bar pulses. */
-function progressPercent(entry: LibraryEntry): number | undefined {
-  const { state } = entry;
-  if (state.kind === "downloading" || state.kind === "paused") {
-    return state.totalBytes > 0 ? (state.receivedBytes / state.totalBytes) * 100 : undefined;
-  }
-  if (state.kind === "extracting") return state.percent;
-  const progress = state.kind === "installing" || state.kind === "preparing" ? state.progress : undefined;
-  return progress && progress.totalBytes > 0
-    ? (progress.receivedBytes / progress.totalBytes) * 100
-    : undefined;
-}
-
-function statusText(entry: LibraryEntry): string {
-  const { state } = entry;
+function statusText(state: LibraryEntry["state"]): string {
   switch (state.kind) {
     case "downloading":
     case "paused":
@@ -492,24 +444,15 @@ function statusText(entry: LibraryEntry): string {
     case "extracting":
       return "Extracting";
     case "extracted":
-      return state.setupCandidates.length > 1
-        ? `Unpacked, ${state.setupCandidates.length} setups found`
-        : state.setupCandidates.length > 0
-          ? "Unpacked, setup found"
-          : "Unpacked";
+      return state.setupCandidates.length > 0
+        ? `Unpacked, ${state.setupCandidates.length > 1 ? `${state.setupCandidates.length} setups` : "setup"} found`
+        : "Unpacked";
     case "installing":
       return "Installing";
     case "preparing":
       return "Preparing";
     case "failed":
-      switch (state.stage) {
-        case "install":
-          return "Install failed";
-        case "extract":
-          return "Extract failed";
-        default:
-          return "Download failed";
-      }
+      return STAGE_FAILURE[state.stage];
     default:
       return "";
   }

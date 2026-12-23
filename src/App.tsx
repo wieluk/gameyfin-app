@@ -53,8 +53,7 @@ export function App() {
 
   const ready = restoreSettled && !status.isLoading;
   const offline = Boolean(status.data?.offline);
-  // Never while offline: signing in is impossible then, and the wizard's first step offers
-  // to switch servers, discarding the session and cached library.
+  // Not while offline: the wizard could switch servers and discard the session.
   const needsSetup =
     ready && !offline && !(status.data?.configured && status.data?.authenticated);
   // The wizard runs to its last step, not to the moment the session becomes valid.
@@ -139,8 +138,7 @@ function Shell({ onSignedOut }: { onSignedOut: () => void }) {
     seenInstalled.current = installedIds;
   }, [entries.data, installedIds, invalidate]);
 
-  // `game-state` is patched into the cache, since refetching that often freezes progress bars.
-  // `library-changed` is structural, so it does refetch.
+  // `game-state` patches the cache, as refetching would freeze progress bars.
   useTauriEvent<{ gameId: number; state: LibraryEntry["state"] }>("game-state", ({ gameId, state }) => {
     queryClient.setQueryData<LibraryEntry[]>(keys.entries, (current) =>
       current?.map((entry) => (entry.game.id === gameId ? { ...entry, state } : entry)),
@@ -171,8 +169,7 @@ function Shell({ onSignedOut }: { onSignedOut: () => void }) {
   );
 }
 
-/** Tailwind keys off a `dark` class on the root element. At the top, so the splash and
- * the wizard follow the setting too. */
+/** Tailwind keys off `dark` on the root element. Here, so the wizard follows it too. */
 function useTheme() {
   const theme = useAppSettings().data?.theme ?? "dark";
   useEffect(() => {
@@ -197,8 +194,7 @@ function Splash() {
   );
 }
 
-/** Shown while the server is unreachable. A banner, not a blocking screen: cached data
- * and installed games still work. */
+/** Shown while the server is unreachable. Not blocking: installed games still work. */
 function OfflineBanner({ serverUrl }: { serverUrl: string | null }) {
   return (
     <div

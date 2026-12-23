@@ -1,5 +1,4 @@
-//! Icons for game shortcuts. A Windows executable carries the game's own icon, the one
-//! Explorer shows; without a usable one the cover art stands in.
+//! Icons for shortcuts: the executable's own, else the cover art.
 
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -10,8 +9,7 @@ use image::{DynamicImage, ImageFormat};
 /// Re-exported so callers can hold an icon without depending on `image` themselves.
 pub use image::RgbaImage;
 
-/// The largest edge an icon is kept at: all an `.ico` entry can hold, and as large as a
-/// desktop draws one.
+/// The largest edge an icon is kept at, the most an `.ico` entry can hold.
 pub const SIZE: u32 = 256;
 
 /// Below this an executable's icon blurs when a menu enlarges it, and the cover reads better.
@@ -21,12 +19,10 @@ const SMALLEST_USEFUL: u32 = 48;
 const RT_ICON: u32 = 3;
 const RT_GROUP_ICON: u32 = 14;
 
-/// A resource section larger than this is not read: icons are small, and some games embed
-/// their data as resources.
+/// Larger resource sections are not read: some games embed their data there.
 const MAX_RESOURCES: u32 = 64 * 1024 * 1024;
 
-/// The first icon in a Windows executable, as Explorer shows it, at its largest size.
-/// `None` for anything else, or when every icon is too small to enlarge.
+/// A Windows executable's first icon at its largest. `None` when all are too small.
 pub fn from_executable(path: &Path) -> Option<RgbaImage> {
     let ico = icon_file(path)?;
     let image = image::load_from_memory_with_format(&ico, ImageFormat::Ico).ok()?;
@@ -36,8 +32,7 @@ pub fn from_executable(path: &Path) -> Option<RgbaImage> {
     Some(square(image))
 }
 
-/// Cover art, whole, centred on a transparent square. Cropping a portrait cover to a
-/// square would cut off its title.
+/// Cover art, whole, on a transparent square: cropping would cut off its title.
 pub fn from_artwork(bytes: &[u8]) -> Option<RgbaImage> {
     image::load_from_memory(bytes).ok().map(square)
 }
@@ -102,8 +97,7 @@ struct Resources {
 }
 
 impl Resources {
-    /// Reads only the headers and the resource section, never the whole file: game
-    /// executables run to hundreds of megabytes.
+    /// Reads only the headers and resources: executables run to hundreds of megabytes.
     fn read(path: &Path) -> Option<Self> {
         let mut file = std::fs::File::open(path).ok()?;
         let mut headers = Vec::new();
@@ -156,8 +150,7 @@ impl Resources {
         })
     }
 
-    /// A directory's entries as (name or id, target). Named entries have the high bit set
-    /// in the first field, subdirectories in the second; offsets are from the root.
+    /// A directory's (name or id, target). High bits mark names and subdirectories.
     fn entries(&self, directory: usize) -> Option<Vec<(u32, u32)>> {
         let at = self.root.checked_add(directory)?;
         let count =
@@ -204,8 +197,7 @@ fn subdirectory(target: u32) -> Option<usize> {
     (target & 0x8000_0000 != 0).then_some((target & 0x7fff_ffff) as usize)
 }
 
-/// The executable's first icon group, reassembled as an `.ico` holding only its largest
-/// image. Choosing here rather than in the decoder, which prefers colour depth over size.
+/// The first icon group as an `.ico` with only its largest image, as decoders prefer depth.
 fn icon_file(path: &Path) -> Option<Vec<u8>> {
     let resources = Resources::read(path)?;
     let groups = resources.find(0, RT_GROUP_ICON)?;
@@ -259,8 +251,7 @@ mod tests {
         bytes.into_inner()
     }
 
-    /// A PE32 whose only section is resources: one icon group holding a PNG per size, the
-    /// layout a resource compiler produces.
+    /// A PE32 with only resources: one icon group with a PNG per size.
     fn exe_with_icons(sizes: &[u32]) -> Vec<u8> {
         const SECTION_RVA: u32 = 0x1000;
         let images: Vec<Vec<u8>> = sizes

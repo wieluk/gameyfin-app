@@ -1,20 +1,17 @@
-//! Ludusavi's `config.yaml`. Redirects map the account name and install directory onto targets
-//! identical on every machine, so a backup restores under a different username.
+//! Ludusavi's `config.yaml`. Redirects make backups portable between users and folders.
 
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
+use serde_json::json;
 
 use crate::error::SaveResult;
 
-/// Synthetic redirect targets. Arbitrary but fixed, they only have to be identical
-/// across machines, and distinctive enough never to collide with a real path.
+/// Synthetic redirect targets: identical on every machine, never a real path.
 pub const HOME_TARGET: &str = "/gameyfin/home";
-/// What every synthetic target starts with. A restored path still under it was never
-/// mapped back onto a real folder.
+/// What every synthetic target starts with. A path still under it was never mapped back.
 pub const SYNTHETIC_ROOT: &str = "/gameyfin/";
-/// The Linux home of a machine running a Windows game, which is not the home that game
-/// writes its saves into. Its own target, so the two never collapse onto each other.
+/// The Linux home of a machine running a Windows game, kept apart from the prefix's home.
 pub const HOST_HOME_TARGET: &str = "/gameyfin/host-home";
 pub const INSTALL_TARGET: &str = "/gameyfin/install";
 /// Documents inside the travelling home, given its own redirect wherever it lives elsewhere.
@@ -35,8 +32,7 @@ pub enum RootStore {
     Heroic,
     Lutris,
     Gog,
-    /// A bare Wine prefix, the folder that directly contains `drive_c`. File saves only;
-    /// registry values are not captured from generic prefixes.
+    /// A bare Wine prefix, the folder with `drive_c`. Registry values are not captured.
     OtherWine,
     OtherHome,
     Other,
@@ -77,66 +73,6 @@ pub enum CustomGameIntegration {
     Extend,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct BackupSection {
-    path: String,
-    format: FormatSection,
-    retention: RetentionSection,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct FormatSection {
-    chosen: String,
-    zip: ZipSection,
-}
-
-#[derive(Debug, Clone, Serialize)]
-struct ZipSection {
-    compression: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-struct RetentionSection {
-    full: u8,
-    differential: u8,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct RestoreSection {
-    path: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct CloudSection {
-    /// Ludusavi's own rclone sync is off: the Gameyfin server is the sync target.
-    synchronize: bool,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ReleaseSection {
-    /// Off: Gameyfin manages the version, so a GitHub check on every run is wasted.
-    check: bool,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ConfigFile {
-    roots: Vec<Root>,
-    release: ReleaseSection,
-    backup: BackupSection,
-    restore: RestoreSection,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    redirects: Vec<Redirect>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    custom_games: Vec<CustomGame>,
-    cloud: CloudSection,
-}
-
 #[derive(Debug, Clone)]
 pub struct ConfigBuilder {
     staging: PathBuf,
@@ -166,14 +102,12 @@ impl ConfigBuilder {
         self
     }
 
-    /// Registers this game's prefix as a place to scan, by concrete path: Ludusavi's
-    /// `<game>` token expands to the title, and prefixes here are named by id.
+    /// Adds this game's prefix by path, as `<game>` is the title and prefixes are named by id.
     pub fn wine_prefix(self, prefix_dir: &Path) -> Self {
         self.root(RootStore::OtherWine, prefix_dir.to_string_lossy())
     }
 
-    /// Stores `source` as `target`, both ways. Ludusavi stops at the first matching redirect, so
-    /// the more specific folder goes first.
+    /// Stores `source` as `target`, both ways. The first match wins, so specific folders go first.
     pub fn portable(mut self, source: &Path, target: impl Into<String>) -> Self {
         self.portable_redirects.push(Redirect {
             kind: RedirectKind::Bidirectional,
@@ -198,8 +132,7 @@ impl ConfigBuilder {
         self.portable(home, HOME_TARGET)
     }
 
-    /// The machine's own home, for a Windows game whose portable home is the prefix's. Added after
-    /// [`Self::portable_home`], since Ludusavi stops at the first matching redirect.
+    /// The machine's own home, for a Windows game. After [`Self::portable_home`], which must win.
     pub fn portable_host_home(self, home: &Path) -> Self {
         self.portable(home, HOST_HOME_TARGET)
     }
@@ -208,36 +141,33 @@ impl ConfigBuilder {
         self.portable(install_dir, INSTALL_TARGET)
     }
 
-    /// Hand-entered path mappings, ahead of the portable ones: an explicit answer is the escape
-    /// hatch for what Ludusavi cannot work out.
+    /// Hand-entered path mappings, ahead of the portable ones so they win.
     pub fn manual_redirects(mut self, redirects: impl IntoIterator<Item = Redirect>) -> Self {
         self.manual_redirects.extend(redirects);
         self
     }
 
-    /// Adds to a game's custom entry, creating it if there is none. One entry per name,
-    /// since Ludusavi does not promise to merge two that share one.
+    /// Adds to a game's custom entry. One per name, as Ludusavi may not merge two.
     fn amend_custom_game(mut self, name: String, edit: impl FnOnce(&mut CustomGame)) -> Self {
-        let index = match self.custom_games.iter().position(|g| g.name == name) {
-            Some(index) => index,
-            None => {
+        let index = self
+            .custom_games
+            .iter()
+            .position(|g| g.name == name)
+            .unwrap_or_else(|| {
                 self.custom_games.push(CustomGame {
                     name,
                     files: Vec::new(),
                     registry: Vec::new(),
-                    // Never `override`: a game the database already covers must keep
-                    // everything it knew and simply gain what is added here.
+                    // Never `override`: a known game keeps what the database has.
                     integration: CustomGameIntegration::Extend,
                 });
                 self.custom_games.len() - 1
-            }
-        };
+            });
         edit(&mut self.custom_games[index]);
         self
     }
 
-    /// Hand-named save folders, the escape hatch for a game the database does not list:
-    /// naming one makes the game findable and says what to copy.
+    /// Hand-named save folders, which also make an unlisted game findable.
     pub fn custom_save_paths(
         self,
         game_name: impl Into<String>,
@@ -250,43 +180,31 @@ impl ConfigBuilder {
         self.amend_custom_game(game_name.into(), |game| game.files.extend(paths))
     }
 
-    /// The redirects that reach the config file, in priority order. The portable ones are never
-    /// dropped: without them a backup records this machine's own paths, which nowhere else has.
-    fn effective_redirects(&self) -> Vec<Redirect> {
-        let mut redirects = self.manual_redirects.clone();
-        redirects.extend(self.portable_redirects.clone());
-        redirects
-    }
-
-    fn build(&self) -> ConfigFile {
-        let staging = self.staging.to_string_lossy().into_owned();
-        ConfigFile {
-            roots: self.roots.clone(),
-            release: ReleaseSection { check: false },
-            backup: BackupSection {
-                path: staging.clone(),
-                format: FormatSection {
-                    chosen: "zip".into(),
-                    zip: ZipSection {
-                        compression: "zstd".into(),
-                    },
-                },
-                // The server keeps version history, so only the newest backup is held
-                // locally, anything more would inflate every upload.
-                retention: RetentionSection {
-                    full: 1,
-                    differential: 0,
-                },
-            },
-            restore: RestoreSection { path: staging },
-            redirects: self.effective_redirects(),
-            custom_games: self.custom_games.clone(),
-            cloud: CloudSection { synchronize: false },
-        }
-    }
-
     pub fn to_yaml(&self) -> SaveResult<String> {
-        Ok(serde_yaml_ng::to_string(&self.build())?)
+        let staging = self.staging.to_string_lossy();
+        let mut config = json!({
+            "roots": self.roots,
+            // Gameyfin manages the version, so a GitHub check on every run is wasted.
+            "release": { "check": false },
+            "backup": {
+                "path": staging,
+                "format": { "chosen": "zip", "zip": { "compression": "zstd" } },
+                // The server keeps version history; anything more would inflate every upload.
+                "retention": { "full": 1, "differential": 0 },
+            },
+            "restore": { "path": staging },
+            // Ludusavi's own rclone sync is off: the Gameyfin server is the sync target.
+            "cloud": { "synchronize": false },
+        });
+        // In priority order. Without the portable ones a backup records this machine's paths.
+        let redirects = [&self.manual_redirects[..], &self.portable_redirects].concat();
+        if !redirects.is_empty() {
+            config["redirects"] = json!(redirects);
+        }
+        if !self.custom_games.is_empty() {
+            config["customGames"] = json!(self.custom_games);
+        }
+        Ok(serde_yaml_ng::to_string(&config)?)
     }
 
     pub async fn write(&self, config_dir: &Path) -> SaveResult<PathBuf> {
@@ -384,8 +302,7 @@ mod tests {
 
     #[test]
     fn the_prefix_home_outranks_the_machines_own() {
-        // The prefix's home travels; the Linux home gets its own target, or a save could restore
-        // into whichever of the two Ludusavi matched first.
+        // The Linux home gets its own target, or a restore could pick the wrong one.
         let yaml = ConfigBuilder::new("/stage")
             .portable_home(Path::new(
                 "/games/Gameyfin/Prefixes/7/pfx/drive_c/users/steamuser",

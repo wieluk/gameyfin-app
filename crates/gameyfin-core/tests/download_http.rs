@@ -1,5 +1,4 @@
-//! Downloader tests over a real socket, including a server that ignores `Range` and replies
-//! `200` with the whole file, as Gameyfin 2.4 does.
+//! Downloader tests over a real socket, with servers that ignore `Range` like 2.4.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -16,8 +15,7 @@ fn scratch(name: &str) -> PathBuf {
 }
 
 fn body(len: usize) -> Vec<u8> {
-    // Position-dependent bytes, so a mis-spliced file is detectable rather than
-    // accidentally matching.
+    // Position-dependent bytes, so a mis-spliced file shows.
     (0..len).map(|i| (i % 251) as u8).collect()
 }
 
@@ -145,9 +143,36 @@ async fn resumes_from_a_checkpoint_when_the_server_honours_range() {
 }
 
 #[tokio::test]
+async fn a_stop_right_after_the_last_byte_still_finishes() {
+    let payload = body(4096);
+    let mut server = mockito::Server::new_async().await;
+    server
+        .mock("GET", "/game")
+        .match_header("range", "bytes=4096-")
+        .with_status(416)
+        .create_async()
+        .await;
+
+    let dest = scratch("complete");
+    std::fs::write(&dest, &payload).unwrap();
+    let mut cp = Checkpoint::new(Some(4096), Some("\"v1\"".into()), None);
+    cp.received_bytes = 4096;
+    cp.save(&dest).await.unwrap();
+
+    let downloader = Downloader::new(gameyfin_api::http_client().build().unwrap());
+    let outcome = downloader
+        .download(&format!("{}/game", server.url()), &dest, |r| r, |_| {})
+        .await
+        .unwrap();
+
+    assert_eq!(outcome.bytes, 4096);
+    assert_eq!(std::fs::read(&dest).unwrap(), payload);
+    assert!(Checkpoint::load(&dest).await.is_none());
+}
+
+#[tokio::test]
 async fn restarts_cleanly_when_the_server_ignores_range() {
-    // A server without Range support, or an If-Range that no longer matches, answers 200 with
-    // the entire body. Appending that to the partial file would corrupt it.
+    // A 200 is the entire body, which would corrupt the partial file if appended.
     let payload = body(4096);
     let already_have = 1024usize;
 
@@ -213,9 +238,7 @@ async fn a_206_for_the_wrong_offset_is_not_trusted() {
 
 #[tokio::test]
 async fn bytes_saved_without_an_etag_are_fetched_again_not_continued() {
-    // The partial file came from a server that offered no resume, such as a folder before the
-    // Direct Download plugin could resume folders. The server now honours Range, but its zip is
-    // laid out differently, so continuing would splice two different files.
+    // The server now honours Range, but its zip changed, so continuing would splice two files.
     let payload = body(4096);
     let mut server = mockito::Server::new_async().await;
     let ranged = server
@@ -256,8 +279,7 @@ async fn bytes_saved_without_an_etag_are_fetched_again_not_continued() {
 
 #[tokio::test]
 async fn a_truncated_transfer_keeps_the_checkpoint_for_a_later_resume() {
-    // Raw HTTP, since a mock will not send fewer bytes than it advertises: declare 8192, send
-    // 4096, close.
+    // Raw HTTP: a mock will not send fewer bytes than it advertises.
     let payload = body(4096);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -353,8 +375,7 @@ async fn authorization_closure_is_applied() {
     mock.assert_async().await;
 }
 
-/// A zip as Gameyfin builds one for a folder game: deflated, each entry followed by a data
-/// descriptor, and no length for the whole.
+/// A folder game's zip as Gameyfin builds it: data descriptors and no total length.
 fn zip_on_the_fly(entries: &[(&str, &[u8])]) -> Vec<u8> {
     fn put16(out: &mut Vec<u8>, value: u16) {
         out.extend_from_slice(&value.to_le_bytes());

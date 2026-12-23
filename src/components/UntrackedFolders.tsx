@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import type { UntrackedFolder } from "@/bindings/UntrackedFolder";
 import { Alert } from "@/components/Alert";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
@@ -7,27 +7,27 @@ import { Modal, ModalFooter, ModalHeader } from "@/components/Modal";
 import { Button, TextInput } from "@/components/ui";
 import { isInDownloads, isInstalled } from "@/lib/actions";
 import { backend } from "@/lib/backend";
-import { messageOf } from "@/lib/errors";
-import { formatBytes } from "@/lib/format";
-import { keys, useEntries } from "@/lib/queries";
+import { formatBytes, plural } from "@/lib/format";
+import { keys, useEntries, useInvalidate } from "@/lib/queries";
+import { useAction } from "@/lib/useAction";
 import type { LibraryEntry, LibraryFolder } from "@/types";
 
 /** Where the list sits, so the header can jump to it. */
 const listId = (folder: LibraryFolder) => `untracked-${folder}`;
 
-const listed = (folder: LibraryFolder, needle: string) => (f: UntrackedFolder) =>
-  f.folder === folder && f.name.toLowerCase().includes(needle);
-
-/**
- * The count of unlinked folders in the header. The list itself is at the bottom of the view,
- * below every game, where it is easy never to notice.
- */
-export function UntrackedJump({ folder, needle }: { folder: LibraryFolder; needle: string }) {
+function useUntracked(folder: LibraryFolder, needle: string): UntrackedFolder[] {
   const untracked = useQuery({
     queryKey: keys.untracked,
     queryFn: () => backend.listUntrackedFolders(),
   });
-  const count = (untracked.data ?? []).filter(listed(folder, needle)).length;
+  return (untracked.data ?? []).filter(
+    (row) => row.folder === folder && row.name.toLowerCase().includes(needle),
+  );
+}
+
+/** The count of unlinked folders in the header, since the list is below every game. */
+export function UntrackedJump({ folder, needle }: { folder: LibraryFolder; needle: string }) {
+  const count = useUntracked(folder, needle).length;
   if (count === 0) return null;
 
   function jump() {
@@ -41,7 +41,7 @@ export function UntrackedJump({ folder, needle }: { folder: LibraryFolder; needl
     <Button
       icon="folder"
       className="border-warning/40 text-warning-600"
-      aria-label={`${count} ${count === 1 ? "folder" : "folders"} not linked`}
+      aria-label={`${plural(count, "folder")} not linked`}
       title="Show unlinked folders"
       onClick={jump}
     >
@@ -52,32 +52,14 @@ export function UntrackedJump({ folder, needle }: { folder: LibraryFolder; needl
 
 /** Folders in Installations or Downloads that no game claims, at the bottom of that view. */
 export function UntrackedFolders({ folder, needle = "" }: { folder: LibraryFolder; needle?: string }) {
-  const queryClient = useQueryClient();
-  const untracked = useQuery({
-    queryKey: keys.untracked,
-    queryFn: () => backend.listUntrackedFolders(),
-  });
+  const invalidate = useInvalidate();
+  const { run, error } = useAction();
+  const rows = useUntracked(folder, needle);
   const [assigning, setAssigning] = useState<UntrackedFolder | null>(null);
   const [deleting, setDeleting] = useState<UntrackedFolder | null>(null);
-  const [error, setError] = useState<string | null>(null);
-
-  const rows = (untracked.data ?? []).filter(listed(folder, needle));
   if (rows.length === 0) return null;
 
-  async function run(work: () => Promise<unknown>) {
-    setError(null);
-    try {
-      await work();
-    } catch (e) {
-      setError(messageOf(e));
-    }
-  }
-
-  const refresh = () =>
-    Promise.all([
-      queryClient.invalidateQueries({ queryKey: keys.untracked }),
-      queryClient.invalidateQueries({ queryKey: keys.entries }),
-    ]);
+  const refresh = () => invalidate(keys.untracked, keys.entries);
 
   return (
     <section id={listId(folder)} className="mt-6 scroll-mt-4">
@@ -180,23 +162,15 @@ export function AssignDialog({
 }) {
   const entries = useEntries();
   const [query, setQuery] = useState(() => folder.name.replace(/^\(\d+\)\s*/, ""));
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const { run, busy, error } = useAction();
   const games = candidates(entries.data ?? [], folder, query);
 
-  async function assign(gameId: number) {
-    setBusy(true);
-    setError(null);
-    try {
+  const assign = (gameId: number) =>
+    run(async () => {
       await backend.assignUntrackedFolder(folder.path, gameId);
       onAssigned();
       onClose();
-    } catch (e) {
-      setError(messageOf(e));
-    } finally {
-      setBusy(false);
-    }
-  }
+    });
 
   return (
     <Modal label={`Assign ${folder.name} to a game`} onDismiss={onClose}>

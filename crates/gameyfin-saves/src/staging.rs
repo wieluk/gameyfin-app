@@ -1,5 +1,4 @@
-//! The backup folder Ludusavi reads and writes. It finds a game there by the name in its
-//! `mapping.yaml`, so a save filed under another PC's title has to be relabelled to be found.
+//! The backup folder Ludusavi uses. It finds a game by the name in `mapping.yaml`.
 
 use std::path::{Path, PathBuf};
 
@@ -13,8 +12,7 @@ struct Staged {
     name: String,
 }
 
-/// Leaves one backup in `staging`, named `title`: the one filed under `made_under`, else under
-/// `title`, else the only one. False when there is none to pick.
+/// Leaves one backup named `title`: from `made_under`, else `title`, else the only one.
 pub fn retitle(staging: &Path, title: &str, made_under: Option<&str>) -> SaveResult<bool> {
     let mut staged = list(staging)?;
     let position = |wanted: &str| staged.iter().position(|game| game.name == wanted);

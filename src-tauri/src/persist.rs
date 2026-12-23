@@ -1,5 +1,4 @@
-//! JSON files the app owns: written atomically so a crash or a racing writer never leaves
-//! half a file, which the loaders would otherwise read as "start from scratch".
+//! JSON files the app owns, written atomically: half a file would read as none.
 
 use std::path::Path;
 

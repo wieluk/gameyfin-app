@@ -1,12 +1,13 @@
 import { Children, useState } from "react";
-import { useQueryClient } from "@tanstack/react-query";
 import { SetupOptions } from "./GameOptions";
 import { LaunchAtEndHint, SetupPicker } from "./SetupList";
 import { backend } from "@/lib/backend";
 import { useFlash } from "@/lib/useFlash";
-import { messageOf } from "@/lib/errors";
-import { useAppSettings } from "@/lib/queries";
-import { arranged, coversEverything, defaultSelection, runOrder, toggled } from "@/lib/setups";
+import { plural } from "@/lib/format";
+import { keys, useAppSettings, useInvalidate } from "@/lib/queries";
+import { coversEverything } from "@/lib/setups";
+import { useAction } from "@/lib/useAction";
+import { useSetupSelection } from "@/lib/useSetupSelection";
 import type { InstallPlan } from "@/bindings/InstallPlan";
 import type { LibraryEntry } from "@/types";
 import { Alert } from "@/components/Alert";
@@ -15,11 +16,7 @@ import { Button, IconButton, Switch, SwitchField } from "@/components/ui";
 import { Modal } from "./Modal";
 import { PANEL_BODY } from "@/lib/ui";
 
-/**
- * Choosing how to install a download. For a setup program the suggested path goes to the
- * clipboard, because the wizard, not the app, picks the destination. The plan is loaded before
- * it opens, so it appears complete.
- */
+/** Choosing how to install a download. A wizard picks its own destination, so the path is copied for it. */
 export function InstallDialog({
   entry,
   plan,
@@ -29,10 +26,9 @@ export function InstallDialog({
   plan: InstallPlan;
   onClose: () => void;
 }) {
-
   const gameId = entry.game.id;
-  const queryClient = useQueryClient();
-  const [error, setError] = useState<string | null>(null);
+  const invalidate = useInvalidate();
+  const { run, error } = useAction();
   // The option being started, so a second click is refused meanwhile.
   const [starting, setStarting] = useState<string | null>(null);
   const [copied, flashCopied] = useFlash(1500);
@@ -44,102 +40,64 @@ export function InstallDialog({
   const deleteArchive = deleteArchiveChoice ?? settings.data?.deleteArchiveAfterExtract ?? true;
   const [deleteDownloadChoice, setDeleteDownload] = useState<boolean | null>(null);
 
-  // Null until rearranged, so the plan's order stands.
-  const [order, setOrder] = useState<string[] | null>(null);
-  const setups = arranged(plan.setups, order);
-  const recognised = setups.filter((s) => s.matched);
+  const selection = useSetupSelection(plan.setups);
+  const { setups, selected, silent } = selection;
   // Every program in the download is listed, so only a recognised one makes this a setup install.
-  const hasSetups = recognised.length > 0;
-  // Null until touched, so the plan's recommendation applies once it loads.
-  const [pickedSetups, setPickedSetups] = useState<string[] | null>(null);
-  const selected = pickedSetups ?? defaultSelection(setups);
-  // Off until asked for: a wizard shows what it installs and where.
-  const [silent, setSilent] = useState(false);
+  const hasSetups = selection.recognised > 0;
   // Setups left unticked, such as DLC for later, keep the download.
   const deleteDownload =
     deleteDownloadChoice ??
     ((settings.data?.deleteDownloadAfterInstall ?? false) && coversEverything(setups, selected));
 
-  async function start(method: string, interactive: boolean) {
-    // Starting takes a moment while a prefix is prepared, so a second click is ignored.
+  // The wizard gets the mapped drive letter, not a Linux path it cannot navigate to.
+  const installPath = plan.windowsInstallPath ?? plan.defaultInstallDir;
+  const copyPath = () => backend.copyToClipboard(installPath);
+
+  /** Starts an install and closes once it is under way, unless `work` says the user backed out. */
+  async function start(method: string, work: () => Promise<unknown>) {
+    // Preparing a prefix takes a moment, so a second click is ignored meanwhile.
     if (starting) return;
     setStarting(method);
-    setError(null);
-    try {
-      if (interactive) {
-        // The wizard gets the mapped drive letter, not a Linux path it cannot navigate to.
-        await backend.copyToClipboard(
-          plan.windowsInstallPath ?? plan.defaultInstallDir,
-        );
-      }
-      await backend.install(gameId, method, deleteArchive, deleteDownload);
-      await queryClient.invalidateQueries({ queryKey: ["entries"] });
+    await run(async () => {
+      if ((await work()) === false) return;
+      await invalidate(keys.entries);
       onClose();
-    } catch (e) {
-      setError(messageOf(e));
-    } finally {
-      setStarting(null);
-    }
+    });
+    setStarting(null);
   }
 
-  const toggle = (path: string, on: boolean) =>
-    setPickedSetups(toggled(setups, selected, path, on));
+  const installWith = ({ key, interactive }: InstallPlan["options"][number]) =>
+    start(key, async () => {
+      if (interactive) await copyPath();
+      await backend.install(gameId, key, deleteArchive, deleteDownload);
+    });
 
-  async function installSetups() {
-    if (starting || selected.length === 0) return;
-    setStarting("setups");
-    setError(null);
-    try {
-      if (!silent) {
-        await backend.copyToClipboard(
-          plan.windowsInstallPath ?? plan.defaultInstallDir,
-        );
-      }
-      await backend.installSetups(gameId, runOrder(setups, selected), silent, deleteDownload);
-      await queryClient.invalidateQueries({ queryKey: ["entries"] });
-      onClose();
-    } catch (e) {
-      setError(messageOf(e));
-    } finally {
-      setStarting(null);
-    }
-  }
+  const installSetups = () =>
+    start("setups", async () => {
+      if (!silent) await copyPath();
+      await backend.installSetups(gameId, selection.paths, silent, deleteDownload);
+    });
 
   // Detection can miss an oddly named installer, so the user can point at one directly.
-  async function chooseSetup() {
-    if (starting) return;
-    setError(null);
-    try {
+  const chooseSetup = () =>
+    start("choose", async () => {
       const chosen = await backend.pickFile(plan.browseDir ?? plan.defaultInstallDir);
-      if (!chosen) return;
+      if (!chosen) return false;
       await backend.runSetupPath(gameId, chosen, deleteDownload);
-      await queryClient.invalidateQueries({ queryKey: ["entries"] });
-      onClose();
-    } catch (e) {
-      setError(messageOf(e));
-    }
-  }
+    });
 
-  async function locate() {
-    setError(null);
-    try {
+  const locate = () =>
+    start("locate", async () => {
       const chosen = await backend.pickFolder(plan.defaultInstallDir);
-      if (!chosen) return;
+      if (!chosen) return false;
       await backend.locateInstall(gameId, chosen);
-      await queryClient.invalidateQueries({ queryKey: ["entries"] });
-      onClose();
-    } catch (e) {
-      setError(messageOf(e));
-    }
-  }
+    });
 
-  /** Flags for a setup wizard and the path to paste into it, for the card that starts one. */
   // Called, not rendered as a component: one defined in here would remount on every render.
   function wizardSettings() {
     return (
       <>
-        {/* Here rather than in the installed game's options: a silent-install flag only
-            does anything if it is set before the wizard runs. */}
+        {/* Here too, since a silent-install flag only counts before the wizard runs. */}
         <SetupOptions
           gameId={gameId}
           hint="Passed to the setup program, and kept for this game. A silent-install flag is what lets it install without asking anything."
@@ -151,13 +109,10 @@ export function InstallDialog({
             <p className="mb-1 text-xs text-foreground/55">Type this into the installer</p>
             <div className="flex items-start gap-2">
               <code className="min-w-0 flex-1 truncate rounded-lg border border-default-200 bg-content2 px-3 py-1.5 font-mono text-xs text-foreground/80">
-                {plan.windowsInstallPath ?? plan.defaultInstallDir}
+                {installPath}
               </code>
               <Button
-                onClick={async () => {
-                  await backend.copyToClipboard(plan.windowsInstallPath ?? plan.defaultInstallDir);
-                  flashCopied();
-                }}
+                onClick={() => void run(async () => { await copyPath(); flashCopied(); })}
               >
                 {copied ? "Copied" : "Copy"}
               </Button>
@@ -169,8 +124,8 @@ export function InstallDialog({
   }
 
   const summary =
-    recognised.length > 0
-      ? `Unpacked, with ${recognised.length} setup program${recognised.length === 1 ? "" : "s"}.`
+    hasSetups
+      ? `Unpacked, with ${plural(selection.recognised, "setup program")}.`
       : entry.state.kind === "extracted"
         ? "Unpacked, with no setup program."
         : `This download is a ${plan.payload}.`;
@@ -202,8 +157,7 @@ export function InstallDialog({
           </Alert>
         )}
 
-        {/* One card per way of installing, each with its own button, so what belongs to which
-            choice is never in doubt. The first is the one to pick when unsure. */}
+        {/* One card per way of installing. The first is the one to pick when unsure. */}
         <div className="flex flex-col">
           {hasSetups && (
             <MethodCard
@@ -211,24 +165,18 @@ export function InstallDialog({
               description="The game's own installers, in the order they run. Drag to change it."
               recommended={plan.options.length > 0}
               primary
-              action={selected.length > 1 ? `Install ${selected.length} setups` : "Install"}
+              action={selection.installLabel}
               actionIcon="installed"
               busy={starting === "setups"}
               disabled={selected.length === 0 || starting !== null}
               onAction={() => void installSetups()}
             >
-              <SetupPicker
-                setups={setups}
-                selected={selected}
-                onToggle={toggle}
-                onOrder={setOrder}
-                disabled={starting !== null}
-              />
+              <SetupPicker {...selection.picker} disabled={starting !== null} />
               <Switch
                 label="Install silently"
                 checked={silent}
-                onChange={setSilent}
-                disabled={!setups.some((s) => s.silent) || starting !== null}
+                onChange={selection.setSilent}
+                disabled={!selection.canBeSilent || starting !== null}
               />
               {wizardSettings()}
             </MethodCard>
@@ -245,7 +193,7 @@ export function InstallDialog({
                 action={ACTION_LABELS[option.key] ?? "Start"}
                 busy={starting === option.key}
                 disabled={Boolean(option.blockedBy) || starting !== null}
-                onAction={() => void start(option.key, option.interactive)}
+                onAction={() => void installWith(option)}
               >
                 {option.blockedBy && (
                   <p className="rounded-lg bg-warning/10 px-2 py-1 text-[0.6875rem] text-warning-600">
@@ -287,30 +235,12 @@ export function InstallDialog({
             Do it manually
           </p>
           <div className="grid gap-2 sm:grid-cols-2">
-            <button
-              type="button"
-              onClick={chooseSetup}
-              className="rounded-xl border border-default-200 p-3 text-left transition-colors hover:border-primary/50 hover:bg-primary/5"
-            >
-              <span className="text-sm font-medium text-foreground">
-                Choose a setup program
-              </span>
-              <p className="mt-1 text-xs leading-relaxed text-foreground/55">
-                For when the right installer was not found.
-              </p>
-            </button>
-            <button
-              type="button"
-              onClick={locate}
-              className="rounded-xl border border-default-200 p-3 text-left transition-colors hover:border-primary/50 hover:bg-primary/5"
-            >
-              <span className="text-sm font-medium text-foreground">
-                Installed it yourself
-              </span>
-              <p className="mt-1 text-xs leading-relaxed text-foreground/55">
-                Show the app where the game lives.
-              </p>
-            </button>
+            <ManualOption title="Choose a setup program" onClick={() => void chooseSetup()}>
+              For when the right installer was not found.
+            </ManualOption>
+            <ManualOption title="Installed it yourself" onClick={() => void locate()}>
+              Show the app where the game lives.
+            </ManualOption>
           </div>
         </div>
 
@@ -396,6 +326,19 @@ function MethodCard({
         <div className="mt-3 flex flex-col gap-3">{children}</div>
       )}
     </section>
+  );
+}
+
+function ManualOption({ title, onClick, children }: { title: string; onClick: () => void; children: string }) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className="rounded-xl border border-default-200 p-3 text-left transition-colors hover:border-primary/50 hover:bg-primary/5"
+    >
+      <span className="text-sm font-medium text-foreground">{title}</span>
+      <p className="mt-1 text-xs leading-relaxed text-foreground/55">{children}</p>
+    </button>
   );
 }
 

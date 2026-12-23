@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use gameyfin_core::{PrefixState, WindowsRuntime};
+use gameyfin_core::{CoreError, PrefixState, WindowsRuntime};
 use tauri::{AppHandle, Manager, State};
 
 use super::notify;
@@ -28,11 +28,7 @@ pub async fn launch_game_elevated(
     state: State<'_, AppState>,
     game_id: i64,
 ) -> CommandResult<()> {
-    if !cfg!(windows) {
-        return Err(CommandError::msg(
-            "Running as administrator only applies on Windows.",
-        ));
-    }
+    super::ensure_can_elevate()?;
     start(&app, &state, game_id, true).await
 }
 
@@ -78,24 +74,18 @@ async fn launch(
         .clone()
         .filter(|d| d.exists())
         .ok_or_else(|| CommandError::msg("This game is not installed."))?;
-    // The two cases read the same to the code and not at all the same to the user: one
-    // has never been asked, the other picked a file that has since gone.
-    let executable = match record.executable.as_deref() {
-        Some(chosen) => super::contained(&install_dir, chosen)
-            .ok()
-            .filter(|p| p.is_file())
-            .ok_or_else(|| {
-                CommandError::msg(format!(
-                    "{chosen} is no longer in this game's folder. \
-                     Choose another file under Installed."
-                ))
-            })?,
-        None => {
-            return Err(CommandError::msg(
-                "No launch executable has been chosen yet. Choose one under Installed.",
+    let chosen = record.executable.as_deref().ok_or_else(|| {
+        CommandError::msg("No launch executable has been chosen yet. Choose one under Installed.")
+    })?;
+    let executable = super::contained(&install_dir, chosen)
+        .ok()
+        .filter(|p| p.is_file())
+        .ok_or_else(|| {
+            CommandError::msg(format!(
+                "{chosen} is no longer in this game's folder. \
+                 Choose another file under Installed."
             ))
-        }
-    };
+        })?;
     super::ensure_windows_program(&executable, "install")?;
 
     let mut launched_with = None;
@@ -184,7 +174,7 @@ async fn launch(
                 Ok(supervisor) => supervisor,
                 Err(e) => {
                     state.processes.finish(game_id);
-                    if matches!(e, gameyfin_core::CoreError::ElevationRequired { .. }) {
+                    if matches!(e, CoreError::ElevationRequired { .. }) {
                         offer_elevation(&library, game_id).await;
                     }
                     library.fail(game_id, Stage::Launch, e.to_string());
@@ -261,8 +251,7 @@ async fn launch(
     Ok(())
 }
 
-/// Adds playtime to the record as it passes, so a crash or a logout costs a minute rather
-/// than the session. Returns the minutes already added.
+/// Records playtime as it passes, so a crash costs a minute. Returns the minutes added.
 async fn counting_playtime<T>(
     library: &crate::library_state::LibraryState,
     game_id: i64,
@@ -293,8 +282,7 @@ async fn counting_playtime<T>(
 
 const COUNT_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Installers often tick "Run as administrator" on a game that does not need it, and Windows
-/// then refuses to start it from here. Returns whether it started without those rights.
+/// Unticks a needless "Run as administrator". Returns whether the game then started.
 async fn spawn_without_elevation(
     library: &crate::library_state::LibraryState,
     game_id: i64,
@@ -304,10 +292,7 @@ async fn spawn_without_elevation(
     use gameyfin_core::compat_flags;
 
     let refused = |spawned: &gameyfin_core::CoreResult<_>| {
-        matches!(
-            spawned,
-            Err(gameyfin_core::CoreError::ElevationRequired { .. })
-        )
+        matches!(spawned, Err(CoreError::ElevationRequired { .. }))
     };
     let spawned = gameyfin_core::Supervisor::spawn(command);
     if !refused(&spawned) {
@@ -379,8 +364,7 @@ pub async fn stop_game(
     Ok(())
 }
 
-/// Explains a short run. The supervisor waits out a launcher's hand-off, so even a clean
-/// exit this early means the game is gone. Only a stop the user asked for stays quiet.
+/// Explains a short run, unless the user stopped it. Even a clean exit this early is one.
 fn failed_to_start(session: &gameyfin_core::Session, verbs: &[&str]) -> Option<String> {
     let code = match session.end {
         gameyfin_core::SessionEnd::Exited { code } => code,
@@ -421,7 +405,6 @@ fn failed_to_start(session: &gameyfin_core::Session, verbs: &[&str]) -> Option<S
     })
 }
 
-/// Settings that follow the game into its Windows runtime: library mounts and the umu id.
 /// The game's own switches and variables, for its setup programs as well as the game itself.
 pub fn apply_game_options(
     record: &crate::library_state::GameRecord,
@@ -449,6 +432,7 @@ pub fn apply_game_options(
     }
 }
 
+/// Settings that follow the game into its Windows runtime: library mounts and the umu id.
 pub async fn apply_game_runtime(
     state: &AppState,
     game_id: i64,
@@ -471,8 +455,7 @@ pub async fn apply_game_runtime(
     }
 }
 
-/// Finds a Windows runtime and readies the game's prefix, reporting it as `Preparing`
-/// because a first run downloads hundreds of megabytes.
+/// Finds a runtime and readies the prefix, as `Preparing`: a first run downloads a lot.
 pub async fn ready_windows_prefix(
     app: &AppHandle,
     game_id: i64,
@@ -570,9 +553,7 @@ pub async fn ready_windows_prefix(
 
     if !gameyfin_core::prefix::is_prepared(&prefix, &wanted) {
         let mounts = crate::proton::container_mounts(&state, &runtime);
-        prepare_prefix(&runtime, &prefix, &wanted, &components, mounts)
-            .await
-            .map_err(CommandError::Message)?;
+        prepare_prefix(&runtime, &prefix, &wanted, &components, mounts).await?;
     }
     Ok((runtime, prefix, wanted))
 }
@@ -634,7 +615,7 @@ async fn prepare_prefix(
         }
     }
     // wineboot can report success and still leave no drive_c.
-    if !prefix::wine_root(prefix).join("drive_c").is_dir() {
+    if !prefix::drive_c(prefix).is_dir() {
         return Err(format!(
             "The compatibility prefix at {} was not set up correctly: drive_c is missing. Deleting that folder and trying again usually fixes it.",
             prefix.display()
@@ -659,9 +640,7 @@ async fn prepare_prefix(
         // Not fatal: WineD3D still runs, and recording nothing makes the next launch retry.
         Err(e) => tracing::warn!(?prefix, error = %e, "could not install the Direct3D components"),
     }
-    if let Err(e) = prefix::mark_prepared(prefix, &installed) {
-        tracing::debug!(?prefix, error = %e, "could not record prefix preparation");
-    }
+    mark_prepared(prefix, &installed);
     Ok(())
 }
 
@@ -688,7 +667,7 @@ async fn prepare_umu_prefix(
     };
     let _ = tokio::fs::remove_file(&file).await;
 
-    if !prefix::wine_root(prefix).join("drive_c").is_dir() {
+    if !prefix::drive_c(prefix).is_dir() {
         return Err(match gameyfin_core::diagnose::explain(&output) {
             Some(advice) => advice.to_string(),
             None => format!(
@@ -697,10 +676,14 @@ async fn prepare_umu_prefix(
             ),
         });
     }
-    if let Err(e) = prefix::mark_prepared(prefix, wanted) {
+    mark_prepared(prefix, wanted);
+    Ok(())
+}
+
+fn mark_prepared(prefix: &Path, state: &PrefixState) {
+    if let Err(e) = gameyfin_core::prefix::mark_prepared(prefix, state) {
         tracing::debug!(?prefix, error = %e, "could not record prefix preparation");
     }
-    Ok(())
 }
 
 /// From the monitor the window is on, where an installer will open. No monitor, no guess.

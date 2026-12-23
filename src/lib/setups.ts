@@ -56,9 +56,7 @@ export function toggled(
 
 /** Whether nothing worth installing later is left out, so the download can go. */
 export function coversEverything(setups: SetupProgram[], selected: string[]): boolean {
-  return setups
-    .filter((s) => !s.installed && !s.superseded && s.role !== "other")
-    .every((s) => selected.includes(s.path));
+  return remaining(setups).every((s) => selected.includes(s.path));
 }
 
 /** Setups still worth running for an installed game. */

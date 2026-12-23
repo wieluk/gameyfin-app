@@ -4,7 +4,7 @@ import { useQuery } from "@tanstack/react-query";
 import { Button, FormField, Radio, Select, SwitchField, TextField, TextInput } from "@/components/ui";
 import { backend } from "@/lib/backend";
 import { isWindows } from "@/lib/platform";
-import { formatBytes, formatRelative } from "@/lib/format";
+import { formatBytes, formatRelative, plural } from "@/lib/format";
 import { keys, useAppSettings, useInvalidate, useSaveToolStatus } from "@/lib/queries";
 import { useAction } from "@/lib/useAction";
 import { useTauriEvent } from "@/lib/useTauriEvent";
@@ -34,8 +34,6 @@ export function SavesSection() {
   const active: SaveBackend = data?.saveBackend ?? "server";
   const enabled = data?.saveSyncEnabled ?? true;
 
-  // A patch, never the whole set: two controls changed in quick succession would write
-  // each other's stale value back.
   function update(patch: Parameters<typeof save>[0]) {
     setResult(null);
     return save(patch);
@@ -143,8 +141,6 @@ function FolderFields({ onChanged }: { onChanged?: () => void }) {
         <TextInput mono placeholder="No folder chosen" readOnly value={folder} />
         <Button onClick={() => void browse()}>Browse…</Button>
       </div>
-      {/* The sandbox only reaches the home directory and removable media, the same
-          limit the games folder already has. */}
       {!isWindows && (
         <p className={HINT}>In the Flatpak build the folder has to be inside your home directory.</p>
       )}
@@ -242,7 +238,7 @@ export function MigrationSection() {
   }, [active, data]);
 
   // Subscribed only while a migration is running.
-  useTauriEvent<{ done: number; total: number }>("save-migration-progress", setProgress, busy);
+  useTauriEvent<{ done: number; total: number }>("save-migration-progress", setProgress, { enabled: busy });
 
   async function run() {
     // Stays open once used, since the summary outlives the offer that opened it.
@@ -339,8 +335,7 @@ export function MigrationSection() {
           {summary && summary.games > 0 && (
             <div className="flex flex-col gap-1 pt-1">
               <p className={`text-xs ${summary.failed > 0 ? "text-warning-600" : "text-success-600"}`}>
-                {summary.copied} copied from {summary.games} game
-                {summary.games === 1 ? "" : "s"}
+                {summary.copied} copied from {plural(summary.games, "game")}
                 {summary.copied > 0 ? ` (${formatBytes(summary.bytes)})` : ""}
                 {summary.skipped > 0 ? `, ${summary.skipped} already here` : ""}
                 {summary.failed > 0 ? `, ${summary.failed} failed` : ""}
@@ -456,7 +451,7 @@ export function DeviceNameField() {
         label="This device's name"
         value={settings.data?.deviceName ?? ""}
         placeholder={detected.data ?? "This PC"}
-        onCommit={(value) => void save({ deviceName: value })}
+        onCommit={(value) => save({ deviceName: value })}
       />
       <p className={HINT}>
         Shown beside every save this machine uploads, so you can tell which one a save came

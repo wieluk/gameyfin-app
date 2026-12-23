@@ -53,8 +53,7 @@ impl CommandRunner for ProcessRunner {
         command.args(args);
         // Without this the child outlives a timed-out call, still holding its config dir.
         command.kill_on_drop(true);
-        // Ludusavi reads game names from a stdin that is not a terminal, so an inherited pipe
-        // that never closes hangs it.
+        // Ludusavi reads game names from a piped stdin and would hang on an open one.
         command.stdin(std::process::Stdio::null());
 
         // Suppress the console window Ludusavi would flash on Windows every backup.
@@ -64,27 +63,35 @@ impl CommandRunner for ProcessRunner {
             command.creation_flags(CREATE_NO_WINDOW);
         }
 
-        // Ludusavi can wedge forever, and every save operation shares one lock, so one hung run
-        // would freeze them all.
-        let output = match tokio::time::timeout(self.timeout, command.output()).await {
-            Ok(result) => result.map_err(|source| SaveError::Spawn {
-                program: program.to_string(),
-                source,
-            })?,
-            Err(_) => {
+        // Ludusavi can wedge, and one hung run would block every save operation.
+        let output = tokio::time::timeout(self.timeout, command.output())
+            .await
+            .map_err(|_| {
                 tracing::error!(program, seconds = self.timeout.as_secs(), "ludusavi hung");
-                return Err(SaveError::TimedOut {
+                SaveError::TimedOut {
                     program: program.to_string(),
                     seconds: self.timeout.as_secs(),
-                });
-            }
-        };
+                }
+            })?
+            .map_err(|source| SaveError::Spawn {
+                program: program.to_string(),
+                source,
+            })?;
 
         Ok(CommandOutput {
             status: output.status.code().unwrap_or(-1),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         })
+    }
+}
+
+/// Shared, so a test can look at the calls afterwards.
+#[cfg(any(test, feature = "test-util"))]
+#[async_trait]
+impl CommandRunner for std::sync::Arc<FakeRunner> {
+    async fn run(&self, program: &str, args: &[String]) -> SaveResult<CommandOutput> {
+        self.as_ref().run(program, args).await
     }
 }
 
@@ -143,8 +150,7 @@ impl CommandRunner for FakeRunner {
     }
 }
 
-/// Gated whole: `sleep` and `echo` have no Windows equivalent, and a module left with only its
-/// import fails `-D warnings`.
+/// Gated whole: `sleep` and `echo` have no Windows equivalent.
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -160,8 +166,7 @@ mod tests {
             .expect_err("a 30 second sleep must not finish inside 200ms");
 
         assert!(matches!(error, SaveError::TimedOut { seconds: 0, .. }));
-        // The call returns on the timeout rather than on the child, which `kill_on_drop`
-        // then reaps.
+        // Returns on the timeout; `kill_on_drop` then reaps the child.
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 

@@ -47,8 +47,7 @@ impl From<&gameyfin_core::Progress> for TransferProgress {
     }
 }
 
-/// A download callback emitting `event` at most five times a second, and showing it on the
-/// row of the game waiting for it.
+/// A download callback emitting `event` at most five times a second.
 pub fn emitter(
     app: &AppHandle,
     event: &'static str,

@@ -37,12 +37,7 @@ pub async fn start_download(
     let root = if record.partial_download.is_some() {
         None
     } else {
-        Some(
-            state
-                .settings()
-                .require_root(root)
-                .map_err(CommandError::Message)?,
-        )
+        Some(state.settings().require_root(root)?)
     };
     state
         .set_settings(|s| {
@@ -182,8 +177,7 @@ async fn dispatch(app: &AppHandle, state: &AppState) -> CommandResult<bool> {
     let ready = record.is_installed()
         || record.existing_archive().is_some()
         || (record.partial_download.is_none() && record.existing_staging().is_some());
-    // Keep the job durable while resolving the provider. Once begin_download
-    // returns, the transfer has recorded its own restart checkpoint.
+    // The job stays durable until begin_download has its own restart checkpoint.
     if !ready {
         if let Err(e) =
             super::library::begin_download(app.clone(), app.state(), id, job.root.clone()).await

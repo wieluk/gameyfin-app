@@ -1,7 +1,9 @@
-//! `gameyfin-app --launch <id>`, so a shortcut takes the same path as pressing Play. A
-//! second process hands its arguments over rather than fighting over the library file.
+//! `gameyfin-app --launch <id>`, for shortcuts. A second process hands its arguments over.
 
 use tauri::{AppHandle, Manager};
+
+use crate::library_state::Stage;
+use crate::state::AppState;
 
 /// The game id in a `--launch` argument. Unknown arguments belong to the webview runtime.
 pub fn launch_target(args: &[String]) -> Option<i64> {
@@ -29,8 +31,7 @@ pub fn activation_token(args: &[String]) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Restarts with the launcher's token as an argument. GTK 3 never reads `XDG_ACTIVATION_TOKEN`,
-/// and the single-instance hand-over drops the environment.
+/// Restarts with the launcher's token as an argument, since GTK 3 ignores the variable.
 #[cfg(target_os = "linux")]
 pub fn forward_activation_token(args: &[String]) {
     use std::os::unix::process::CommandExt;
@@ -40,8 +41,7 @@ pub fn forward_activation_token(args: &[String]) {
     }
     let Some(token) = ["XDG_ACTIVATION_TOKEN", "DESKTOP_STARTUP_ID"]
         .iter()
-        .find_map(|name| std::env::var(name).ok())
-        .filter(|token| !token.is_empty())
+        .find_map(|name| std::env::var(name).ok().filter(|token| !token.is_empty()))
     else {
         return;
     };
@@ -62,8 +62,7 @@ pub fn is_vulkan_probe(args: &[String]) -> bool {
         .any(|arg| arg == gameyfin_core::vulkan::PROBE_FLAG)
 }
 
-/// Must run before the single-instance plugin, which would hand the argument over and
-/// leave this process printing nothing.
+/// Must run before the single-instance plugin, which would swallow the argument.
 pub fn run_vulkan_probe() -> ! {
     let support = gameyfin_core::vulkan::probe();
     println!("{}", serde_json::to_string(&support).unwrap_or_default());
@@ -87,25 +86,22 @@ pub async fn handle_launch(app: &AppHandle, game_id: i64, token: Option<String>,
     tracing::info!(game_id, "launching from a shortcut");
     crate::tray::reveal_activated(app, Some("/installed"), token);
 
-    let state = app.state::<crate::state::AppState>();
+    let state = app.state::<AppState>();
     let _account = state.account.read().await;
     if !matches_profile(args, state.settings().active_profile) {
         crate::notify::failed(
             app,
             game_id,
-            "Launch",
+            Stage::Launch,
             "Shortcut",
             "Sign in to the Gameyfin account that created this shortcut.",
         )
         .await;
         return;
     }
-    if let Err(e) =
-        crate::ipc::launch::launch_game(app.clone(), app.state::<crate::state::AppState>(), game_id)
-            .await
-    {
-        let title = app.state::<crate::state::AppState>().title(game_id).await;
-        crate::notify::failed(app, game_id, "Launch", &title, &e.to_string()).await;
+    if let Err(e) = crate::ipc::launch::launch_game(app.clone(), state.clone(), game_id).await {
+        let title = state.title(game_id).await;
+        crate::notify::failed(app, game_id, Stage::Launch, &title, &e.to_string()).await;
     }
 }
 

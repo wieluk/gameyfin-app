@@ -6,8 +6,7 @@ use tauri::AppHandle;
 use crate::error::{CommandResult, Context};
 use crate::state::AppState;
 
-/// Downloads Wine when there is none, shown on the game waiting for it. The caller holds the
-/// runtime lock.
+/// Downloads Wine when there is none, shown on the game waiting. Needs the runtime lock.
 pub async fn ensure(app: &AppHandle, state: &AppState, game_id: i64) -> CommandResult<()> {
     let config_dir = state.config_dir();
     if wine::installed(&config_dir).is_some() {

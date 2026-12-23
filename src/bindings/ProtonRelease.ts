@@ -3,7 +3,6 @@ import type { ProtonFamily } from "./ProtonFamily";
 
 export type ProtonRelease = { family: ProtonFamily, tag: string, asset: string, url: string, 
 /**
- * The sibling `.sha512sum`. `None` when a release omits it, which is logged rather
- * than silently accepted.
+ * The sibling `.sha512sum`. `None` when a release omits it, which is logged.
  */
 sumsUrl: string | null, sizeBytes: number, };

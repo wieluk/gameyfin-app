@@ -1,14 +1,12 @@
-//! On-disk cache for game artwork (covers never change once the server assigns them an id).
-//! Prunes itself by last use so it does not grow forever.
+//! On-disk cache for artwork, which never changes per id. Pruned by last use.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::SystemTime;
 
 /// How large the cache may grow before the least recently used entries are dropped.
 pub const MAX_BYTES: u64 = 256 * 1024 * 1024;
 
-/// A cached image's file name: stable across restarts, unable to escape the cache
-/// directory, and hashed so two server paths cannot collapse onto one file.
+/// A cached image's file name, hashed so it is safe and two paths cannot collide.
 fn entry_name(path: &str) -> String {
     use std::hash::{Hash, Hasher};
 
@@ -41,8 +39,7 @@ impl ImageCache {
         Some(self.entry_path(path)).filter(|file| file.is_file())
     }
 
-    /// A cached image, if present. Reading refreshes its modification time, which is what
-    /// the pruner reads to decide what is still wanted.
+    /// A cached image, if present. Reading touches its time, which the pruner goes by.
     pub async fn get(&self, path: &str) -> Option<(Vec<u8>, String)> {
         let file = self.entry_path(path);
         let bytes = tokio::fs::read(&file).await.ok()?;
@@ -50,8 +47,10 @@ impl ImageCache {
             return None;
         }
 
-        // Best-effort touch; a cache that cannot record a hit is still a usable cache.
-        let _ = filetime_touch(&file);
+        // Best effort: a cache that cannot record a hit is still a usable cache.
+        if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&file) {
+            let _ = file.set_modified(SystemTime::now());
+        }
 
         let content_type = tokio::fs::read_to_string(file.with_extension("type"))
             .await
@@ -69,11 +68,17 @@ impl ImageCache {
         }
 
         let file = self.entry_path(path);
-        if let Err(e) = tokio::fs::write(&file, bytes).await {
-            tracing::debug!(error = %e, "could not cache an image");
-            return;
-        }
         let _ = tokio::fs::write(file.with_extension("type"), content_type).await;
+        // Moved into place whole, or a reader could take half an image and keep it.
+        let part = file.with_extension(uuid::Uuid::new_v4().to_string());
+        let written = match tokio::fs::write(&part, bytes).await {
+            Ok(()) => tokio::fs::rename(&part, &file).await,
+            failed => failed,
+        };
+        if let Err(e) = written {
+            let _ = tokio::fs::remove_file(&part).await;
+            tracing::debug!(error = %e, "could not cache an image");
+        }
     }
 
     pub fn size(&self) -> u64 {
@@ -142,14 +147,6 @@ impl ImageCache {
             Err(e) => Err(e),
         }
     }
-}
-
-fn filetime_touch(path: &Path) -> std::io::Result<()> {
-    // Rewriting the file's own length through `set_len` is the portable way to bump mtime
-    // without a dependency, and is a no-op on the contents.
-    let file = std::fs::OpenOptions::new().write(true).open(path)?;
-    let len = file.metadata()?.len();
-    file.set_len(len)
 }
 
 #[cfg(test)]

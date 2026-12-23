@@ -1,5 +1,4 @@
-//! Windows' per-program compatibility settings, which installers use to tick "Run this program
-//! as an administrator" on games that run fine without it.
+//! Windows' per-program compatibility settings, where installers tick "Run as administrator".
 
 use std::path::Path;
 
@@ -9,8 +8,7 @@ pub const RUN_AS_INVOKER: (&str, &str) = ("__COMPAT_LAYER", "RunAsInvoker");
 #[cfg(windows)]
 const LAYERS_KEY: &str = r"Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers";
 
-/// Unticks "Run this program as an administrator" for the current user, the way the
-/// Compatibility tab does. False when it was not ticked there or could not be changed.
+/// Unticks "Run as administrator" for this user. False when not ticked or not changeable.
 pub fn clear_run_as_admin(program: &Path) -> bool {
     #[cfg(windows)]
     {
@@ -44,8 +42,7 @@ fn value_name(program: &Path) -> String {
         .unwrap_or(path)
 }
 
-/// The layers without `RUNASADMIN`: `None` when it was not there, `Some(None)` when nothing
-/// else is left. Tokens like `~` are markers, not settings.
+/// The layers without `RUNASADMIN`: `None` if it was not there, `Some(None)` if none are left.
 #[cfg(any(windows, test))]
 fn without_run_as_admin(layers: &str) -> Option<Option<String>> {
     let tokens: Vec<&str> = layers.split_whitespace().collect();

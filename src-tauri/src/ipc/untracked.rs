@@ -1,5 +1,4 @@
-//! Folders in a games folder that no game claims: copied in by hand, or left by a game the
-//! server no longer has. Listed so they can be given to a game or deleted.
+//! Folders no game claims, listed so they can be given to a game or deleted.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -8,8 +7,8 @@ use gameyfin_core::InstallLayout;
 use serde::Serialize;
 use tauri::{AppHandle, State};
 
-use super::{notify, LibraryFolder};
-use crate::error::{blocking, CommandError, CommandResult, Context};
+use super::{claim, notify, LibraryFolder};
+use crate::error::{blocking, off_thread, CommandError, CommandResult, Context};
 use crate::library_state::{Activity, EXTRACT_DIR};
 use crate::state::AppState;
 
@@ -38,10 +37,7 @@ pub async fn list_untracked_folders(
         .ok()
         .map(|games| games.iter().map(|g| g.id).collect());
     let tracked = state.library().tracked_dirs();
-    let mut found = blocking("could not scan the games folders", move || {
-        Ok::<_, std::convert::Infallible>(scan(&roots, &tracked, catalog.as_ref()))
-    })
-    .await?;
+    let mut found = off_thread(move || scan(&roots, &tracked, catalog.as_ref())).await;
     found.sort_by_key(|f| std::cmp::Reverse(f.bytes));
     Ok(found)
 }
@@ -99,8 +95,7 @@ fn resolve(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// The resolved folder, which subfolder it is in, and its games folder. Anything but a stray
-/// directly inside Installations or Downloads is refused, since it is renamed or deleted.
+/// The resolved folder and where it is. Only a stray, since it is renamed or deleted.
 fn stray(
     state: &AppState,
     path: &str,
@@ -167,9 +162,7 @@ pub async fn assign_untracked_folder(
                 "Reconnect and check that the old game is no longer on the server.",
             ));
         }
-        let claim = library
-            .claim(id, Activity::preparing("Linking installation"))
-            .ok_or_else(|| CommandError::msg("Wait for the game to finish."))?;
+        let claim = claim(&state, id, Activity::preparing("Linking installation"))?;
         let record = library.record(id);
         if record.saves.unpublished || record.saves.upload_pending {
             return Err(CommandError::msg(
@@ -183,7 +176,7 @@ pub async fn assign_untracked_folder(
     let (dir, folder, root) = stray(&state, &path, old)?;
     let game = state.game(game_id).await?;
     let layout = InstallLayout::new(&root);
-    let record = state.library().record(game_id);
+    let record = library.record(game_id);
     tracing::info!(game_id, ?dir, ?folder, "assigning an untracked folder");
 
     match folder {
@@ -195,10 +188,7 @@ pub async fn assign_untracked_folder(
                 )));
             }
             // Claimed before the rename, so a busy game leaves the folder untouched.
-            let _claim = state
-                .library()
-                .claim(game_id, Activity::installing())
-                .ok_or_else(|| CommandError::msg("Wait for what this game is doing to finish."))?;
+            let _claim = claim(&state, game_id, Activity::installing())?;
             let target = layout.install_dir(game_id, &game.title);
             rename(&dir, &target).await?;
             if let Some(id) = old {
@@ -225,14 +215,12 @@ pub async fn assign_untracked_folder(
                 blocking("could not read the folder", move || is_unpacked(&source)).await?;
             if unpacked {
                 // Loose files are what an unpacked download looks like, so they go where one would.
-                tokio::fs::create_dir_all(&target)
-                    .await
-                    .context(format!("could not create {}", target.display()))?;
+                super::create_folder(&target).await?;
                 rename(&dir, &target.join(EXTRACT_DIR)).await?;
             } else {
                 rename(&dir, &target).await?;
             }
-            state.library().rescan(Path::new(&root)).await;
+            library.rescan(Path::new(&root)).await;
         }
     }
     notify(&app);

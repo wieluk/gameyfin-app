@@ -1,10 +1,7 @@
-//! Downloads, extraction and install management.
-//!
-//! Deliberately free of GUI dependencies so it builds and tests anywhere.
+//! Downloads, extraction and install management. No GUI dependencies, so it builds anywhere.
 
 pub mod arguments;
 pub mod checkpoint;
-mod checksum;
 pub mod compat_flags;
 pub mod diagnose;
 pub mod download;
@@ -12,6 +9,7 @@ pub mod environment;
 pub mod error;
 pub mod executable;
 pub mod extract;
+mod github;
 pub mod gog;
 pub mod graphics;
 pub mod icon;

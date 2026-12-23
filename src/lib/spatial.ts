@@ -1,7 +1,4 @@
-/**
- * What a direction should focus next, decided geometrically: DOM order is a single line,
- * and Down in a grid should move a row. Free of the DOM, so the rules test as rectangles.
- */
+/** What a direction should focus next, by geometry: Down in a grid moves a row, not one item. */
 
 export type Direction = "up" | "down" | "left" | "right";
 
@@ -22,10 +19,7 @@ function centre(box: Box): Point {
   return { x: (box.left + box.right) / 2, y: (box.top + box.bottom) / 2 };
 }
 
-/**
- * How far a candidate sits along the direction of travel, from the edges rather than the
- * centres: by centre, anything level with you is unreachable in both directions.
- */
+/** How far ahead a candidate is, edge to edge: by centre, anything level would be unreachable. */
 function distanceAhead(from: Box, to: Box, direction: Direction): number | null {
   // Tolerance absorbs sub-pixel rounding on scaled displays.
   const slack = 1;
@@ -58,45 +52,34 @@ function crossAxisOffset(from: Box, to: Box, direction: Direction): number {
 /** Above one, so a distant item straight ahead beats a near one off to the side. */
 const CROSS_AXIS_PENALTY = 3;
 
-/**
- * The best candidate in a direction. Scored rather than filtered: "nearest" alone would
- * pick the tile diagonally down-left over the one directly below.
- */
+/** The index of the box with the lowest score, passing over those that score null. */
+function lowest(boxes: readonly Box[], score: (box: Box) => number | null): number | null {
+  let best: number | null = null;
+  let bestScore = Infinity;
+  boxes.forEach((box, index) => {
+    const value = score(box);
+    if (value === null || value >= bestScore) return;
+    bestScore = value;
+    best = index;
+  });
+  return best;
+}
+
+/** The best candidate in a direction. The nearest alone could be diagonal to the one straight below. */
 export function pickInDirection(
   from: Box,
   candidates: readonly Box[],
   direction: Direction,
 ): number | null {
-  let best: number | null = null;
-  let bestScore = Infinity;
-
-  candidates.forEach((candidate, index) => {
+  return lowest(candidates, (candidate) => {
     const ahead = distanceAhead(from, candidate, direction);
-    if (ahead === null) return;
-
-    const score = ahead + CROSS_AXIS_PENALTY * crossAxisOffset(from, candidate, direction);
-    if (score < bestScore) {
-      bestScore = score;
-      best = index;
-    }
+    if (ahead === null) return null;
+    return ahead + CROSS_AXIS_PENALTY * crossAxisOffset(from, candidate, direction);
   });
-
-  return best;
 }
 
 /** Where focus goes when there is none: top-left, where a person looks first. */
 export function pickFirst(candidates: readonly Box[]): number | null {
-  let best: number | null = null;
-  let bestScore = Infinity;
-
-  candidates.forEach((candidate, index) => {
-    // Rows dominate: anything higher up wins regardless of how far left the other is.
-    const score = candidate.top * 1000 + candidate.left;
-    if (score < bestScore) {
-      bestScore = score;
-      best = index;
-    }
-  });
-
-  return best;
+  // Rows dominate: anything higher up wins regardless of how far left the other is.
+  return lowest(candidates, (candidate) => candidate.top * 1000 + candidate.left);
 }

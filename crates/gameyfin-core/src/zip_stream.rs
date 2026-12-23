@@ -1,5 +1,4 @@
-//! Unpacking a zip while it downloads, including the ones Gameyfin builds on the fly with a data
-//! descriptor after every entry, which `zip`'s own stream reader cannot follow.
+//! Unpacks a zip as it downloads, data descriptors included, which `zip` cannot stream.
 
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::Path;
@@ -11,7 +10,7 @@ use flate2::Crc;
 use crate::checkpoint::UnpackPoint;
 use crate::download::Cancel;
 use crate::error::{CoreError, CoreResult};
-use crate::extract::{apply_mode, create_file, is_link_mode, safe_join, Links};
+use crate::extract::{create_file, safe_join, Links};
 
 const LOCAL_HEADER: u32 = 0x0403_4b50;
 const CENTRAL_HEADER: u32 = 0x0201_4b50;
@@ -29,8 +28,7 @@ const ZIP64_EXTRA: u16 = 0x0001;
 
 const BUFFER: usize = 256 * 1024;
 
-/// Whether a zip's first entry reads front to back: deflated, or stored with its size. An
-/// encrypted one needs the password, which only the file extractor takes.
+/// Whether a zip reads front to back. An encrypted one needs the file extractor.
 pub fn is_streamable(head: &[u8]) -> bool {
     if head.len() < 10 || head[..4] != LOCAL_HEADER.to_le_bytes() {
         return false;
@@ -40,8 +38,7 @@ pub fn is_streamable(head: &[u8]) -> bool {
         && (method == DEFLATED || (method == STORED && flags & FLAG_DESCRIPTOR == 0))
 }
 
-/// Where an unpack can continue, moved past each entry once it is on disk. Shared with the
-/// downloader, which saves it when the transfer stops.
+/// Where an unpack can continue. The downloader saves it when the transfer stops.
 #[derive(Debug, Clone, Default)]
 pub struct ResumeMark(Arc<Mutex<UnpackPoint>>);
 
@@ -59,14 +56,12 @@ impl ResumeMark {
     }
 }
 
-/// Unpacks a zip read front to back and returns the bytes written. Ending before the central
-/// directory is an error, never a partial game.
+/// Unpacks a zip front to back. Ending before the central directory is an error.
 pub fn extract_stream<R: Read>(reader: R, destination: &Path, cancel: &Cancel) -> CoreResult<u64> {
     extract_stream_from(reader, destination, cancel, &ResumeMark::default())
 }
 
-/// As [`extract_stream`], for a body that starts at `mark`'s entry rather than the zip's first.
-/// The bytes returned include those unpacked before it.
+/// As [`extract_stream`], from `mark`'s entry. The bytes returned include those before it.
 pub fn extract_stream_from<R: Read>(
     reader: R,
     destination: &Path,
@@ -75,7 +70,13 @@ pub fn extract_stream_from<R: Read>(
 ) -> CoreResult<u64> {
     std::fs::create_dir_all(destination)?;
     let start = mark.get();
-    let mut input = BufReader::with_capacity(BUFFER, Counted::new(reader));
+    let mut input = BufReader::with_capacity(
+        BUFFER,
+        Counted {
+            inner: reader,
+            count: 0,
+        },
+    );
     let mut buffer = vec![0u8; BUFFER];
     let mut total = start.unpacked_bytes;
 
@@ -86,7 +87,7 @@ pub fn extract_stream_from<R: Read>(
             next_entry_at: start.next_entry_at + consumed,
             unpacked_bytes: total,
         });
-        stop_if_cancelled(cancel)?;
+        cancel.check()?;
         match read_u32(&mut input).map_err(truncated)? {
             LOCAL_HEADER => {}
             CENTRAL_HEADER => {
@@ -165,12 +166,6 @@ pub fn extract_stream_from<R: Read>(
 struct Counted<R> {
     inner: R,
     count: u64,
-}
-
-impl<R> Counted<R> {
-    fn new(inner: R) -> Self {
-        Self { inner, count: 0 }
-    }
 }
 
 impl<R: Read> Read for Counted<R> {
@@ -259,7 +254,7 @@ fn inflate<B: BufRead>(
     let mut decoder = DeflateDecoder::new(input);
     let mut crc = Crc::new();
     loop {
-        stop_if_cancelled(cancel)?;
+        cancel.check()?;
         let read = decoder.read(buffer).map_err(damaged)?;
         if read == 0 {
             break;
@@ -284,7 +279,7 @@ fn copy_stored<R: Read>(
     let mut crc = Crc::new();
     let mut remaining = size;
     while remaining > 0 {
-        stop_if_cancelled(cancel)?;
+        cancel.check()?;
         let want = buffer
             .len()
             .min(usize::try_from(remaining).unwrap_or(usize::MAX));
@@ -342,10 +337,7 @@ fn finish_central_directory<R: Read>(input: &mut R, destination: &Path) -> CoreR
         // Worked out again rather than remembered, so entries unpacked before a resume count too.
         let path = safe_join(destination, &String::from_utf8_lossy(&name)).filter(|p| p.is_file());
         if let Some(path) = path {
-            match unix_mode(fixed[1], u32_at(&fixed, 34)) {
-                Some(mode) if is_link_mode(mode) => links.soft_from_file(path),
-                mode => apply_mode(&path, mode),
-            }
+            links.file_or_link(path, unix_mode(fixed[1], u32_at(&fixed, 34)));
         }
 
         match read_u32(input).map_err(truncated)? {
@@ -368,14 +360,6 @@ fn unix_mode(host: u8, external: u32) -> Option<u32> {
     const UNIX: u8 = 3;
     let mode = external >> 16;
     (host == UNIX && mode != 0).then_some(mode)
-}
-
-fn stop_if_cancelled(cancel: &Cancel) -> CoreResult<()> {
-    if cancel.is_cancelled() {
-        Err(CoreError::Cancelled)
-    } else {
-        Ok(())
-    }
 }
 
 fn cannot_stream(reason: impl Into<String>) -> CoreError {

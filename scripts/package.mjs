@@ -1,8 +1,5 @@
 #!/usr/bin/env node
-/**
- * Builds the app and gathers the installers Tauri scatters through the target directory
- * into `build/`. Host platform only; CI builds each platform on its own runner.
- */
+/** Builds the app and gathers its installers into `build/`, for the host platform only. */
 
 import { execFileSync } from "node:child_process";
 import {
@@ -41,8 +38,7 @@ if (!bundles) {
 const requested = process.argv.slice(2).filter((a) => !a.startsWith("-"));
 const targets = requested.length > 0 ? requested : bundles;
 
-// Declared as sidecars in tauri.conf.json, so the build fails before it starts without
-// them. Cheap when they are already there: the script checks the version and returns.
+// Sidecars in tauri.conf.json, which the build needs. Cheap when they are already there.
 console.log("Checking the bundled helpers...");
 execFileSync(process.execPath, [join(ROOT, "scripts", "fetch-sidecar.mjs")], {
   cwd: ROOT,
@@ -50,12 +46,10 @@ execFileSync(process.execPath, [join(ROOT, "scripts", "fetch-sidecar.mjs")], {
 });
 
 console.log(`Building ${targets.join(", ")} for ${platform}...`);
-// The CLI's own JS entry, not the .bin shim. Node refuses to execFileSync a .cmd without a
-// shell, and running one through cmd.exe would mangle the quotes in the --config JSON below.
+// Not the .bin shim: on Windows a .cmd needs a shell, which would mangle the --config JSON.
 const tauri = join(ROOT, "node_modules", "@tauri-apps", "cli", "tauri.js");
 
-// Marks this run, so leftovers in `target/` can be told apart from what it produced. A
-// failed build would otherwise report success, listing stale installers as if fresh.
+// Marks this run, so stale installers in `target/` are not listed as fresh.
 const startedAt = Date.now();
 let buildFailed = false;
 

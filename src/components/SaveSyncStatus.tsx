@@ -3,13 +3,13 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "react-router-dom";
 
 import { Alert } from "@/components/Alert";
-import { Modal } from "@/components/Modal";
+import { Modal, ModalFooter } from "@/components/Modal";
 import { Button } from "@/components/ui";
 import { backend } from "@/lib/backend";
-import { messageOf } from "@/lib/errors";
 import { keys } from "@/lib/queries";
 import { describe, restoredText } from "@/lib/saveState";
 import { SHOW_AFTER_MS, decide, isFinal } from "@/lib/syncWindow";
+import { useAction } from "@/lib/useAction";
 import { useTauriEvent } from "@/lib/useTauriEvent";
 import type { SaveSyncProgress } from "@/bindings/SaveSyncProgress";
 
@@ -20,15 +20,12 @@ const LONG_LINGER_MS = 6000;
 
 type Timer = ReturnType<typeof setTimeout>;
 
-/**
- * What the automatic sync is doing while a game starts and after it closes. Quick, quiet syncs
- * never open it. A restore that failed holds the launch here until the user says what to do.
- */
+/** What the automatic sync around a game is doing. A restore that failed holds the launch here. */
 export function SaveSyncStatus() {
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const [progress, setProgress] = useState<SaveSyncProgress | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const { run, error, setError } = useAction();
   // Mirrors `progress` for the event handler, which must decide against what is on screen now.
   const shown = useRef<SaveSyncProgress | null>(null);
   const closing = useRef<Timer | null>(null);
@@ -88,15 +85,12 @@ export function SaveSyncStatus() {
   const held = failed && progress.blocking;
 
   /** Starts the game without the save, which is the user's call to make, not ours. */
-  async function startAnyway(gameId: number) {
-    setError(null);
-    try {
+  function startAnyway(gameId: number) {
+    void run(async () => {
       await backend.skipSaveSync(gameId);
       display(null);
       await backend.launch(gameId);
-    } catch (e) {
-      setError(messageOf(e));
-    }
+    });
   }
 
   return (
@@ -133,7 +127,7 @@ export function SaveSyncStatus() {
         )}
       </div>
 
-      <div className="flex justify-end gap-2 border-t border-default-200/60 px-5 py-3">
+      <ModalFooter>
         {held ? (
           <>
             <Button variant="ghost" onClick={() => display(null)}>
@@ -147,7 +141,7 @@ export function SaveSyncStatus() {
             >
               Open Saves
             </Button>
-            <Button variant="primary" onClick={() => void startAnyway(progress.gameId)}>
+            <Button variant="primary" onClick={() => startAnyway(progress.gameId)}>
               Start anyway
             </Button>
           </>
@@ -167,7 +161,7 @@ export function SaveSyncStatus() {
             Skip
           </Button>
         )}
-      </div>
+      </ModalFooter>
     </Modal>
   );
 }

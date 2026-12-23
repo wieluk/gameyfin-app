@@ -1,6 +1,6 @@
 import { useState } from "react";
 
-import { messageOf } from "@/lib/errors";
+import type { Run } from "@/lib/useAction";
 import { Select, TextInput } from "@/components/ui";
 import { useAppSettings, useSettingsUpdate } from "@/lib/queries";
 
@@ -28,22 +28,14 @@ export function labelFor(kib: number): string {
   return kib < 1024 ? `${kib} KB/s` : `${toMegabytes(kib)} MB/s`;
 }
 
-/**
- * A typed cap as KiB/s, or null to leave the setting alone. Hand-parsed so decimal commas work
- * and nothing unusable becomes 0, which reads as unlimited.
- */
+/** A typed cap as KiB/s, or null to leave the setting alone. Never 0, which reads as unlimited. */
 export function parseLimit(typed: string): number | null {
-  const cleaned = typed.trim().replace(",", ".");
-  if (cleaned === "") return null;
-
-  const megabytes = Number(cleaned);
+  const megabytes = Number(typed.trim().replace(",", "."));
   if (!Number.isFinite(megabytes) || megabytes <= 0) return null;
-
-  // Never round down to zero, which reads as unlimited.
   return Math.max(Math.round(megabytes * 1024), 1);
 }
 
-export function SpeedLimit({ onError }: { onError?: (error: string | null) => void }) {
+export function SpeedLimit({ run }: { run: Run }) {
   const settings = useAppSettings();
   const stored = settings.data?.downloadLimitKib ?? 0;
 
@@ -56,20 +48,13 @@ export function SpeedLimit({ onError }: { onError?: (error: string | null) => vo
   const isPreset = PRESETS.some((p) => p.kib === current);
 
   async function apply(kib: number) {
-    onError?.(null);
     setValue(kib);
-    try {
-      await save({ downloadLimitKib: kib });
-    } catch (error) {
-      onError?.(messageOf(error));
-    } finally {
-      // Whether it stuck or not, the stored value is the truth from here.
-      setValue(null);
-    }
+    await run(() => save({ downloadLimitKib: kib }));
+    // Whether it stuck or not, the stored value is the truth from here.
+    setValue(null);
   }
 
-  // An off-list cap gets its own entry rather than opening the field and staying there,
-  // which would hide the list for good and put unlimited out of reach.
+  // An off-list cap gets its own entry, so the list and Unlimited stay in reach.
   const options = [
     ...PRESETS,
     ...(isPreset ? [] : [{ label: labelFor(current), kib: current }]),
@@ -86,8 +71,7 @@ export function SpeedLimit({ onError }: { onError?: (error: string | null) => vo
           <span className="w-20">
             <TextInput
               id="speed-limit"
-              // `type="number"` blanks unparseable input, which would read as unlimited; `inputMode`
-              // still brings up a numeric keypad.
+              // `type="number"` blanks bad input, which would read as unlimited.
               type="text"
               inputMode="decimal"
               value={draft}

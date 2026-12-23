@@ -1,10 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
-/**
- * Opens a dialog only once what it shows has loaded, so it never appears half-empty and then
- * rearranges itself. `loading` names the target meanwhile, for the button that asked. A failed
- * load rejects `open`, for the caller to report the way it reports anything else.
- */
+/** Opens a dialog once its data has loaded. `loading` is the target, a failure rejects `open`. */
 export function usePreloaded<T, D>(load: (target: T) => Promise<D>) {
   const [opened, setOpened] = useState<{ target: T; data: D } | null>(null);
   const [loading, setLoading] = useState<T | null>(null);

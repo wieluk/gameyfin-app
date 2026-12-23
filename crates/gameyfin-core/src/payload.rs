@@ -1,5 +1,4 @@
-//! Classifying a download (archive or disc image, Windows installer, native build) from its
-//! own bytes, since extensions are unreliable and the install step differs per kind.
+//! Classifies a download from its own bytes, since extensions are unreliable.
 
 use std::fs::File;
 use std::io::Read;
@@ -42,15 +41,13 @@ pub fn classify(path: &Path) -> CoreResult<Payload> {
     let mut file = File::open(path)?;
     let mut head = [0u8; 8];
     let read = file.read(&mut head)?;
-    let head = &head[..read];
 
-    // A disc stores its identifier well into the file, so it needs a separate look. First,
-    // since a bootable image's first sector can be anything.
+    // A disc has its identifier deep in the file. First, as a boot sector can be anything.
     if crate::extract::is_disc_image(&mut file)? {
         return Ok(Payload::Archive(ArchiveKind::DiscImage));
     }
 
-    let payload = classify_head(head);
+    let payload = classify_head(&head[..read]);
     if payload != Payload::Unknown {
         return Ok(payload);
     }
@@ -58,8 +55,7 @@ pub fn classify(path: &Path) -> CoreResult<Payload> {
         return Ok(Payload::WindowsPackage);
     }
 
-    // An uncompressed tar carries no signature at offset zero either, so it only turns up
-    // on a second look. Checked last, for the same reason as the disc: it costs a seek.
+    // An uncompressed tar needs a seek to recognise, so it is checked last.
     match crate::extract::detect(path)? {
         ArchiveKind::None => Ok(Payload::Unknown),
         kind => Ok(Payload::Archive(kind)),
@@ -67,8 +63,7 @@ pub fn classify(path: &Path) -> CoreResult<Payload> {
 }
 
 fn classify_head(head: &[u8]) -> Payload {
-    // The unpacker's own detector, not a second copy of the signatures: the two disagreeing
-    // would offer "Extract" for something that will not extract.
+    // The unpacker's own detector, so "Extract" is only offered for what will extract.
     let archive = crate::extract::detect_bytes(head);
     if archive != ArchiveKind::None {
         return Payload::Archive(archive);
@@ -80,8 +75,7 @@ fn classify_head(head: &[u8]) -> Payload {
     if head.starts_with(&[0x7F, b'E', b'L', b'F']) {
         return Payload::LinuxExecutable;
     }
-    // DOS/PE header. Self-extracting archives look like this too, which is why they are
-    // treated as programs to run rather than archives to unpack.
+    // DOS/PE header. Self-extracting archives too, so those are run, not unpacked.
     if head.starts_with(b"MZ") {
         return Payload::WindowsExecutable;
     }
@@ -110,17 +104,17 @@ impl InstallMethod {
     }
 
     pub fn from_key(key: &str) -> Option<Self> {
-        match key {
-            "extract" => Some(InstallMethod::Extract),
-            "run-installer" => Some(InstallMethod::RunWindowsInstaller),
-            "run-installer-proton" => Some(InstallMethod::RunWindowsInstallerViaProton),
-            "copy-executable" => Some(InstallMethod::CopyExecutable),
-            _ => None,
-        }
+        [
+            InstallMethod::Extract,
+            InstallMethod::RunWindowsInstaller,
+            InstallMethod::RunWindowsInstallerViaProton,
+            InstallMethod::CopyExecutable,
+        ]
+        .into_iter()
+        .find(|method| method.key() == key)
     }
 
-    /// Whether this hands control to a setup wizard, which the user clicks through: the
-    /// caller has to offer them the install path and cannot infer what they chose.
+    /// Whether this starts a setup wizard, which needs to be told the install path.
     pub fn is_interactive(self) -> bool {
         matches!(
             self,
@@ -131,36 +125,21 @@ impl InstallMethod {
 
 /// The install methods that make sense for a payload on this platform, best first.
 pub fn methods_for(payload: Payload, windows_host: bool) -> Vec<InstallMethod> {
+    let installer = if windows_host {
+        InstallMethod::RunWindowsInstaller
+    } else {
+        InstallMethod::RunWindowsInstallerViaProton
+    };
     match payload {
         Payload::Archive(_) => vec![InstallMethod::Extract],
-        Payload::WindowsExecutable => {
-            // Most downloaded `.exe` files are installers, so that comes first, but plenty
-            // are the game itself and need somewhere to go.
-            if windows_host {
-                vec![
-                    InstallMethod::RunWindowsInstaller,
-                    InstallMethod::CopyExecutable,
-                ]
-            } else {
-                // On Linux a Windows installer still runs, through Proton, the same
-                // mechanism used to run the game afterwards.
-                vec![
-                    InstallMethod::RunWindowsInstallerViaProton,
-                    InstallMethod::CopyExecutable,
-                ]
-            }
-        }
-        Payload::WindowsPackage if windows_host => vec![InstallMethod::RunWindowsInstaller],
-        Payload::WindowsPackage => vec![InstallMethod::RunWindowsInstallerViaProton],
-        Payload::LinuxExecutable | Payload::ShellScript => {
-            if windows_host {
-                Vec::new()
-            } else {
-                vec![InstallMethod::CopyExecutable]
-            }
+        // Most downloaded `.exe` files are installers, but plenty are the game itself.
+        Payload::WindowsExecutable => vec![installer, InstallMethod::CopyExecutable],
+        Payload::WindowsPackage => vec![installer],
+        Payload::LinuxExecutable | Payload::ShellScript if !windows_host => {
+            vec![InstallMethod::CopyExecutable]
         }
         // Offering nothing is clearer than offering something that will fail.
-        Payload::Unknown => Vec::new(),
+        _ => Vec::new(),
     }
 }
 
@@ -218,8 +197,7 @@ mod tests {
     #[test]
     fn each_payload_offers_the_right_install_methods() {
         use InstallMethod::*;
-        // `windows` is the host, not the payload: a Windows installer runs natively there
-        // and through Proton elsewhere, and a Linux binary cannot be offered at all.
+        // `windows` is the host: a Windows installer runs natively there, a Linux binary never.
         for (payload, windows, expected) in [
             (Payload::Archive(ArchiveKind::Zip), false, vec![Extract]),
             (

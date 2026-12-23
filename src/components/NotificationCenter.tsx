@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "react-router-dom";
 
@@ -8,8 +8,7 @@ import { Button, IconButton } from "@/components/ui";
 import { backend } from "@/lib/backend";
 import { formatRelative } from "@/lib/format";
 import { keys } from "@/lib/queries";
-import { useDismissOnEscape } from "@/lib/useDismiss";
-import { usePadScope } from "@/lib/usePadScope";
+import { usePopover } from "@/lib/usePopover";
 import { useTauriEvent } from "@/lib/useTauriEvent";
 
 const TONE: Record<AppNotification["category"], string> = {
@@ -81,19 +80,7 @@ function NotificationPanel({
   onClose: () => void;
 }) {
   const navigate = useNavigate();
-  const panel = useRef<HTMLDivElement>(null);
-  usePadScope(panel);
-  useDismissOnEscape(onClose);
-
-  // A click anywhere else closes it, as a menu would. The bell toggles it itself.
-  useEffect(() => {
-    function outside(event: MouseEvent) {
-      const holder = panel.current?.parentElement;
-      if (holder && !holder.contains(event.target as Node)) onClose();
-    }
-    document.addEventListener("mousedown", outside);
-    return () => document.removeEventListener("mousedown", outside);
-  }, [onClose]);
+  const panel = usePopover(onClose);
 
   function openItem(item: AppNotification) {
     onClose();

@@ -1,23 +1,22 @@
-//! Save synchronisation: Ludusavi locally, a store (server, folder or WebDAV) remotely. The
-//! decisions live in `gameyfin_core::save_sync`; this resolves paths and runs the helper.
+//! Save sync: Ludusavi locally, a store remotely. The decisions are in `save_sync`.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gameyfin_api::saves::{SaveVersion, UploadOutcome};
+use gameyfin_api::ApiError;
 use gameyfin_core::save_store::{FolderStore, SaveStore, ServerStore, WebDavStore};
 use gameyfin_core::save_sync::{self, LocalSaveState, SaveSync, SaveSyncState, ThisPc};
-use gameyfin_core::{ConflictChoice, InstallLayout};
+use gameyfin_core::{prefix, save_tool, ConflictChoice, InstallLayout};
 use gameyfin_saves::api::{ApiOutput, ScanGame};
 use gameyfin_saves::config::{Redirect, RedirectKind};
 use gameyfin_saves::staging::retitle;
-use gameyfin_saves::{
-    BackupFormat, ConfigBuilder, GameIdentity, Ludusavi, SavePlatform, TitleMatch,
-};
+use gameyfin_saves::{ConfigBuilder, GameIdentity, Ludusavi, SavePlatform, TitleMatch};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
+use time::format_description::well_known::Rfc3339;
 
 use crate::error::{CommandError, CommandResult, Context};
 use crate::library_state::{GameRecord, SaveRestoreStrategy};
@@ -32,13 +31,8 @@ struct SaveStateEvent {
 }
 
 fn emit_state(app: &AppHandle, game_id: i64, state: &SaveSyncState) {
-    let _ = app.emit(
-        "save-state",
-        SaveStateEvent {
-            game_id,
-            state: state.clone(),
-        },
-    );
+    let state = state.clone();
+    let _ = app.emit("save-state", SaveStateEvent { game_id, state });
 }
 
 /// The home a portable save is recorded against.
@@ -79,8 +73,7 @@ impl GameContext {
     fn platform(&self) -> SavePlatform {
         match self.runs_as_windows {
             Some(windows) => SavePlatform::for_game(windows),
-            // Interchangeable with everything, so a game with no files here never reports a
-            // mismatch it has no way to be sure about.
+            // Interchangeable with everything, so a game with no files never mismatches.
             None => SavePlatform::Unknown,
         }
     }
@@ -93,13 +86,9 @@ impl GameContext {
         }
     }
 
-    /// Whether the game keeps saves in a prefix that exists. On Windows, and for a native game, the
-    /// prefix is absent or irrelevant, and an empty root is one more place to scan.
+    /// Whether the game keeps saves in a prefix that exists. Never on Windows or for native games.
     fn prefix_ready(&self) -> bool {
-        self.saves_in_prefix()
-            && gameyfin_core::prefix::wine_root(&self.prefix_dir)
-                .join("drive_c")
-                .is_dir()
+        self.saves_in_prefix() && prefix::drive_c(&self.prefix_dir).is_dir()
     }
 
     /// Whether this game's saves live inside a Wine prefix rather than in the Linux home.
@@ -107,15 +96,13 @@ impl GameContext {
         !cfg!(windows) && self.runs_as_windows == Some(true)
     }
 
-    /// When the current install began. The prefix counts, since it is made before an installer
-    /// runs, and that installer may start the game and write saves before the install is recorded.
+    /// When this install began. The prefix counts, as an installer may start the game.
     fn install_began(&self) -> Option<time::OffsetDateTime> {
-        let installed = self.installed_at.as_deref().and_then(|at| {
-            time::OffsetDateTime::parse(at, &time::format_description::well_known::Rfc3339).ok()
-        });
+        let installed = self.installed_at.as_deref();
+        let installed = installed.and_then(|at| time::OffsetDateTime::parse(at, &Rfc3339).ok());
         let prefix_made = self
             .saves_in_prefix()
-            .then(|| gameyfin_core::prefix::wine_root(&self.prefix_dir).join("drive_c"))
+            .then(|| prefix::drive_c(&self.prefix_dir))
             .and_then(|drive| std::fs::metadata(drive).and_then(|m| m.created()).ok())
             .map(time::OffsetDateTime::from);
         match (installed, prefix_made) {
@@ -125,8 +112,7 @@ impl GameContext {
     }
 }
 
-/// Whether a game runs as a Windows program here, deciding where saves live and how they are
-/// tagged. `None` rather than a guess: a wrong tag makes another machine refuse the save.
+/// Whether a game runs as a Windows program here. `None` over a guess, which would mistag saves.
 fn runs_as_windows(record: &GameRecord, install_dir: &Path, prefix_dir: &Path) -> Option<bool> {
     // Everything runs as a Windows program on Windows, and `needs_proton` says so too.
     if cfg!(windows) {
@@ -144,10 +130,7 @@ fn runs_as_windows(record: &GameRecord, install_dir: &Path, prefix_dir: &Path) -
         return Some(gameyfin_core::needs_proton(Path::new(executable)));
     }
     // A prefix that has been booted means this game has already run as Windows here.
-    if gameyfin_core::prefix::wine_root(prefix_dir)
-        .join("drive_c")
-        .is_dir()
-    {
+    if prefix::drive_c(prefix_dir).is_dir() {
         return Some(true);
     }
     match record.saves.platform {
@@ -193,15 +176,14 @@ async fn context(state: &AppState, game_id: i64) -> CommandResult<GameContext> {
     })
 }
 
-/// This PC's folders behind each synthetic root, in the order Ludusavi tries them. A Proton game's
-/// travelling home is the prefix's, so its save crosses to Windows; the machine's own follows.
+/// This PC's folders behind each synthetic root, in Ludusavi's order. The prefix's home first.
 fn portable_roots(context: &GameContext) -> Vec<(PathBuf, String)> {
     use gameyfin_saves::config::{DOCUMENTS_TARGET, HOME_TARGET, HOST_HOME_TARGET, INSTALL_TARGET};
 
     let mut roots = vec![(real(&context.install_dir), INSTALL_TARGET.to_string())];
     let prefix_home = context
         .prefix_ready()
-        .then(|| gameyfin_core::prefix::prefix_home(&context.prefix_dir))
+        .then(|| prefix::prefix_home(&context.prefix_dir))
         .flatten();
     match (prefix_home, home()) {
         (Some(prefix_home), host_home) => {
@@ -215,8 +197,7 @@ fn portable_roots(context: &GameContext) -> Vec<(PathBuf, String)> {
             }
         }
         (None, Some(host_home)) => {
-            // Ahead of the home, being inside it or not: a moved one would otherwise travel by
-            // its own path, and land in a folder a prefix's game never reads.
+            // Ahead of the home: a moved Documents would otherwise travel by its own path.
             if let Some(documents) = documents_folder()
                 .map(|documents| real(&documents))
                 .filter(|documents| *documents != real(&host_home.join("Documents")))
@@ -230,8 +211,7 @@ fn portable_roots(context: &GameContext) -> Vec<(PathBuf, String)> {
     roots
 }
 
-/// Folders of a prefix's home that plain Wine links into the Linux home, such as Documents, with
-/// where each leads. Proton makes real folders, so its prefixes have none.
+/// Folders of a prefix's home that Wine links into the Linux home. Proton makes real ones.
 fn linked_folders(prefix_home: &Path) -> Vec<(String, PathBuf)> {
     let Ok(entries) = std::fs::read_dir(prefix_home) else {
         return Vec::new();
@@ -250,8 +230,7 @@ fn linked_folders(prefix_home: &Path) -> Vec<(String, PathBuf)> {
     linked
 }
 
-/// Where a restore puts files kept in a Linux home on a PC that has none for this game, as when
-/// a Proton save reaches Windows. Set aside rather than failing the restore over files it never reads.
+/// Where a restore puts files from a Linux home on a PC without one for this game.
 fn unplaced_dir(context: &GameContext) -> PathBuf {
     context
         .saves_root
@@ -259,8 +238,7 @@ fn unplaced_dir(context: &GameContext) -> PathBuf {
         .join(context.game_id.to_string())
 }
 
-/// Where Windows keeps Documents, which OneDrive or the user can move out of the profile. Games
-/// ask Windows for it, so a save there has to travel as the profile's Documents.
+/// Windows' Documents, which can be moved out of the profile but has to travel as part of it.
 #[cfg(windows)]
 fn documents_folder() -> Option<PathBuf> {
     use std::os::windows::ffi::OsStringExt;
@@ -298,8 +276,7 @@ fn documents_folder() -> Option<PathBuf> {
     None
 }
 
-/// `path` with the first root it sits under swapped for that root's partner, or `None` when it sits
-/// under none. Separators are compared as `/`, and case is ignored on Windows.
+/// `path` with its root swapped for that root's partner, `None` under none of them.
 fn rebase<'a>(path: &str, pairs: impl IntoIterator<Item = (String, &'a str)>) -> Option<String> {
     let path = path.replace('\\', "/");
     for (from, to) in pairs {
@@ -321,8 +298,7 @@ fn rebase<'a>(path: &str, pairs: impl IntoIterator<Item = (String, &'a str)>) ->
     None
 }
 
-/// Beside Ludusavi's backup in the archive, which ignores it: what this PC was told by hand, so
-/// another PC need not be told again.
+/// Beside the backup in the archive: folders set by hand, so another PC knows them too.
 const CARRIED_FILE: &str = "gameyfin.json";
 
 #[derive(Debug, Default, Serialize, serde::Deserialize)]
@@ -362,8 +338,7 @@ async fn write_carried(context: &GameContext) {
     }
 }
 
-/// The hand-set folders a downloaded save carries, as paths on this PC. A path under no synthetic
-/// root is kept only if it exists here.
+/// The hand-set folders a save carries, as paths here. Others are kept only if they exist.
 fn read_carried(context: &GameContext) -> Vec<String> {
     let Ok(text) = std::fs::read_to_string(context.staging.join(CARRIED_FILE)) else {
         return Vec::new();
@@ -405,14 +380,12 @@ async fn adopt_carried(state: &AppState, context: &GameContext) {
         .await;
 }
 
-/// The path as the filesystem resolves it: Ludusavi reports real paths, so a redirect through a
-/// symlink (`/home` on ostree) never matches.
+/// The real path, as Ludusavi reports those and a redirect through a symlink never matches.
 fn real(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// A helper run, holding the shared-config lock. One config directory serves every game,
-/// since each copy carries the 17 MB manifest, so its file is rewritten per game.
+/// A helper run, holding the lock on the one config folder that every game shares.
 struct LudusaviSession {
     _guard: tokio::sync::OwnedMutexGuard<()>,
     tool: Ludusavi,
@@ -432,7 +405,7 @@ fn ludusavi_config_dir(app_config: &Path) -> PathBuf {
 
 /// A user-installed helper wins: the bundled one is read-only in a Flatpak or system install.
 fn ludusavi_binary(app: &AppHandle, app_config: &Path) -> CommandResult<PathBuf> {
-    if let Some(installed) = gameyfin_core::save_tool::installed(app_config) {
+    if let Some(installed) = save_tool::installed(app_config) {
         return Ok(installed.binary);
     }
     crate::sidecar::bundled(app, "ludusavi")
@@ -514,8 +487,7 @@ impl Resolution {
     }
 }
 
-/// Identifies a game, running the search once per version of the game database and remembering
-/// the answer: it costs four subprocesses, and an unrecognised game would repeat that on every refresh.
+/// Identifies a game once per database version, since a search costs four subprocesses.
 async fn resolve_saves(
     app: &AppHandle,
     state: &AppState,
@@ -568,13 +540,17 @@ async fn remember_title(state: &AppState, game_id: i64, title: &str) {
         .await;
 }
 
-/// The title Ludusavi answered under. It follows an alias when the database has renamed a game,
-/// and that name is the one to keep using.
+/// The title Ludusavi answered under, which differs when the database renamed a game.
 fn answered_title<'a>(scan: &'a ApiOutput<ScanGame>, asked: &'a str) -> &'a str {
     if scan.games.contains_key(asked) {
         return asked;
     }
     scan.games.keys().next().map_or(asked, String::as_str)
+}
+
+fn keeps_registry(scan: &ApiOutput<ScanGame>) -> bool {
+    let mut games = scan.games.values();
+    games.any(|game| game.registry_kept().next().is_some())
 }
 
 /// The title the newest stored version that names one was filed under.
@@ -584,12 +560,8 @@ async fn stored_title(state: &AppState, game_id: i64) -> Option<String> {
         return None;
     }
     let store = store_for(state, &settings).await.ok()?;
-    store
-        .list(game_id)
-        .await
-        .ok()?
-        .into_iter()
-        .find_map(|version| version.ludusavi_title)
+    let versions = store.list(game_id).await.ok()?;
+    versions.into_iter().find_map(|v| v.ludusavi_title)
 }
 
 /// Runs the database search and remembers the answer.
@@ -602,7 +574,6 @@ async fn identify(
     let identity = GameIdentity {
         title: context.title.clone(),
         steam_app_id: context.steam_app_id,
-        gog_id: None,
     };
     let resolved = gameyfin_saves::resolve(&ludusavi, &identity)
         .await
@@ -643,7 +614,7 @@ async fn identify(
 
 /// When the game database was last written. Ludusavi leaves the file alone when nothing changed.
 fn manifest_stamp(state: &AppState) -> Option<String> {
-    gameyfin_core::save_tool::manifest_info(&ludusavi_config_dir(&state.config_dir()))
+    save_tool::manifest_info(&ludusavi_config_dir(&state.config_dir()))
         .and_then(|info| info.updated_at)
 }
 
@@ -708,8 +679,7 @@ fn device_name(settings: &Settings) -> Option<String> {
         .or_else(hostname)
 }
 
-/// `HOSTNAME` is a shell variable, not something a desktop entry passes on, so Linux reads
-/// `/etc/hostname` instead.
+/// `HOSTNAME` is a shell variable a desktop entry lacks, so Linux reads `/etc/hostname`.
 pub(crate) fn hostname() -> Option<String> {
     if let Some(name) = std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
@@ -736,8 +706,7 @@ struct ScanSummary {
     title: String,
 }
 
-/// Runs Ludusavi into the staging directory. Packing happens at upload time, so exactly one
-/// place decides what bytes the store sees.
+/// Runs Ludusavi into the staging folder. Packing happens at upload.
 async fn back_up(
     app: &AppHandle,
     state: &AppState,
@@ -750,10 +719,7 @@ async fn back_up(
         .context("could not create the save folder")?;
     // Compared with, and replaced by, the new backup rather than uploaded beside it.
     retitle(&context.staging, title, None).context("could not prepare the save folder")?;
-    let output = match ludusavi
-        .backup(title, &context.staging, BackupFormat::Zip)
-        .await
-    {
+    let output = match ludusavi.backup(title, &context.staging).await {
         Err(gameyfin_saves::SaveError::NoMatch { .. }) => {
             return Ok(ScanSummary {
                 matched: false,
@@ -794,8 +760,7 @@ async fn back_up(
     Ok(summary)
 }
 
-/// What to say when Ludusavi could not read all of a save. It keeps what it could read and calls
-/// that a backup, which would replace a whole save with a part of one.
+/// What to say when only part of a save could be read, which must not replace a whole one.
 fn partial_backup(scan: &ApiOutput<ScanGame>) -> Option<String> {
     let failures: Vec<_> = scan.games.values().flat_map(ScanGame::failures).collect();
     let (name, reason) = failures.first()?;
@@ -886,6 +851,15 @@ async fn staged_hash(context: &GameContext) -> Option<String> {
         .unwrap_or(None)
 }
 
+/// What a store that cannot keep saves at all is shown as; the UI advises differently for each.
+fn unavailable(error: &ApiError) -> Option<SaveSyncState> {
+    match error {
+        ApiError::SaveSyncDisabled => Some(SaveSyncState::Disabled),
+        ApiError::SaveSyncUnsupported { .. } => Some(SaveSyncState::Unsupported),
+        _ => None,
+    }
+}
+
 /// A game's standing as far as it can be told without knowing what this PC changed.
 enum Standing {
     Settled(SaveSyncState),
@@ -911,14 +885,11 @@ async fn standing(app: &AppHandle, state: &AppState, game_id: i64) -> CommandRes
     let sync = sync_for(state, &context, &settings).await?;
     let versions = match sync.versions(game_id).await {
         Ok(versions) => versions,
-        // Both mean the server cannot store saves; the UI advises differently for each.
-        Err(gameyfin_api::ApiError::SaveSyncDisabled) => {
-            return Ok(Standing::Settled(SaveSyncState::Disabled))
+        Err(e) => {
+            return unavailable(&e)
+                .map(Standing::Settled)
+                .ok_or_else(|| e.into())
         }
-        Err(gameyfin_api::ApiError::SaveSyncUnsupported { .. }) => {
-            return Ok(Standing::Settled(SaveSyncState::Unsupported))
-        }
-        Err(e) => return Err(e.into()),
     };
     Ok(Standing::Open {
         context: Box::new(context),
@@ -930,11 +901,7 @@ async fn standing(app: &AppHandle, state: &AppState, game_id: i64) -> CommandRes
 /// Local change by the record of the last backup: cheap, and wrong once the record is.
 async fn recorded_change(context: &GameContext) -> bool {
     let staged = staged_hash(context).await;
-    match (&staged, &context.record_saves.last_backup_hash) {
-        (Some(current), Some(synced)) => current != synced,
-        (Some(_), None) => true,
-        _ => false,
-    }
+    staged.is_some() && staged != context.record_saves.last_backup_hash
 }
 
 pub async fn state_of(
@@ -996,38 +963,25 @@ async fn scan_local(
     }
     drop(ludusavi);
 
-    let found: Vec<_> = scan
-        .games
-        .values()
-        .flat_map(|game| game.files.iter())
-        .filter(|(_, file)| !file.failed && !file.ignored)
-        .collect();
+    let found: Vec<_> = scan.games.values().flat_map(ScanGame::live_files).collect();
     let written: Vec<_> = found
         .iter()
         .filter_map(|(path, _)| std::fs::metadata(path).and_then(|m| m.modified()).ok())
         .map(time::OffsetDateTime::from)
         .collect();
-    let newest_at = written.iter().max().and_then(|written| {
-        written
-            .format(&time::format_description::well_known::Rfc3339)
-            .ok()
-    });
+    let newest_at = written.iter().max().and_then(|at| at.format(&Rfc3339).ok());
     Ok(LocalFiles {
         present: scan.games.values().any(ScanGame::present),
-        changed: scan.games.values().any(|game| game.changed()),
+        changed: scan.games.values().any(ScanGame::changed),
         newest_at,
         oldest_at: written.iter().min().copied(),
         files: u32::try_from(found.len()).unwrap_or(u32::MAX),
-        in_registry: scan
-            .games
-            .values()
-            .any(|game| game.registry_kept().next().is_some()),
+        in_registry: keeps_registry(&scan),
         bytes: found.iter().map(|(_, file)| file.bytes).sum(),
     })
 }
 
-/// What a launch goes on: the state judged by the save files actually on disk, what those
-/// files are, the newest stored version that restores here, and what a first start should do.
+/// What a launch goes on: the state by the files on disk, and the newest version for here.
 struct LaunchView {
     state: SaveSyncState,
     local: Option<LocalFiles>,
@@ -1083,29 +1037,22 @@ async fn state_at_launch(
         Some(local) => local.changed,
         None => recorded_change(&context).await,
     };
-    let judged = save_sync::decide(&context.record_saves, &versions, local_changed, &here);
-    let judged = match (judged, &local) {
-        (judged, Some(local)) => {
-            match save_sync::missing_here(judged, newest.as_ref(), local.present) {
-                // When the files last changed, which the record of the last backup is not.
-                SaveSyncState::Conflict { local_at, remote } => SaveSyncState::Conflict {
-                    local_at: local.newest_at.clone().or(local_at),
-                    remote,
-                },
-                judged => judged,
-            }
+    let mut judged = save_sync::decide(&context.record_saves, &versions, local_changed, &here);
+    if let Some(local) = &local {
+        judged = save_sync::missing_here(judged, newest.as_ref(), local.present);
+        // When the files last changed, which the record of the last backup is not.
+        if let (SaveSyncState::Conflict { local_at, .. }, Some(at)) =
+            (&mut judged, &local.newest_at)
+        {
+            *local_at = Some(at.clone());
         }
-        (judged, None) => judged,
-    };
+    }
 
-    // A PC that never synced has nothing to compare against, so a first start settles which
-    // stored save to use.
-    let first_start = match &newest {
-        Some(newest) if save_sync::never_synced(&context.record_saves) => {
-            Some(save_sync::first_start(&context.record_saves, &newest.id))
-        }
-        _ => None,
-    };
+    // A PC that never synced has no base, so a first start settles which save to use.
+    let first_start = newest
+        .as_ref()
+        .filter(|_| save_sync::never_synced(&context.record_saves))
+        .map(|newest| save_sync::first_start(&context.record_saves, &newest.id));
     Ok(LaunchView {
         state: judged,
         local,
@@ -1160,22 +1107,6 @@ pub enum SaveSyncPhase {
     },
 }
 
-impl SaveSyncPhase {
-    /// Whether this is the end of it, so the window knows to close itself.
-    fn is_final(&self) -> bool {
-        matches!(
-            self,
-            SaveSyncPhase::Done { .. }
-                | SaveSyncPhase::Skipped
-                | SaveSyncPhase::Offline
-                | SaveSyncPhase::KeptLocal
-                | SaveSyncPhase::Asking
-                | SaveSyncPhase::Restored { .. }
-                | SaveSyncPhase::Failed { .. }
-        )
-    }
-}
-
 /// What the window around a launch or an exit is told.
 #[derive(Debug, Clone, Serialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
@@ -1191,8 +1122,7 @@ pub struct SaveSyncProgress {
     pub blocking: bool,
 }
 
-/// Reports an automatic sync's progress and carries a skip, which is read between steps so it
-/// never interrupts anything.
+/// Reports an automatic sync's progress. A skip is read between steps, never mid-write.
 pub struct SyncWatch {
     app: AppHandle,
     game_id: i64,
@@ -1209,21 +1139,19 @@ impl SyncWatch {
         title: String,
         moment: SyncMoment,
     ) -> Self {
+        let skips = state.save_skips();
+        // A Skip pressed too late for the last sync must not stop this one.
+        crate::state::lock(&skips).remove(&game_id);
         Self {
             app: app.clone(),
             game_id,
             title,
             moment,
-            skips: state.save_skips(),
+            skips,
         }
     }
 
     fn say(&self, phase: SaveSyncPhase, skippable: bool, blocking: bool) {
-        if phase.is_final() {
-            // Cleared here rather than at the next launch: a skip left behind would stop a
-            // sync the user never asked to stop.
-            crate::state::lock(&self.skips).remove(&self.game_id);
-        }
         // The window shows these too, but a game that just closed may have left it hidden.
         let (app, game_id, title) = (self.app.clone(), self.game_id, self.title.clone());
         match &phase {
@@ -1265,6 +1193,11 @@ impl SyncWatch {
 
     fn finish(&self, phase: SaveSyncPhase) {
         self.say(phase, false, false);
+    }
+
+    fn fail(&self, message: impl ToString) {
+        let message = message.to_string();
+        self.finish(SaveSyncPhase::Failed { message });
     }
 
     /// Stops the launch on a failure the user has to answer before the game starts.
@@ -1323,8 +1256,7 @@ pub struct SaveOverviewRow {
     pub local_only: bool,
 }
 
-/// How many games are asked about at once. The store is a server or a share, so this is
-/// about not opening a hundred connections rather than about local work.
+/// How many games are asked about at once, to spare the store a hundred connections.
 const OVERVIEW_CONCURRENCY: usize = 8;
 
 /// A game the Saves list shows, before its stored versions are known.
@@ -1355,8 +1287,7 @@ impl Listed {
     }
 }
 
-/// Every game's save status in one pass. Never runs the helper, so a large library costs only
-/// cheap store listings, asked in parallel.
+/// Every game's save status in one pass. Never runs the helper, so it stays cheap.
 #[tauri::command]
 pub async fn save_overview(
     state: State<'_, AppState>,
@@ -1402,10 +1333,9 @@ async fn overview(state: &AppState, scope: SaveScope) -> CommandResult<Vec<SaveO
             .collect());
     }
 
-    let unread = |e: &gameyfin_api::ApiError| format!("Could not check the stored saves: {e}");
+    let unread = |e: &ApiError| format!("Could not check the stored saves: {e}");
     let store: Arc<dyn SaveStore> = Arc::from(store_for(state, &settings).await?);
-    // Every store can say which games it holds anything for in one listing, so most of the
-    // library needs no request at all. An empty or failed answer means "ask about all of them".
+    // One listing says which games have saves. Empty or failed means ask about all.
     let mut unanswered = None;
     let held: Option<HashSet<i64>> = match store.games().await {
         Ok(games) if !games.is_empty() => Some(games.into_iter().collect()),
@@ -1420,7 +1350,7 @@ async fn overview(state: &AppState, scope: SaveScope) -> CommandResult<Vec<SaveO
     };
 
     let mut listings: HashMap<i64, Result<Vec<SaveVersion>, String>> = HashMap::new();
-    let mut unavailable: Option<SaveSyncState> = None;
+    let mut no_store: Option<SaveSyncState> = None;
     let semaphore = Arc::new(tokio::sync::Semaphore::new(OVERVIEW_CONCURRENCY));
     let mut tasks = tokio::task::JoinSet::new();
     for game in &wanted {
@@ -1446,16 +1376,13 @@ async fn overview(state: &AppState, scope: SaveScope) -> CommandResult<Vec<SaveO
             Ok(versions) => {
                 listings.insert(game_id, Ok(versions));
             }
-            // Both mean the whole store cannot answer, so the rest of the sweep is pointless.
-            Err(gameyfin_api::ApiError::SaveSyncDisabled) => {
-                unavailable = Some(SaveSyncState::Disabled);
-                tasks.abort_all();
-            }
-            Err(gameyfin_api::ApiError::SaveSyncUnsupported { .. }) => {
-                unavailable = Some(SaveSyncState::Unsupported);
-                tasks.abort_all();
-            }
             Err(e) => {
+                if let Some(state) = unavailable(&e) {
+                    // The whole store cannot answer, so the rest of the sweep is pointless.
+                    no_store = Some(state);
+                    tasks.abort_all();
+                    continue;
+                }
                 tracing::warn!(game_id, error = %e, "could not list saves");
                 listings.insert(game_id, Err(unread(&e)));
             }
@@ -1472,7 +1399,7 @@ async fn overview(state: &AppState, scope: SaveScope) -> CommandResult<Vec<SaveO
         if scope == SaveScope::WithSaves && !game.installed && !has_saves {
             continue;
         }
-        if let (Some(state), false) = (&unavailable, game.refused) {
+        if let (Some(state), false) = (&no_store, game.refused) {
             rows.push(game.unread(state.clone()));
             continue;
         }
@@ -1488,11 +1415,7 @@ async fn overview(state: &AppState, scope: SaveScope) -> CommandResult<Vec<SaveO
         let context = context(state, game.id).await?;
         let saves = &context.record_saves;
         let staged = staged_hash(&context).await;
-        let local_changed = match (&staged, &saves.last_backup_hash) {
-            (Some(current), Some(synced)) => current != synced,
-            (Some(_), None) => true,
-            _ => false,
-        };
+        let local_changed = staged.is_some() && staged != saves.last_backup_hash;
         let sync_state = if game.refused && staged.is_some() {
             // Never uploaded, so the backup on this PC is as far as it gets.
             SaveSyncState::LocalNewer {
@@ -1507,11 +1430,7 @@ async fn overview(state: &AppState, scope: SaveScope) -> CommandResult<Vec<SaveO
             newest_at: newest.and_then(|v| v.created_at.clone()),
             newest_device: newest.and_then(|v| v.device_name.clone()),
             size_bytes: newest.map_or(0, |v| v.size_bytes),
-            remote_platform: newest.map(|v| {
-                v.platform
-                    .parse::<SavePlatform>()
-                    .unwrap_or(SavePlatform::Unknown)
-            }),
+            remote_platform: newest.map(platform_of),
             identified: saves.ludusavi_title.is_some() || !saves.custom_paths.is_empty(),
             game_id: game.id,
             title: game.title,
@@ -1536,13 +1455,15 @@ pub async fn list_save_versions(
     state: State<'_, AppState>,
     game_id: i64,
 ) -> CommandResult<Vec<OfferedSave>> {
+    offered_saves(&state, game_id).await
+}
+
+async fn offered_saves(state: &AppState, game_id: i64) -> CommandResult<Vec<OfferedSave>> {
     let settings = state.settings();
-    let context = context(&state, game_id).await?;
+    let context = context(state, game_id).await?;
     let here = context.here(&settings);
-    Ok(store_for(&state, &settings)
-        .await?
-        .list(game_id)
-        .await?
+    let versions = store_for(state, &settings).await?.list(game_id).await?;
+    Ok(versions
         .into_iter()
         .map(|version| OfferedSave {
             restorable: save_sync::restorable_here(&version, &here),
@@ -1558,8 +1479,7 @@ pub async fn delete_save_versions(
     game_id: i64,
     save_ids: Vec<String>,
 ) -> CommandResult<()> {
-    let settings = state.settings();
-    let store = store_for(&state, &settings).await?;
+    let store = store_for(&state, &state.settings()).await?;
     for id in &save_ids {
         store.delete(game_id, id).await?;
     }
@@ -1582,19 +1502,15 @@ pub async fn set_save_locked(
     save_id: String,
     locked: bool,
 ) -> CommandResult<()> {
-    let settings = state.settings();
-    store_for(&state, &settings)
-        .await?
-        .set_locked(game_id, &save_id, locked)
-        .await?;
-    Ok(())
+    let store = store_for(&state, &state.settings()).await?;
+    Ok(store.set_locked(game_id, &save_id, locked).await?)
 }
 
 /// Deletes every stored save, for every game, as the server's saves page can.
 #[tauri::command]
 pub async fn delete_all_saves(state: State<'_, AppState>) -> CommandResult<u32> {
-    let settings = state.settings();
-    let deleted = store_for(&state, &settings).await?.delete_all().await?;
+    let store = store_for(&state, &state.settings()).await?;
+    let deleted = store.delete_all().await?;
     let mut by_game: HashMap<i64, Vec<String>> = HashMap::new();
     for version in &deleted {
         by_game
@@ -1729,13 +1645,12 @@ async fn do_backup(
         }
         // Judged against what restores here, so "keep the other save" never offers one that cannot.
         UploadOutcome::Conflict { remote, .. } => {
-            let remote_platform = remote.platform.parse().unwrap_or(SavePlatform::Unknown);
+            let platform = platform_of(&remote);
             let usable = if save_sync::restorable_here(&remote, &here) {
                 Some(remote)
             } else {
-                save_sync::newest_usable(&versions, &here)
-                    .cloned()
-                    .map(Box::new)
+                let newest = save_sync::newest_usable(&versions, &here);
+                newest.cloned().map(Box::new)
             };
             match usable {
                 Some(remote) => SaveSyncState::Conflict {
@@ -1744,13 +1659,17 @@ async fn do_backup(
                 },
                 None => SaveSyncState::PlatformMismatch {
                     local: context.platform(),
-                    remote: remote_platform,
+                    remote: platform,
                 },
             }
         }
     };
     emit_state(app, game_id, &next);
     Ok(next)
+}
+
+fn platform_of(version: &SaveVersion) -> SavePlatform {
+    version.platform.parse().unwrap_or(SavePlatform::Unknown)
 }
 
 const NOT_FROM_HERE: &str = "That save was made on another system and does not restore onto this \
@@ -1821,8 +1740,7 @@ async fn do_restore(
 
     let versions = sync.versions(game_id).await?;
     let here = context.here(&settings);
-    // An older version restored by hand counts as based on the newest, or the next launch
-    // would restore the newest right over it.
+    // Based on the newest, or the next launch would restore that right over it.
     let newest_id = save_sync::newest_usable(&versions, &here).map(|v| v.id.clone());
     let version = match save_id {
         Some(id) => versions
@@ -1847,8 +1765,7 @@ async fn do_restore(
     sync.fetch(game_id, &version.id).await?;
     adopt_carried(state, &context).await;
 
-    // The last moment stopping costs nothing: the archive is downloaded but no file of the
-    // game's has been touched.
+    // The last moment a stop costs nothing: no file of the game's was touched yet.
     if watch.is_some_and(SyncWatch::skipped) {
         tracing::info!(game_id, "the restore was skipped before it started");
         return Ok(RestoreReport::untouched(SaveSyncState::RemoteNewer {
@@ -1865,8 +1782,7 @@ async fn do_restore(
     let restored = restore_staged(state, &context, &ludusavi, &title, &version, false).await?;
     drop(ludusavi);
 
-    // Ludusavi reports these as handled. Outside a sandbox the write fails; inside a Flatpak
-    // it lands in scratch space that vanishes, so the game never sees the save either way.
+    // Ludusavi calls these handled, but in a Flatpak they land in scratch space.
     let misplaced: Vec<&str> = restored
         .games
         .values()
@@ -1919,10 +1835,7 @@ async fn do_restore(
             ));
         }
     }
-    let in_registry = restored
-        .games
-        .values()
-        .any(|game| game.registry_kept().next().is_some());
+    let in_registry = keeps_registry(&restored);
     // Ludusavi calls this a success, and recording it as one would bury the stored save.
     if placed.is_empty() && !in_registry {
         return Err(CommandError::msg(NOTHING_RESTORED));
@@ -2114,7 +2027,7 @@ pub struct SaveLocations {
 /// Where games keep saves by convention, with how deep the game's own folder can sit.
 fn save_roots(context: &GameContext) -> Vec<(PathBuf, usize)> {
     let windows_home = if context.saves_in_prefix() {
-        gameyfin_core::prefix::prefix_home(&context.prefix_dir)
+        prefix::prefix_home(&context.prefix_dir)
     } else if cfg!(windows) {
         home()
     } else {
@@ -2158,8 +2071,7 @@ const GENERIC_FOLDERS: &[&str] = &[
     "nvidia",
 ];
 
-/// Whether a folder name is close enough to the title to offer, e.g. "Witcher 3" for
-/// "The Witcher 3: Wild Hunt". Both sides already [`comparable`].
+/// Whether a folder name is close enough to the title to offer. Both [`comparable`].
 fn named_like(title: &str, folder: &str) -> bool {
     const SHORTEST: usize = 5;
     if GENERIC_FOLDERS.contains(&folder) {
@@ -2170,8 +2082,7 @@ fn named_like(title: &str, folder: &str) -> bool {
         || (title.len() >= SHORTEST && folder.contains(title))
 }
 
-/// Folders under `roots` named like `title`, shallowest first. Bounded, since AppData can hold
-/// thousands of folders.
+/// Folders under `roots` named like `title`, shallowest first. Bounded, as AppData is huge.
 fn folders_named_like(title: &str, roots: &[(PathBuf, usize)]) -> Vec<String> {
     const MOST_VISITED: usize = 5000;
     const MOST_FOUND: usize = 5;
@@ -2206,14 +2117,13 @@ fn folders_named_like(title: &str, roots: &[(PathBuf, usize)]) -> Vec<String> {
     found
 }
 
-/// Only folders that exist: opening one that does not is refused, and offering to browse
-/// into nothing is worse than not offering.
-fn existing(path: PathBuf) -> Option<String> {
+/// Only folders that exist, since opening others is refused.
+fn existing(path: impl AsRef<Path>) -> Option<String> {
+    let path = path.as_ref();
     path.is_dir().then(|| path.to_string_lossy().into_owned())
 }
 
-/// Where a game's saves are. `probe` runs a scan, which takes the helper's lock, so only the
-/// dialog asks for it.
+/// Where a game's saves are. `probe` scans, which takes the lock, so only the dialog asks.
 #[tauri::command]
 pub async fn save_locations(
     app: AppHandle,
@@ -2222,14 +2132,12 @@ pub async fn save_locations(
     probe: bool,
 ) -> CommandResult<SaveLocations> {
     let context = context(&state, game_id).await?;
-    let wine_root = gameyfin_core::prefix::wine_root(&context.prefix_dir);
-
     let mut locations = SaveLocations {
-        saves_root: existing(context.saves_root.clone()),
-        staging: existing(context.staging.clone()),
-        prefix_home: gameyfin_core::prefix::prefix_home(&context.prefix_dir).and_then(existing),
-        prefix_drive_c: existing(wine_root.join("drive_c")),
-        install_dir: existing(context.install_dir.clone()),
+        saves_root: existing(&context.saves_root),
+        staging: existing(&context.staging),
+        prefix_home: prefix::prefix_home(&context.prefix_dir).and_then(existing),
+        prefix_drive_c: existing(prefix::drive_c(&context.prefix_dir)),
+        install_dir: existing(&context.install_dir),
         home: home().and_then(existing),
         saves_in_prefix: context.saves_in_prefix(),
         detected: Vec::new(),
@@ -2254,13 +2162,9 @@ pub async fn save_locations(
             let mut folders: Vec<String> = Vec::new();
             for file in scan.games.values().flat_map(|game| game.files.keys()) {
                 // The folder, not the file: it is what a file manager can be pointed at.
-                let Some(folder) = Path::new(file).parent().map(Path::to_path_buf) else {
-                    continue;
-                };
-                if let Some(folder) = existing(folder) {
-                    if !folders.contains(&folder) {
-                        folders.push(folder);
-                    }
+                let folder = Path::new(file).parent().and_then(existing);
+                if let Some(folder) = folder.filter(|folder| !folders.contains(folder)) {
+                    folders.push(folder);
                 }
             }
             locations.detected = folders;
@@ -2313,8 +2217,7 @@ fn comparable(title: &str) -> String {
         .collect()
 }
 
-/// Everything on this PC the save database recognises. Its own config directory and lock keep a
-/// whole-machine scan from delaying a launch.
+/// Every known save on this PC. Its own config and lock, so no launch waits for it.
 #[tauri::command]
 pub async fn scan_this_pc(
     app: AppHandle,
@@ -2328,8 +2231,7 @@ pub async fn scan_this_pc(
     let scan_config = app_config.join("ludusavi-scan");
     let staging = scan_config.join("preview");
     let mut builder = ConfigBuilder::new(&staging);
-    // No redirects: a preview reports where files are, and a rewritten path would name a
-    // folder that does not exist on this machine.
+    // No redirects: a rewritten path would name a folder that is not here.
     if let Some(steam) = home().and_then(|home| gameyfin_core::steam::root(&home)) {
         builder = builder.root(
             gameyfin_saves::config::RootStore::Steam,
@@ -2342,12 +2244,9 @@ pub async fn scan_this_pc(
         let Ok(entries) = std::fs::read_dir(&prefixes) else {
             continue;
         };
-        for prefix in entries.flatten().map(|e| e.path()) {
-            if gameyfin_core::prefix::wine_root(&prefix)
-                .join("drive_c")
-                .is_dir()
-            {
-                builder = builder.wine_prefix(&prefix);
+        for made in entries.flatten().map(|e| e.path()) {
+            if prefix::drive_c(&made).is_dir() {
+                builder = builder.wine_prefix(&made);
             }
         }
     }
@@ -2375,7 +2274,7 @@ pub async fn scan_this_pc(
     let scan = ludusavi
         .preview_all(&staging)
         .await
-        .map_err(|e| CommandError::msg(format!("could not scan for saves: {e}")))?;
+        .context("could not scan for saves")?;
 
     // What the library can be matched against, without asking the helper again.
     let games = state.games().await.unwrap_or_default();
@@ -2436,8 +2335,7 @@ pub async fn detected_device_name() -> CommandResult<Option<String>> {
     Ok(hostname())
 }
 
-/// Checks the configured store answers, so a wrong path is caught at setup rather than
-/// after a play session.
+/// Checks the configured store answers, so a wrong path is caught at setup.
 #[tauri::command]
 pub async fn test_save_store(state: State<'_, AppState>) -> CommandResult<String> {
     let settings = state.settings();
@@ -2456,8 +2354,7 @@ pub async fn test_save_store(state: State<'_, AppState>) -> CommandResult<String
     }
 }
 
-/// There is no capability route, so listing a real game's saves is the probe: the 404 that
-/// means "no save sync here" is only distinguishable when the game exists.
+/// Listing a real game's saves is the probe: only then does a 404 mean no save sync.
 async fn test_server_saves(
     state: &AppState,
     store: &dyn SaveStore,
@@ -2471,13 +2368,13 @@ async fn test_server_saves(
     };
     match store.list(game.id).await {
         Ok(_) => Ok(format!("{description} supports save sync.")),
-        Err(gameyfin_api::ApiError::SaveSyncUnsupported { endpoint, status }) => {
+        Err(ApiError::SaveSyncUnsupported { endpoint, status }) => {
             Err(CommandError::msg(format!(
                 "{description} does not support save sync: {endpoint} returned HTTP {status}. Either the \
                  server predates the feature, or something in front of it answered instead of Gameyfin."
             )))
         }
-        Err(gameyfin_api::ApiError::SaveSyncDisabled) => Err(CommandError::msg(format!(
+        Err(ApiError::SaveSyncDisabled) => Err(CommandError::msg(format!(
             "{description} has save sync turned off. An administrator can enable it."
         ))),
         Err(e) if e.is_auth() => Err(CommandError::msg(format!(
@@ -2494,8 +2391,7 @@ struct MigrationProgress {
     total: usize,
 }
 
-/// Copies saves from another location into the one in use. The source is never touched, and
-/// anything already at the destination is skipped, so a failed run can be repeated.
+/// Copies saves from another store. Skips what is there, so a failed run can be repeated.
 #[tauri::command]
 pub async fn migrate_saves(
     app: AppHandle,
@@ -2546,18 +2442,13 @@ async fn bundled_version(app: &AppHandle) -> Option<String> {
     // Without this the settings screen flashes a console window every time it opens.
     #[cfg(windows)]
     {
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
+        command.creation_flags(gameyfin_core::process::CREATE_NO_WINDOW);
     }
     let output = command.output().await.ok()?;
     // "ludusavi 0.31.0", against releases tagged with a leading v.
     let text = String::from_utf8_lossy(&output.stdout);
-    let version = text.split_whitespace().nth(1)?.trim().to_string();
-    Some(if version.starts_with('v') {
-        version
-    } else {
-        format!("v{version}")
-    })
+    let version = text.split_whitespace().nth(1)?;
+    Some(format!("v{}", version.trim_start_matches('v')))
 }
 
 /// How many past versions of the save helper are offered.
@@ -2567,18 +2458,18 @@ const SAVE_TOOL_CHOICES: usize = 10;
 pub async fn save_tool_status(
     app: AppHandle,
     state: State<'_, AppState>,
-) -> CommandResult<gameyfin_core::save_tool::SaveToolStatus> {
+) -> CommandResult<save_tool::SaveToolStatus> {
     let config_dir = state.config_dir();
     // An unreachable feed must not stop the screen showing what is installed.
-    let releases = gameyfin_core::save_tool::releases(&state.http(), SAVE_TOOL_CHOICES)
+    let releases = save_tool::releases(&state.http(), SAVE_TOOL_CHOICES)
         .await
         .unwrap_or_else(|e| {
             tracing::warn!(error = %e, "could not check for a save helper update");
             Vec::new()
         });
-    Ok(gameyfin_core::save_tool::SaveToolStatus {
-        manifest: gameyfin_core::save_tool::manifest_info(&ludusavi_config_dir(&config_dir)),
-        installed: gameyfin_core::save_tool::installed(&config_dir),
+    Ok(save_tool::SaveToolStatus {
+        manifest: save_tool::manifest_info(&ludusavi_config_dir(&config_dir)),
+        installed: save_tool::installed(&config_dir),
         bundled: bundled_version(&app).await,
         available: releases.iter().map(|r| r.version.clone()).collect(),
         latest: releases.into_iter().next(),
@@ -2590,7 +2481,7 @@ pub async fn ensure_manifest(app: AppHandle) {
     let state = app.state::<AppState>();
     let app_config = state.config_dir();
     let config_dir = ludusavi_config_dir(&app_config);
-    if gameyfin_core::save_tool::manifest_info(&config_dir).is_some() {
+    if save_tool::manifest_info(&config_dir).is_some() {
         return;
     }
     let Ok(binary) = ludusavi_binary(&app, &app_config) else {
@@ -2619,7 +2510,7 @@ pub async fn ensure_manifest(app: AppHandle) {
 pub async fn update_save_manifest(
     app: AppHandle,
     state: State<'_, AppState>,
-) -> CommandResult<gameyfin_core::save_tool::ManifestInfo> {
+) -> CommandResult<save_tool::ManifestInfo> {
     let app_config = state.config_dir();
     let config_dir = ludusavi_config_dir(&app_config);
     tokio::fs::create_dir_all(&config_dir)
@@ -2633,7 +2524,7 @@ pub async fn update_save_manifest(
         .await
         .context("Could not update the game database")?;
 
-    let info = gameyfin_core::save_tool::manifest_info(&config_dir)
+    let info = save_tool::manifest_info(&config_dir)
         .ok_or_else(|| CommandError::msg("The game database is still missing after the update."))?;
     let _ = app.emit("save-tool-changed", ());
     Ok(info)
@@ -2645,8 +2536,8 @@ pub async fn install_save_tool(
     app: AppHandle,
     state: State<'_, AppState>,
     version: Option<String>,
-) -> CommandResult<gameyfin_core::save_tool::InstalledSaveTool> {
-    let releases = gameyfin_core::save_tool::releases(&state.http(), SAVE_TOOL_CHOICES)
+) -> CommandResult<save_tool::InstalledSaveTool> {
+    let releases = save_tool::releases(&state.http(), SAVE_TOOL_CHOICES)
         .await
         .context("could not look up the save helper")?;
     let release = match &version {
@@ -2657,7 +2548,7 @@ pub async fn install_save_tool(
 
     tracing::info!(version = %release.version, "installing the save helper");
     let downloader = gameyfin_core::Downloader::new(state.transfer_http());
-    let installed = gameyfin_core::save_tool::install(
+    let installed = save_tool::install(
         &state.config_dir(),
         &release,
         &downloader,
@@ -2672,7 +2563,7 @@ pub async fn install_save_tool(
 /// Drops a user-installed helper, falling back to the bundled one.
 #[tauri::command]
 pub async fn remove_save_tool(app: AppHandle, state: State<'_, AppState>) -> CommandResult<()> {
-    gameyfin_core::save_tool::remove(&state.config_dir())
+    save_tool::remove(&state.config_dir())
         .await
         .context("could not remove it")?;
     let _ = app.emit("save-tool-changed", ());
@@ -2715,19 +2606,7 @@ async fn pull_offer(
     title: &str,
     local: Option<&LocalFiles>,
 ) -> CommandResult<Option<SavePullOffer>> {
-    let settings = state.settings();
-    let context = context(state, game_id).await?;
-    let here = context.here(&settings);
-    let versions: Vec<OfferedSave> = store_for(state, &settings)
-        .await?
-        .list(game_id)
-        .await?
-        .into_iter()
-        .map(|version| OfferedSave {
-            restorable: save_sync::restorable_here(&version, &here),
-            version,
-        })
-        .collect();
+    let versions = offered_saves(state, game_id).await?;
     if !versions.iter().any(|offered| offered.restorable) {
         return Ok(None);
     }
@@ -2744,8 +2623,7 @@ async fn pull_offer(
     }))
 }
 
-/// Both PCs moved since they last synced, put to the user where the sync ran into it. At launch
-/// the dialog starts the game once answered.
+/// Both PCs moved since the last sync, so the user is asked. The dialog then starts the game.
 #[derive(Debug, Clone, Serialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -2787,8 +2665,7 @@ pub enum LaunchGate {
     AwaitingSaveDecision,
 }
 
-/// Restores a newer save before the game starts, judged by the save files on disk. Only a
-/// restore that failed holds the game; every other outcome is shown and the game starts.
+/// Restores a newer save before the start. Only a failed restore holds the game.
 pub async fn before_launch(app: &AppHandle, state: &AppState, game_id: i64) -> LaunchGate {
     let settings = state.settings();
     if !settings.save_sync_enabled || !settings.sync_saves_on_launch {
@@ -2796,7 +2673,7 @@ pub async fn before_launch(app: &AppHandle, state: &AppState, game_id: i64) -> L
     }
     // Answered in the first-start prompt a moment ago, which settled the save already.
     let answered = crate::state::lock(&state.answered_offers()).remove(&game_id);
-    if answered.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(120)) {
+    if answered.is_some_and(|at| at.elapsed() < Duration::from_secs(120)) {
         return LaunchGate::Proceed;
     }
     let title = state.title(game_id).await;
@@ -2827,9 +2704,7 @@ pub async fn before_launch(app: &AppHandle, state: &AppState, game_id: i64) -> L
         }
         Ok(Err(e)) => {
             tracing::warn!(game_id, error = %e, "could not check saves before launch");
-            watch.finish(SaveSyncPhase::Failed {
-                message: e.to_string(),
-            });
+            watch.fail(e);
             return LaunchGate::Proceed;
         }
         Err(_) => {
@@ -2838,10 +2713,7 @@ pub async fn before_launch(app: &AppHandle, state: &AppState, game_id: i64) -> L
                 seconds = LAUNCH_CHECK_TIMEOUT.as_secs(),
                 "checking saves took too long; starting with this PC's"
             );
-            watch.finish(SaveSyncPhase::Failed {
-                message: "Checking saves took too long, so the game started with this PC's saves."
-                    .into(),
-            });
+            watch.fail("Checking saves took too long, so the game started with this PC's saves.");
             return LaunchGate::Proceed;
         }
     };
@@ -2885,8 +2757,7 @@ pub async fn before_launch(app: &AppHandle, state: &AppState, game_id: i64) -> L
                         versions = offer.versions.len(),
                         "first start here; asking which save to use"
                     );
-                    // Closes this window before the prompt opens: two dialogs about one save at
-                    // once is one too many.
+                    // Closes this window first, so there are not two dialogs about one save.
                     watch.finish(SaveSyncPhase::Asking);
                     let _ = app.emit("save-pull-offer", offer);
                     return LaunchGate::AwaitingSaveDecision;
@@ -2900,9 +2771,7 @@ pub async fn before_launch(app: &AppHandle, state: &AppState, game_id: i64) -> L
                 }
                 Err(e) => {
                     tracing::warn!(game_id, error = %e, "could not list the saves to offer");
-                    watch.finish(SaveSyncPhase::Failed {
-                        message: e.to_string(),
-                    });
+                    watch.fail(e);
                     return LaunchGate::Proceed;
                 }
             }
@@ -2961,8 +2830,7 @@ pub async fn before_launch(app: &AppHandle, state: &AppState, game_id: i64) -> L
         }),
         Err(e) => {
             tracing::warn!(game_id, error = %e, "could not restore the save before launch");
-            // Playing on starts the game on an older save and uploads it over the newer one
-            // at exit, so the user decides first.
+            // Playing on would upload the older save over the newer, so ask first.
             watch.hold(e.to_string());
             return LaunchGate::AwaitingSaveDecision;
         }
@@ -2970,8 +2838,7 @@ pub async fn before_launch(app: &AppHandle, state: &AppState, game_id: i64) -> L
     LaunchGate::Proceed
 }
 
-/// Takes the stored version as synced when this PC's save files are exactly its own, as when the
-/// same save reached both machines another way. Ludusavi compares them file by file.
+/// Takes the stored version as synced when Ludusavi finds this PC's files equal to it.
 async fn adopt_if_identical(
     app: &AppHandle,
     state: &AppState,
@@ -3012,9 +2879,7 @@ async fn adopt_if_identical(
     Ok(same)
 }
 
-/// Records the answer to the first-start offer: the version to restore, or none to keep what
-/// this PC has. Keeping it builds on the newest version, so the next upload goes on top of that
-/// one, which stays in the history, instead of stopping at a conflict the user already settled.
+/// Records the first-start answer. Keeping this PC's save builds on the newest, so no conflict.
 #[tauri::command]
 pub async fn answer_save_pull_offer(
     app: AppHandle,
@@ -3034,7 +2899,7 @@ pub async fn answer_save_pull_offer(
             .library()
             .update_record(game_id, |r| r.saves.pull_offer_declined = None)
             .await;
-        crate::state::lock(&state.answered_offers()).insert(game_id, std::time::Instant::now());
+        crate::state::lock(&state.answered_offers()).insert(game_id, Instant::now());
         // In the window a launch restore uses, so where the save went is said the same way.
         SyncWatch::new(
             &app,
@@ -3063,12 +2928,11 @@ pub async fn answer_save_pull_offer(
             r.saves.pull_offer_declined = newest;
         })
         .await;
-    // Up now, so the save kept is stored before anything is played on it. A failure is not the
-    // answer's: the upload after playing tries again.
+    // Stored before anything is played on it. If it fails, the next upload tries again.
     if let Err(e) = do_backup(&app, &state, game_id, false, None).await {
         tracing::warn!(game_id, error = %e, "could not back up the save kept on this PC");
     }
-    crate::state::lock(&state.answered_offers()).insert(game_id, std::time::Instant::now());
+    crate::state::lock(&state.answered_offers()).insert(game_id, Instant::now());
     Ok(())
 }
 
@@ -3096,20 +2960,12 @@ pub async fn after_exit(app: &AppHandle, state: &AppState, game_id: i64) {
         return;
     }
 
-    // Sync is on by default and many servers predate it, so one request here spares a
-    // backup the upload would only discard.
+    // Many servers predate save sync, so one request spares a pointless backup.
     if settings.save_backend == SaveBackend::Server {
         if let Ok(store) = store_for(state, &settings).await {
-            let settled = match store.list(game_id).await {
-                Err(gameyfin_api::ApiError::SaveSyncUnsupported { .. }) => {
-                    Some(SaveSyncState::Unsupported)
-                }
-                Err(gameyfin_api::ApiError::SaveSyncDisabled) => Some(SaveSyncState::Disabled),
-                _ => None,
-            };
-            if let Some(settled) = settled {
-                watch.finish(SaveSyncPhase::Done { state: settled });
-                return;
+            let listed = store.list(game_id).await;
+            if let Some(state) = listed.err().as_ref().and_then(unavailable) {
+                return watch.finish(SaveSyncPhase::Done { state });
             }
         }
     }
@@ -3132,9 +2988,7 @@ pub async fn after_exit(app: &AppHandle, state: &AppState, game_id: i64) {
         }
         Err(e) => {
             tracing::warn!(game_id, error = %e, "could not back up the save after playing");
-            watch.finish(SaveSyncPhase::Failed {
-                message: e.to_string(),
-            });
+            watch.fail(e);
         }
     }
 }
@@ -3152,8 +3006,7 @@ fn unreachable(error: &CommandError) -> bool {
 const RETRY_FIRST: Duration = Duration::from_secs(60);
 const RETRY_EVERY: Duration = Duration::from_secs(10 * 60);
 
-/// Uploads what playing offline left behind, until the store answers. Unforced, so a save from
-/// another PC in the meantime still stops at a conflict.
+/// Uploads what offline play left. Unforced, so another PC's save still means a conflict.
 pub async fn retry_pending_uploads(app: AppHandle) {
     tokio::time::sleep(RETRY_FIRST).await;
     loop {
@@ -3231,8 +3084,7 @@ pub async fn ensure_installation_id(state: &AppState) -> CommandResult<()> {
     state.set_settings(|s| s.installation_id = Some(id)).await
 }
 
-/// Not on Windows: every test here is about how a Linux machine tells a Proton game from a
-/// native one, which on Windows is the question that never arises.
+/// Not on Windows: these are about telling Proton games from native ones.
 #[cfg(all(test, not(windows)))]
 mod tests {
     use super::*;
@@ -3367,8 +3219,7 @@ mod tests {
 
     #[test]
     fn a_windows_game_is_recognised_by_the_file_it_launches() {
-        // The executable is stored relative to the install folder; opening that path as-is would tag
-        // every Windows game on Linux as native.
+        // Stored relative to the install folder; as-is, every game would read as native.
         let dir = scratch("exe");
         let install = dir.join("install");
         std::fs::create_dir_all(install.join("bin")).unwrap();
@@ -3407,8 +3258,7 @@ mod tests {
         };
         assert_eq!(Some(true), runs_as_windows(&deleted, &install, &prefix));
 
-        // Nothing recorded at all, but the prefix has booted, which only happens for a
-        // Windows game.
+        // Nothing recorded, but a booted prefix means a Windows game.
         std::fs::create_dir_all(prefix.join("pfx/drive_c")).unwrap();
         assert_eq!(
             Some(true),
@@ -3423,8 +3273,7 @@ mod tests {
         let unknown = runs_as_windows(&GameRecord::default(), &dir.join("install"), &dir.join("p"));
         assert_eq!(None, unknown);
 
-        // And an unknown platform is interchangeable with everything, so such a game never
-        // reports a mismatch it cannot be sure about.
+        // An unknown platform matches everything, so it never reports a mismatch.
         let context_platform = match unknown {
             Some(windows) => SavePlatform::for_game(windows),
             None => SavePlatform::Unknown,

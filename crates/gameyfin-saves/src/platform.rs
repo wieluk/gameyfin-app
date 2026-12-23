@@ -1,5 +1,4 @@
-//! Which platform a backup was taken on. Save locations are not translated between
-//! operating systems, so an archive carries this and a mismatch is reported, not guessed.
+//! Which platform a backup came from. Paths are not translated, so a mismatch is reported.
 
 use std::fmt;
 use std::str::FromStr;
@@ -12,8 +11,7 @@ use serde::{Deserialize, Serialize};
 pub enum SavePlatform {
     Windows,
     Linux,
-    /// A Windows game running under Proton or Wine. Its saves keep Windows-shaped paths
-    /// inside the prefix, which is what makes Windows interchange possible at all.
+    /// A Windows game under Proton or Wine, whose saves keep Windows-shaped paths.
     Proton,
     MacOS,
     Unknown,
@@ -40,8 +38,7 @@ impl SavePlatform {
         }
     }
 
-    /// Whether a backup from `self` restores onto `other` untranslated. Windows and Proton
-    /// interchange because a prefix holds Windows-shaped paths.
+    /// Whether a backup from `self` restores onto `other`. Windows and Proton interchange.
     pub fn interchangeable_with(self, other: SavePlatform) -> bool {
         use SavePlatform::*;
         match (self, other) {

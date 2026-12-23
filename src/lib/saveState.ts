@@ -1,13 +1,22 @@
-import { formatRelative } from "@/lib/format";
+import { formatRelative, plural } from "@/lib/format";
+import type { OfferedSave } from "@/bindings/OfferedSave";
 import type { RestoreReport } from "@/bindings/RestoreReport";
 import type { SaveSyncState } from "@/types";
 
-/** Narrows the value a save command returned; the others answer with nothing useful. */
-export function isSaveState(value: unknown): value is SaveSyncState {
+/** The result of a button press, to show beside it. */
+export type Outcome = { text: string; ok: boolean };
+
+/** What a save command's answer says. Null for the commands that answer nothing useful. */
+export function outcomeFor(answer: unknown): Outcome | null {
+  if (isRestoreReport(answer)) return restoredOutcome(answer);
+  return isSaveState(answer) ? outcomeOf(answer) : null;
+}
+
+function isSaveState(value: unknown): value is SaveSyncState {
   return typeof value === "object" && value !== null && "kind" in value;
 }
 
-export function isRestoreReport(value: unknown): value is RestoreReport {
+function isRestoreReport(value: unknown): value is RestoreReport {
   return typeof value === "object" && value !== null && "folders" in value && "state" in value;
 }
 
@@ -16,12 +25,11 @@ export function restoredText(restored: Omit<RestoreReport, "state">): string {
   const made = `made ${formatRelative(restored.savedAt)}${restored.device ? ` on ${restored.device}` : ""}`;
   // A restore that put nothing back is an error, so no files means it is all in the registry.
   if (restored.files === 0) return `Restored the save ${made} to the Windows registry.`;
-  const files = `${restored.files} ${restored.files === 1 ? "file" : "files"}`;
-  return `Restored the save ${made}: ${files} to ${restored.folders.join(", ")}.`;
+  return `Restored the save ${made}: ${plural(restored.files, "file")} to ${restored.folders.join(", ")}.`;
 }
 
 /** What to tell the user after pressing Restore. A restore that wrote nothing says why. */
-export function restoredOutcome(report: RestoreReport): { text: string; ok: boolean } {
+export function restoredOutcome(report: RestoreReport): Outcome {
   if (report.state.kind !== "in-sync") return outcomeOf(report.state);
   return { text: restoredText(report), ok: true };
 }
@@ -72,7 +80,7 @@ export function describe(state?: SaveSyncState): { text: string; tone: string } 
       };
     case "platform-mismatch":
       return {
-        text: `Only saved on ${platformName(state.remote)}, which does not restore onto ${platformName(state.local)} by itself`,
+        text: `Only saved on ${platformLabel(state.remote)}, which does not restore onto ${platformLabel(state.local)} by itself`,
         tone: "text-warning-600",
       };
     case "failed":
@@ -92,16 +100,17 @@ export function platformLabel(platform: string): string {
     case "MACOS":
       return "macOS";
     default:
-      return "";
+      return platform;
   }
 }
 
-function platformName(platform: string): string {
-  return platformLabel(platform) || "another system";
+/** The system a stored save came from, and whether that keeps it from restoring here. */
+export function offeredFrom({ version, restorable }: OfferedSave): string {
+  return `${platformLabel(version.platform)}${restorable ? "" : ", does not restore here"}`;
 }
 
 /** What to tell the user right after they pressed a button, as opposed to the row's state. */
-export function outcomeOf(state: SaveSyncState): { text: string; ok: boolean } {
+export function outcomeOf(state: SaveSyncState): Outcome {
   switch (state.kind) {
     case "in-sync":
       return { text: "Backed up.", ok: true };

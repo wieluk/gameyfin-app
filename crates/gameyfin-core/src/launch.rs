@@ -1,5 +1,4 @@
-//! Launching games. Windows and native Linux builds run directly; Windows games on Linux
-//! go through umu and Proton, with Gameyfin's Wine as the fallback. Each gets its own prefix.
+//! Launching games: directly, or through umu and Proton, with Gameyfin's Wine as fallback.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -8,6 +7,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, CoreResult};
+use crate::prefix::DllOverrides;
+use crate::runtime::WindowsRuntime;
 
 /// Identifier `umu-run` falls back to when a game has no known per-title fixes.
 pub const DEFAULT_UMU_ID: &str = "umu-default";
@@ -26,8 +27,7 @@ pub enum Runtime {
         umu_id: String,
         /// The store whose protonfixes folder holds that id's fix.
         store: String,
-        /// Resolved rather than taken from `PATH`: a desktop entry lacks the shell's `PATH`, and a
-        /// Flatpak puts it elsewhere.
+        /// A desktop entry lacks the shell's `PATH`, and a Flatpak puts it elsewhere.
         launcher: PathBuf,
     },
     /// Gameyfin's Wine, for what the Steam Runtime container cannot run here.
@@ -64,10 +64,6 @@ impl LaunchConfig {
         proton: impl Into<PathBuf>,
     ) -> Self {
         Self {
-            executable: executable.into(),
-            working_dir: None,
-            arguments: Vec::new(),
-            environment: BTreeMap::new(),
             runtime: Runtime::Proton {
                 prefix: prefix.into(),
                 proton: proton.into(),
@@ -75,6 +71,7 @@ impl LaunchConfig {
                 store: crate::umu::NO_STORE.to_string(),
                 launcher: launcher.into(),
             },
+            ..Self::native(executable)
         }
     }
 
@@ -84,14 +81,11 @@ impl LaunchConfig {
         wine: impl Into<PathBuf>,
     ) -> Self {
         Self {
-            executable: executable.into(),
-            working_dir: None,
-            arguments: Vec::new(),
-            environment: BTreeMap::new(),
             runtime: Runtime::Wine {
                 prefix: prefix.into(),
                 wine: wine.into(),
             },
+            ..Self::native(executable)
         }
     }
 
@@ -99,55 +93,34 @@ impl LaunchConfig {
     pub fn for_windows_program(
         executable: impl Into<PathBuf>,
         prefix: impl Into<PathBuf>,
-        runtime: &crate::runtime::WindowsRuntime,
+        runtime: &WindowsRuntime,
     ) -> Self {
         match runtime {
-            crate::runtime::WindowsRuntime::Umu {
+            WindowsRuntime::Umu {
                 launcher, proton, ..
             } => Self::proton(executable, prefix, launcher.clone(), proton.clone()),
-            crate::runtime::WindowsRuntime::Wine { path } => {
-                Self::wine(executable, prefix, path.clone())
-            }
+            WindowsRuntime::Wine { path } => Self::wine(executable, prefix, path.clone()),
         }
     }
 
-    /// Same, with the mscoree and mshtml prompts suppressed: they open behind the window and
-    /// block the prefix update until answered, which looks exactly like a hang.
+    /// Without the mscoree and mshtml prompts, which open behind the window and look like a hang.
     pub fn for_windows_program_unattended(
         executable: impl Into<PathBuf>,
         prefix: impl Into<PathBuf>,
-        runtime: &crate::runtime::WindowsRuntime,
+        runtime: &WindowsRuntime,
     ) -> Self {
-        Self::for_windows_program_with(
-            executable,
-            prefix,
-            runtime,
-            &crate::prefix::DllOverrides::default(),
-        )
+        Self::for_windows_program_with(executable, prefix, runtime, &DllOverrides::default())
     }
 
-    /// The same, with the prefix's own overrides layered on: the graphics DLLs it holds,
-    /// and whatever the game's options asked for.
+    /// With the prefix's graphics DLL overrides and the game's own on top.
     pub fn for_windows_program_with(
         executable: impl Into<PathBuf>,
         prefix: impl Into<PathBuf>,
-        runtime: &crate::runtime::WindowsRuntime,
-        overrides: &crate::prefix::DllOverrides,
+        runtime: &WindowsRuntime,
+        overrides: &DllOverrides,
     ) -> Self {
         let mut config = Self::for_windows_program(executable, prefix, runtime);
-        // Proton ships wine-mono and gecko and installs them itself, so disabling them
-        // there breaks .NET games instead of silencing a prompt.
-        let all = if runtime.is_wine() {
-            crate::prefix::DllOverrides::no_prompts().merged_with(overrides.clone())
-        } else {
-            overrides.clone()
-        };
-        if !all.is_empty() {
-            config
-                .environment
-                .insert("WINEDLLOVERRIDES".to_string(), all.to_env());
-        }
-        crate::prefix::without_input_method(&mut config.environment);
+        config.environment = crate::prefix::wine_env(runtime, overrides);
         config
     }
 
@@ -158,8 +131,7 @@ impl LaunchConfig {
     }
 }
 
-/// A resolved command line, not yet run. Separating resolution from spawning is what lets a
-/// test assert the exact program, arguments and environment without starting a game.
+/// A resolved command line, not yet run, so tests can check it without starting a game.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedCommand {
     pub program: OsString,
@@ -169,17 +141,13 @@ pub struct ResolvedCommand {
 }
 
 impl ResolvedCommand {
-    /// Ends everything in this command's prefix with `wineserver -k`. Signals miss the tree
-    /// because `wineserver` daemonizes out of the process group.
+    /// Ends everything in the prefix with `wineserver -k`, since it leaves the process group.
     pub fn wine_teardown(&self) -> Option<ResolvedCommand> {
         let prefix = self.env.get("WINEPREFIX")?;
         let program = Path::new(&self.program);
 
         let wineserver = match self.env.get("PROTONPATH") {
-            Some(proton) => Path::new(proton)
-                .join("files")
-                .join("bin")
-                .join("wineserver"),
+            Some(proton) => Path::new(proton).join("files/bin/wineserver"),
             None => {
                 if program.file_name()? != "wine" {
                     return None;
@@ -191,53 +159,42 @@ impl ResolvedCommand {
             return None;
         }
 
-        let mut env = std::collections::BTreeMap::new();
-        env.insert("WINEPREFIX".to_string(), prefix.clone());
         Some(ResolvedCommand {
             program: wineserver.into_os_string(),
-            args: vec![OsString::from("-k")],
-            env,
+            args: vec!["-k".into()],
+            env: BTreeMap::from([("WINEPREFIX".to_string(), prefix.clone())]),
             working_dir: None,
         })
     }
 }
 
-/// Builds the command for a launch configuration. Never through a shell: an argument vector
-/// removes the whole class of quoting bugs a path with a space or a quote would bring.
+/// Builds the command for a launch. Never through a shell, so nothing needs quoting.
 pub fn resolve_command(config: &LaunchConfig) -> CoreResult<ResolvedCommand> {
     if config.executable.as_os_str().is_empty() {
         return Err(CoreError::Other("no executable configured".into()));
     }
 
-    let working_dir = config.resolved_working_dir();
     let mut env = config.environment.clone();
+    let mut set = |key: &str, path: &Path| {
+        env.insert(key.to_string(), path.to_string_lossy().into_owned());
+    };
+    let needs_prefix = |prefix: &Path, runtime: &str| match prefix.as_os_str().is_empty() {
+        true => Err(CoreError::Other(format!(
+            "{runtime} runtime needs a prefix"
+        ))),
+        false => Ok(()),
+    };
     let mut args = program_words(&config.executable);
     args.extend(config.arguments.iter().map(OsString::from));
 
-    match &config.runtime {
-        Runtime::Native => Ok(ResolvedCommand {
-            program: args.remove(0),
-            args,
-            env,
-            working_dir,
-        }),
-
+    let program = match &config.runtime {
+        Runtime::Native => args.remove(0),
         Runtime::Wine { prefix, wine } => {
-            if prefix.as_os_str().is_empty() {
-                return Err(CoreError::Other("Wine runtime needs a prefix".into()));
-            }
-            env.insert(
-                "WINEPREFIX".to_string(),
-                prefix.to_string_lossy().into_owned(),
-            );
-            Ok(ResolvedCommand {
-                program: wine.clone().into_os_string(),
-                args,
-                env,
-                working_dir,
-            })
+            needs_prefix(prefix, "Wine")?;
+            set("WINEPREFIX", prefix);
+            wine.into()
         }
-
+        // umu-launcher reads its configuration from the environment rather than flags.
         Runtime::Proton {
             prefix,
             proton,
@@ -245,49 +202,33 @@ pub fn resolve_command(config: &LaunchConfig) -> CoreResult<ResolvedCommand> {
             store,
             launcher,
         } => {
-            if prefix.as_os_str().is_empty() {
-                return Err(CoreError::Other("Proton runtime needs a prefix".into()));
-            }
-
-            // umu-launcher reads its configuration from the environment rather than flags.
-            env.insert(
-                "WINEPREFIX".to_string(),
-                prefix.to_string_lossy().into_owned(),
-            );
-            env.insert(
-                "PROTONPATH".to_string(),
-                proton.to_string_lossy().into_owned(),
-            );
+            needs_prefix(prefix, "Proton")?;
+            set("WINEPREFIX", prefix);
+            set("PROTONPATH", proton);
             env.insert("GAMEID".to_string(), umu_id.clone());
             // A `STORE` typed into the game's own variables wins.
             env.entry("STORE".to_string())
                 .or_insert_with(|| store.clone());
-
-            Ok(ResolvedCommand {
-                program: launcher.clone().into_os_string(),
-                args,
-                env,
-                working_dir,
-            })
+            launcher.into()
         }
-    }
+    };
+
+    Ok(ResolvedCommand {
+        program,
+        args,
+        env,
+        working_dir: config.resolved_working_dir(),
+    })
 }
 
 /// Whether a program needs Proton on this host: only a `.exe` or `.msi` on Linux does.
 pub fn needs_proton(executable: &Path) -> bool {
-    if cfg!(windows) {
-        return false;
-    }
-    executable
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
-        || is_msi(executable)
+    !cfg!(windows) && crate::executable::is_windows_runnable(executable)
 }
 
 /// Whether a file is a Windows Installer package, which is not a program: `msiexec` opens it.
 pub fn is_msi(path: &Path) -> bool {
-    path.extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("msi"))
+    crate::executable::has_extension(path, "msi")
 }
 
 /// What to start for an executable, which for a package is `msiexec` with it as an argument.
@@ -531,7 +472,7 @@ mod tests {
     #[test]
     fn a_umu_launch_never_disables_protons_own_mono_and_gecko() {
         // Proton installs wine-mono itself; `mscoree=` there breaks every .NET game.
-        let runtime = crate::runtime::WindowsRuntime::Umu {
+        let runtime = WindowsRuntime::Umu {
             launcher: PathBuf::from("/app/bin/umu-run"),
             proton: PathBuf::from("/cfg/proton/UMU-Proton-10.0-4"),
             build: "UMU-Proton-10.0-4".into(),
@@ -581,7 +522,7 @@ mod tests {
     #[test]
     fn an_unattended_wine_launch_keeps_prompts_and_the_input_method_away() {
         // With ibus active the accent picker swallows key presses, so WASD needs a long press.
-        let runtime = crate::runtime::WindowsRuntime::Wine {
+        let runtime = WindowsRuntime::Wine {
             path: PathBuf::from("/cfg/wine/bin/wine"),
         };
         let config =
@@ -589,7 +530,7 @@ mod tests {
         assert_eq!(config.environment["XMODIFIERS"], "@im=none");
         assert_eq!(
             config.environment["WINEDLLOVERRIDES"],
-            crate::prefix::DllOverrides::no_prompts().to_env()
+            DllOverrides::no_prompts().to_env()
         );
     }
 

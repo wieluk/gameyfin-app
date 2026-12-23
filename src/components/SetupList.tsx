@@ -27,16 +27,8 @@ export function SetupPicker({
   selected,
   onToggle,
   onOrder,
-  heading,
   disabled,
-}: {
-  setups: SetupProgram[];
-  selected: string[];
-  onToggle: (path: string, on: boolean) => void;
-  onOrder: (order: string[]) => void;
-  heading?: string;
-  disabled?: boolean;
-}) {
+}: Omit<ListProps, "onMove"> & { onOrder: (order: string[]) => void }) {
   // A ticked program joins the list it runs in, so it can be put in its place.
   const listed = setups.filter((s) => s.matched || selected.includes(s.path));
   const others = setups.filter((s) => !s.matched && !selected.includes(s.path));
@@ -45,16 +37,13 @@ export function SetupPicker({
   return (
     <>
       {listed.length > 0 && (
-        <>
-          {heading && <p className="mb-1.5 text-xs text-foreground/55">{heading}</p>}
-          <SetupList
-            setups={listed}
-            selected={selected}
-            onToggle={onToggle}
-            disabled={disabled}
-            onMove={(from, to) => onOrder(reordered(all, listed.map((s) => s.path), from, to))}
-          />
-        </>
+        <SetupList
+          setups={listed}
+          selected={selected}
+          onToggle={onToggle}
+          disabled={disabled}
+          onMove={(from, to) => onOrder(reordered(all, listed.map((s) => s.path), from, to))}
+        />
       )}
       {others.length > 0 && (
         <OtherPrograms
@@ -71,8 +60,7 @@ export function SetupPicker({
 /** Setup programs, each ticked on or off, and dragged or nudged into order. */
 export function SetupList({ setups, selected, onToggle, onMove, disabled = false }: ListProps) {
   const list = useRef<HTMLUListElement>(null);
-  // The gap the dragged row would drop into. Rows stay put until it drops, so the pointer is
-  // never captured by a row that moves under it.
+  // The gap the dragged row would drop into. Rows stay put until then, under the captured pointer.
   const [drag, setDrag] = useState<{ from: number; gap: number } | null>(null);
   const movable = Boolean(onMove) && !disabled && setups.length > 1;
 

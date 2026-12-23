@@ -1,5 +1,4 @@
-//! Sign-in. Gameyfin has no token endpoint, so a real webview logs in and the session
-//! cookies are read back out; SSO then needs no handling of its own.
+//! Sign-in through a real webview, whose session cookies are read back. SSO just works.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -31,8 +30,7 @@ pub fn normalize_url(input: &str) -> Option<String> {
         return None;
     }
 
-    // Detect the scheme on the raw input: stripping a trailing slash first would turn
-    // "https://" into "https:" and then be read as a hostname.
+    // On the raw input: a stripped "https://" would read as a hostname.
     let with_scheme = if trimmed.contains("://") {
         trimmed.to_string()
     } else {
@@ -51,8 +49,7 @@ pub fn normalize_url(input: &str) -> Option<String> {
     Some(format!("{}://{}{}", parsed.scheme(), host, port))
 }
 
-/// Ask a URL whether it is a Gameyfin server, and whether we are already signed in.
-/// `getUserInfo` is `@AnonymousAllowed`, so one call serves as both liveness and session check.
+/// Asks a URL whether it is a Gameyfin server, and whether we are signed in.
 pub async fn probe(http: &reqwest::Client, url: &str) -> ServerProbe {
     let Some(normalized) = normalize_url(url) else {
         return ServerProbe {
@@ -63,53 +60,33 @@ pub async fn probe(http: &reqwest::Client, url: &str) -> ServerProbe {
         };
     };
 
-    let endpoint = format!("{normalized}/connect/UserEndpoint/getUserInfo");
     let response = http
-        .post(&endpoint)
+        .post(format!("{normalized}/connect/UserEndpoint/getUserInfo"))
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .header(reqwest::header::ACCEPT, "application/json")
         .body("{}")
         .send()
         .await;
-
-    match response {
+    let (authenticated, message) = match response {
+        Ok(resp) if resp.status().is_success() => {
+            let body = resp.text().await.unwrap_or_default();
+            (!matches!(body.trim(), "" | "null"), None)
+        }
+        // Refusing an anonymous caller still proves this is Gameyfin, and signing in fixes it.
+        Ok(resp) if matches!(resp.status().as_u16(), 401 | 403) => (false, None),
         Ok(resp) => {
             let status = resp.status();
-            // 401/403 still proves this is Gameyfin: the endpoint exists and is refusing an
-            // anonymous caller, which is what signing in fixes.
-            if status.is_success() {
-                let body = resp.text().await.unwrap_or_default();
-                let authenticated = !body.trim().is_empty() && body.trim() != "null";
-                ServerProbe {
-                    url: normalized,
-                    reachable: true,
-                    authenticated,
-                    message: None,
-                }
-            } else if status.as_u16() == 401 || status.as_u16() == 403 {
-                ServerProbe {
-                    url: normalized,
-                    reachable: true,
-                    authenticated: false,
-                    message: None,
-                }
-            } else {
-                ServerProbe {
-                    url: normalized,
-                    reachable: false,
-                    authenticated: false,
-                    message: Some(format!(
-                        "The server answered with HTTP {status}. Is this a Gameyfin instance?"
-                    )),
-                }
-            }
+            let asked =
+                format!("The server answered with HTTP {status}. Is this a Gameyfin instance?");
+            (false, Some(asked))
         }
-        Err(e) => ServerProbe {
-            url: normalized,
-            reachable: false,
-            authenticated: false,
-            message: Some(friendly_transport_error(&e)),
-        },
+        Err(e) => (false, Some(friendly_transport_error(&e))),
+    };
+    ServerProbe {
+        url: normalized,
+        reachable: message.is_none(),
+        authenticated,
+        message,
     }
 }
 
@@ -126,8 +103,7 @@ fn friendly_transport_error(e: &reqwest::Error) -> String {
     }
 }
 
-/// A mainstream desktop browser user agent: several identity providers (Google especially)
-/// refuse logins from anything they read as an embedded webview.
+/// A mainstream browser user agent: Google and others refuse embedded webviews.
 #[cfg(target_os = "linux")]
 const LOGIN_USER_AGENT: &str =
     "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0";
@@ -156,8 +132,7 @@ pub fn open_login_window(app: &AppHandle, base_url: &str, direct: bool) -> Resul
         return Ok(());
     }
 
-    // `/loginredirect` forwards to SSO when configured, else the password form. `?direct=1` forces
-    // the form, for a local account on a server that also has SSO.
+    // `?direct=1` forces the password form, for a local account on an SSO server.
     let path = if direct {
         "/loginredirect?direct=1"
     } else {
@@ -179,8 +154,7 @@ pub fn open_login_window(app: &AppHandle, base_url: &str, direct: bool) -> Resul
         .focused(true)
         .user_agent(LOGIN_USER_AGENT);
 
-    // Persist the login profile (separate from the main app's store) so "remember this
-    // device" can be honoured.
+    // Kept apart from the main app's store, so "remember this device" can be honoured.
     if let Ok(root) = app.path().app_data_dir() {
         builder = builder.data_directory(profile_dir(&root));
     }
@@ -266,8 +240,7 @@ fn profile_dir(root: &Path) -> PathBuf {
     root.join(profile_name(generation(root)))
 }
 
-/// Deletes every profile except the one in use. Windows holds the previous one open for a
-/// while after a reset, so the sweep runs again at startup.
+/// Deletes every profile but the one in use. Again at startup, as Windows holds files open.
 pub async fn sweep_stale_profiles(app: &AppHandle) {
     let Ok(root) = app.path().app_data_dir() else {
         return;
@@ -291,8 +264,7 @@ pub async fn sweep_stale_profiles(app: &AppHandle) {
     }
 }
 
-/// Clears saved sign-in data so the next sign-in cannot reuse the provider's session. What Windows
-/// keeps locked is left behind, and the next sign-in starts on a fresh profile.
+/// Clears saved sign-in data. What Windows keeps locked stays, and a fresh profile is used.
 pub async fn reset_login_profile(app: &AppHandle) -> Result<(), String> {
     let root = app
         .path()
@@ -302,8 +274,7 @@ pub async fn reset_login_profile(app: &AppHandle) -> Result<(), String> {
     destroy_login_window(app).await;
 
     let current = generation(&root);
-    let deleted = delete_with_retries(&root.join(profile_name(current))).await;
-    if !deleted {
+    if !delete_with_retries(&root.join(profile_name(current))).await {
         // The next number is never in use, so the next sign-in has nothing saved either way.
         let next = current.wrapping_add(1);
         tracing::info!(next, "the sign-in profile is locked; moving to a fresh one");
@@ -315,8 +286,7 @@ pub async fn reset_login_profile(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-/// True once the directory is gone. Retried: the webview releases its files a moment after
-/// the window does.
+/// True once the folder is gone. Retried, as the webview lets go a moment later.
 async fn delete_with_retries(dir: &Path) -> bool {
     const ATTEMPTS: u32 = 10;
     for attempt in 0..ATTEMPTS {
@@ -333,8 +303,7 @@ async fn delete_with_retries(dir: &Path) -> bool {
     false
 }
 
-/// Force-closes the sign-in window and waits for it to be gone, so its profile is not still
-/// being written to when the caller deletes it.
+/// Closes the sign-in window and waits, so its profile can be deleted.
 async fn destroy_login_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window(LOGIN_WINDOW) {
         let _ = window.destroy();
@@ -369,8 +338,7 @@ mod tests {
         std::fs::write(root.join(GENERATION_FILE), "2").unwrap();
         assert_eq!(profile_dir(&root), root.join("login-profile-2"));
 
-        // An unreadable number must not send the next sign-in into a directory that is
-        // already in use.
+        // An unreadable number must not lead into a folder already in use.
         std::fs::write(root.join(GENERATION_FILE), "later").unwrap();
         assert_eq!(profile_dir(&root), root.join("login-profile"));
         std::fs::remove_dir_all(&root).unwrap();

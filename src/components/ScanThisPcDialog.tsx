@@ -1,18 +1,15 @@
 import { useEffect, useState } from "react";
 
 import { Alert } from "@/components/Alert";
-import { Modal } from "@/components/Modal";
+import { Modal, ModalFooter } from "@/components/Modal";
 import { Button, Checkbox, TextInput } from "@/components/ui";
 import { backend } from "@/lib/backend";
 import { messageOf } from "@/lib/errors";
-import { formatBytes } from "@/lib/format";
+import { formatBytes, plural } from "@/lib/format";
 import type { SaveFind } from "@/bindings/SaveFind";
 import type { Game } from "@/types";
 
-/**
- * Saves the helper finds on this PC, installed by Gameyfin or not. Nothing is backed up until a
- * row is ticked, and a find with no library game must be matched to one by hand.
- */
+/** Saves found on this PC, installed by Gameyfin or not. Only ticked rows are backed up. */
 export function ScanThisPcDialog({
   games,
   onClose,
@@ -68,8 +65,7 @@ export function ScanThisPcDialog({
         `Backing up ${find.gameTitle ?? find.ludusaviTitle} (${++done} of ${wanted.length})…`,
       );
       try {
-        // The title first: it is what the backup is filed under, and a find is the only
-        // place some of these games are named at all.
+        // The title first, since the backup is filed under it.
         await backend.setSaveTitle(find.gameId as number, find.ludusaviTitle);
         await backend.backupSaves(find.gameId as number, false);
       } catch (e) {
@@ -126,7 +122,7 @@ export function ScanThisPcDialog({
                 <div className="min-w-0 flex-1">
                   <p className="truncate text-xs text-foreground">{find.ludusaviTitle}</p>
                   <p className="truncate text-[0.6875rem] text-foreground/45">
-                    {find.files} {find.files === 1 ? "file" : "files"},{" "}
+                    {plural(find.files, "file")},{" "}
                     {formatBytes(find.bytes)}
                     {find.folder ? ` in ${find.folder}` : ""}
                   </p>
@@ -159,7 +155,7 @@ export function ScanThisPcDialog({
         {error && <Alert className="mt-3">{error}</Alert>}
       </div>
 
-      <div className="flex justify-end gap-2 border-t border-default-200/60 px-5 py-3">
+      <ModalFooter>
         <Button variant="ghost" onClick={onClose} disabled={busy}>
           Close
         </Button>
@@ -170,7 +166,7 @@ export function ScanThisPcDialog({
         >
           {busy ? "Backing up…" : `Back up ${actionable || ""}`.trim()}
         </Button>
-      </div>
+      </ModalFooter>
 
       {matching && (
         <MatchToGame
@@ -248,11 +244,11 @@ function MatchToGame({
           )}
         </ul>
       </div>
-      <div className="flex justify-end border-t border-default-200/60 px-5 py-3">
+      <ModalFooter>
         <Button variant="ghost" onClick={onClose}>
           Cancel
         </Button>
-      </div>
+      </ModalFooter>
     </Modal>
   );
 }

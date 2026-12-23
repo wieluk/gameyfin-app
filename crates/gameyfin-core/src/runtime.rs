@@ -1,5 +1,4 @@
-//! Choosing how a Windows program runs on Linux: Proton through umu, or Gameyfin's own Wine for
-//! what Proton cannot run on this system.
+//! Chooses Proton through umu, or Gameyfin's Wine for what Proton cannot run here.
 
 use std::path::{Path, PathBuf};
 
@@ -49,7 +48,7 @@ impl WindowsRuntime {
 pub const FLATPAK_SPAWN: &str = "/usr/bin/flatpak-spawn";
 
 pub fn in_flatpak() -> bool {
-    std::path::Path::new("/.flatpak-info").exists()
+    Path::new("/.flatpak-info").exists()
 }
 
 /// Locations worth checking beyond `PATH`, which a desktop-launched app often lacks.
@@ -74,8 +73,7 @@ fn extra_search_dirs() -> Vec<PathBuf> {
     Vec::new()
 }
 
-/// Extensions a program name may carry on Windows. Not `PATHEXT`: only runnable binaries,
-/// never a `.vbs`/`.js` that happens to sit on `PATH`.
+/// Runnable extensions on Windows. Not `PATHEXT`, which would find a `.vbs` or `.js`.
 #[cfg(windows)]
 const WINDOWS_EXECUTABLE_EXTENSIONS: &[&str] = &[".exe", ".com", ".bat", ".cmd"];
 
@@ -117,7 +115,7 @@ pub fn find_program(name: &str) -> Option<PathBuf> {
         .find(|candidate| is_executable_file(candidate))
 }
 
-fn is_executable_file(path: &Path) -> bool {
+pub(crate) fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };
@@ -159,23 +157,20 @@ impl Default for RuntimeContext {
 }
 
 impl RuntimeContext {
-    /// Whether the Steam Runtime container can run this program: it builds its 32-bit half
-    /// from the system's libraries, which the WoW64 Wine does not need.
+    /// Whether the Steam Runtime can run this: its 32-bit half needs the system's libraries.
     fn container_can_run(&self) -> bool {
-        if self.supports_32bit {
-            return true;
-        }
-        let Some(program) = self.program.as_deref() else {
-            return true;
-        };
-        if crate::executable::is_32bit_windows_program(program) {
+        let blocked = !self.supports_32bit
+            && self
+                .program
+                .as_deref()
+                .is_some_and(crate::executable::is_32bit_windows_program);
+        if blocked {
             tracing::info!(
-                ?program,
+                program = ?self.program,
                 "32-bit program on a system with no 32-bit libraries; using Wine instead"
             );
-            return false;
         }
-        true
+        !blocked
     }
 
     /// umu with the build it would run, when there is both a launcher and a build.
@@ -197,21 +192,16 @@ impl RuntimeContext {
 
 /// Proton when it can run this program, else Gameyfin's Wine once it is downloaded.
 pub fn detect_windows_runtime(ctx: &RuntimeContext) -> Option<WindowsRuntime> {
-    if ctx.container_can_run() {
-        if let Some(umu) = ctx.umu() {
-            return Some(umu);
-        }
-    }
-    ctx.config_dir
-        .as_deref()
-        .and_then(crate::wine::installed)
-        .map(|installed| WindowsRuntime::Wine {
+    let umu = ctx.container_can_run().then(|| ctx.umu()).flatten();
+    umu.or_else(|| {
+        let installed = crate::wine::installed(ctx.config_dir.as_deref()?)?;
+        Some(WindowsRuntime::Wine {
             path: installed.binary,
         })
+    })
 }
 
-/// Where an i386 dynamic loader lives, across the layouts in use: the old `lib32` split,
-/// Debian-style multiarch, and the two mount points a Flatpak's i386 extension takes.
+/// Where an i386 loader lives: `lib32`, multiarch, and the Flatpak extension's two mounts.
 #[cfg(unix)]
 const I386_LOADERS: [&str; 7] = [
     "/lib/ld-linux.so.2",
@@ -223,8 +213,7 @@ const I386_LOADERS: [&str; 7] = [
     "/app/lib/i386-linux-gnu/ld-linux.so.2",
 ];
 
-/// Whether this system can start a 32-bit program at all. Looked for once: a loader does not
-/// appear while the app runs.
+/// Whether this system can start a 32-bit program. Looked for once.
 pub fn has_32bit_support() -> bool {
     #[cfg(not(unix))]
     {
@@ -243,12 +232,10 @@ pub fn has_32bit_support() -> bool {
     }
 }
 
-/// Mesa's driver, which runs AMD and Intel graphics, integrated ones included. NVIDIA's own
-/// come one per driver version, such as `nvidia-580-82-07`.
+/// Mesa's driver, for AMD and Intel. NVIDIA has one per version, like `nvidia-580-82-07`.
 const MESA_DRIVER: &str = "default";
 
-/// The graphics drivers a Flatpak runs on that lack their 32-bit build, by the name their
-/// extension ends in. Outside one they come from the system, which is not looked into.
+/// A Flatpak's graphics drivers without their 32-bit build, by extension name.
 pub fn missing_32bit_drivers() -> Vec<String> {
     if !in_flatpak() {
         return Vec::new();
@@ -273,8 +260,7 @@ fn drivers_without_32bit(active: &Path, installed: &Path) -> Vec<String> {
     active
 }
 
-/// The drivers mounted in a folder: the ones with libraries, as Flatpak also keeps merged
-/// folders and empty mount points there.
+/// The drivers in a folder with libraries: Flatpak also keeps empty mount points there.
 fn drivers_in(dir: &Path) -> Vec<String> {
     let has_libraries = |driver: &Path| {
         std::fs::read_dir(driver.join("lib")).is_ok_and(|entries| {
@@ -292,8 +278,7 @@ fn drivers_in(dir: &Path) -> Vec<String> {
         .collect()
 }
 
-/// The host's `os-release`. Inside a Flatpak `/etc/os-release` describes the runtime, not
-/// the machine, so the host copy at `/run/host/os-release` is preferred.
+/// The host's `os-release`, since inside a Flatpak `/etc/os-release` is the runtime's.
 fn host_os_release() -> String {
     if in_flatpak() {
         if let Ok(host) = std::fs::read_to_string("/run/host/os-release") {
@@ -303,31 +288,26 @@ fn host_os_release() -> String {
     std::fs::read_to_string("/etc/os-release").unwrap_or_default()
 }
 
-/// How this distribution installs a package, as a command the user can paste. Falls back
-/// to naming the package alone rather than guessing the wrong package manager.
+/// The install command for this distribution, or just the package name when unsure.
 pub fn install_command(package: &str) -> String {
-    let distro = host_os_release();
-    let id_line = distro
+    const MANAGERS: [(&[&str], &str); 4] = [
+        (&["fedora", "nobara"], "dnf install"),
+        (&["arch", "cachyos", "manjaro"], "pacman -S"),
+        (&["debian", "ubuntu", "mint", "pop"], "apt install"),
+        (&["suse"], "zypper install"),
+    ];
+    let release = host_os_release();
+    let id = release
         .lines()
-        .find(|l| l.starts_with("ID="))
+        .find(|line| line.starts_with("ID="))
         .unwrap_or("")
         .to_ascii_lowercase();
-
-    if id_line.contains("fedora") || id_line.contains("nobara") {
-        format!("sudo dnf install {package}")
-    } else if id_line.contains("arch") || id_line.contains("cachyos") || id_line.contains("manjaro")
+    match MANAGERS
+        .iter()
+        .find(|(distros, _)| distros.iter().any(|name| id.contains(name)))
     {
-        format!("sudo pacman -S {package}")
-    } else if id_line.contains("debian")
-        || id_line.contains("ubuntu")
-        || id_line.contains("mint")
-        || id_line.contains("pop")
-    {
-        format!("sudo apt install {package}")
-    } else if id_line.contains("opensuse") || id_line.contains("suse") {
-        format!("sudo zypper install {package}")
-    } else {
-        format!("install {package} from your distribution")
+        Some((_, command)) => format!("sudo {command} {package}"),
+        None => format!("install {package} from your distribution"),
     }
 }
 

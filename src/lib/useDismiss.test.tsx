@@ -48,8 +48,7 @@ describe("useDismissOnEscape", () => {
   });
 
   it("calls the handler as it is at press time", () => {
-    // The handler is re-created on every render of a real dialog; the stack must not
-    // pin the one from mount.
+    // A dialog re-creates its handler on every render; the first must not stick.
     const first = vi.fn();
     const second = vi.fn();
     const dialog = render(<Dialog onDismiss={first} />);

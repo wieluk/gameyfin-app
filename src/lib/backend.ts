@@ -1,12 +1,11 @@
-/**
- * The single seam between the UI and the Rust core. In a plain browser (`vite dev`) calls
- * answer from fixtures, so the UI works without a server or GUI toolchain.
- */
+/** The single seam between the UI and the Rust core. In a plain browser calls answer from fixtures. */
 
 import type { AppNotification } from "@/bindings/AppNotification";
+import type { Collection } from "@/bindings/Collection";
 import type { ConflictChoice } from "@/bindings/ConflictChoice";
 import type { ConnectionEvent } from "@/bindings/ConnectionEvent";
 import type { ConnectionStatus } from "@/bindings/ConnectionStatus";
+import type { DiskItem } from "@/bindings/DiskItem";
 import type { FixMatch } from "@/bindings/FixMatch";
 import type { GameOptions } from "@/bindings/GameOptions";
 import type { GameOptionsPatch } from "@/bindings/GameOptionsPatch";
@@ -68,47 +67,38 @@ async function invoke<T>(command: string, args?: Record<string, unknown>): Promi
 }
 
 export const backend = {
-  diskUsage: () => invoke<import("@/bindings/DiskItem").DiskItem[]>("disk_usage"),
+  diskUsage: () => invoke<DiskItem[]>("disk_usage"),
   moveGame: (gameId: number, root: string) => invoke<void>("move_game", { gameId, root }),
-  collections: () => invoke<import("@/bindings/Collection").Collection[]>("collections"),
+  collections: () => invoke<Collection[]>("collections"),
   collectionGames: (id: number) => invoke<number[]>("collection_games", { id }),
   editCollection: (action: "create" | "membership" | "favorite", gameId: number, present: boolean, id?: number, name?: string) =>
-    invoke<void>("edit_collection", { action, gameId, present, id: id ?? null, name: name ?? null }),
+    invoke<void>("edit_collection", { action, gameId, present, id, name }),
   changeQueue: (action: string, gameId?: number, limit?: number, anchorId?: number) =>
-    invoke<void>("change_queue", { action, gameId: gameId ?? null, limit: limit ?? null, anchorId: anchorId ?? null }),
+    invoke<void>("change_queue", { action, gameId, limit, anchorId }),
   listLibraries: () => invoke<Library[]>("list_libraries"),
   listEntries: () => invoke<LibraryEntry[]>("list_entries"),
   /** `root` must be one of the configured games folders; omitted means the default. */
   startDownload: (gameId: number, root?: string) =>
-    invoke<void>("start_download", { gameId, root: root ?? null }),
+    invoke<void>("start_download", { gameId, root }),
   pauseDownload: (gameId: number) => invoke<void>("pause_download", { gameId }),
   cancelDownload: (gameId: number) => invoke<void>("cancel_download", { gameId }),
   installOptions: (gameId: number) => invoke<InstallPlan>("install_options", { gameId }),
   install: (gameId: number, method?: string, deleteArchive?: boolean, deleteDownload?: boolean) =>
-    invoke<void>("install_game", {
-      gameId,
-      method: method ?? null,
-      deleteArchive: deleteArchive ?? null,
-      deleteDownload: deleteDownload ?? null,
-    }),
+    invoke<void>("install_game", { gameId, method, deleteArchive, deleteDownload }),
   rescanLibrary: () => invoke<number>("rescan_library"),
   locateInstall: (gameId: number, path: string) => invoke<void>("locate_install", { gameId, path }),
   /** `uninstaller` overrides detection, for a game whose uninstaller is oddly named. */
   uninstall: (
     gameId: number,
-    runUninstaller?: boolean,
+    runUninstaller = true,
     uninstaller?: string | null,
-    deletePrefix?: boolean,
+    deletePrefix = false,
   ) =>
-    invoke<void>("uninstall_game", {
-      gameId,
-      runUninstaller: runUninstaller ?? true,
-      uninstaller: uninstaller ?? null,
-      deletePrefix: deletePrefix ?? false,
-    }),
+    invoke<void>("uninstall_game", { gameId, runUninstaller, uninstaller, deletePrefix }),
   findUninstaller: (gameId: number) => invoke<string | null>("find_game_uninstaller", { gameId }),
   deleteStaging: (gameId: number) => invoke<void>("delete_staging", { gameId }),
-  deleteDownload: (gameId: number, expectedFolder?: string) => invoke<void>("delete_download", { gameId, expectedFolder: expectedFolder ?? null }),
+  deleteDownload: (gameId: number, expectedFolder?: string) =>
+    invoke<void>("delete_download", { gameId, expectedFolder }),
   listSetups: (gameId: number) => invoke<SetupProgram[]>("list_setups", { gameId }),
   listUntrackedFolders: () => invoke<UntrackedFolder[]>("list_untracked_folders"),
   /** Renames the folder after the game and adopts it. */
@@ -120,15 +110,10 @@ export const backend = {
   dismissNotification: (id: number | null) => invoke<void>("dismiss_notification", { id }),
   markNotificationsRead: () => invoke<void>("mark_notifications_read"),
   /** Runs in the order given. */
-  installSetups: (gameId: number, paths: string[], silent?: boolean, deleteDownload?: boolean) =>
-    invoke<void>("install_setups", {
-      gameId,
-      paths,
-      silent: silent ?? false,
-      deleteDownload: deleteDownload ?? null,
-    }),
+  installSetups: (gameId: number, paths: string[], silent = false, deleteDownload?: boolean) =>
+    invoke<void>("install_setups", { gameId, paths, silent, deleteDownload }),
   runSetupPath: (gameId: number, path: string, deleteDownload?: boolean) =>
-    invoke<void>("run_setup_path", { gameId, path, deleteDownload: deleteDownload ?? null }),
+    invoke<void>("run_setup_path", { gameId, path, deleteDownload }),
   /** Retry the setup program Windows refused to start, as administrator. */
   runSetupElevated: (gameId: number) => invoke<void>("run_setup_elevated", { gameId }),
   launch: (gameId: number) => invoke<void>("launch_game", { gameId }),
@@ -145,10 +130,10 @@ export const backend = {
 
   /** Reveal one of a game's folders; Downloads unless told otherwise. */
   openGameFolder: (gameId: number, folder?: LibraryFolder) =>
-    invoke<void>("open_game_folder", { gameId, folder: folder ?? null }),
+    invoke<void>("open_game_folder", { gameId, folder }),
   /** Reveal the Downloads or Installations folder itself. */
   openLibraryFolder: (folder: LibraryFolder, root?: string) =>
-    invoke<void>("open_library_folder", { folder, root: root ?? null }),
+    invoke<void>("open_library_folder", { folder, root }),
   openFolder: (path: string) => invoke<void>("open_folder", { path }),
   openUrl: (url: string) => invoke<void>("open_url", { url }),
 
@@ -158,7 +143,7 @@ export const backend = {
   probeServer: (url: string) => invoke<ServerProbe>("probe_server", { url }),
   setServerUrl: (url: string) => invoke<string>("set_server_url", { url }),
   /** `direct` forces the password form on a server that also has SSO. */
-  beginLogin: (direct?: boolean) => invoke<void>("begin_login", { direct: direct ?? false }),
+  beginLogin: (direct = false) => invoke<void>("begin_login", { direct }),
   pollLogin: () => invoke<LoginPoll>("poll_login"),
   cancelLogin: () => invoke<void>("cancel_login"),
   resetLogin: () => invoke<void>("reset_login"),
@@ -208,13 +193,13 @@ export const backend = {
     invoke<string>("set_steam_shortcut", { gameId, enabled }),
   listPrefixes: () => invoke<PrefixEntry[]>("list_prefixes"),
   deletePrefix: (gameId: number, path?: string) =>
-    invoke<void>("delete_prefix", { gameId, path: path ?? null }),
+    invoke<void>("delete_prefix", { gameId, path }),
   openPrefixTool: (gameId: number, tool: PrefixTool) =>
     invoke<void>("open_prefix_tool", { gameId, tool }),
   /** Returns a sentence to show. Can take minutes while winetricks downloads. */
   runWinetricks: (gameId: number, verbs: string) =>
     invoke<string>("run_winetricks", { gameId, verbs }),
-  umuStatus: (gameId?: number) => invoke<UmuStatus>("umu_status", { gameId: gameId ?? null }),
+  umuStatus: (gameId?: number) => invoke<UmuStatus>("umu_status", { gameId }),
   refreshUmuDatabase: () => invoke<number>("refresh_umu_database"),
   /** Rows of the umu list matching a title or an id. */
   searchGameFixes: (query: string) => invoke<FixMatch[]>("search_game_fixes", { query }),

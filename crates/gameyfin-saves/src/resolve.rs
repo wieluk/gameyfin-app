@@ -1,11 +1,10 @@
-//! Map a Gameyfin game onto a Ludusavi manifest entry. Anything less than certain comes back as
-//! [`TitleMatch::Ambiguous`], since a wrong match restores one game's save over another's.
+//! Maps a game onto a Ludusavi entry. A wrong match would overwrite another game's save.
 
+use crate::api::{ApiOutput, FoundGame};
 use crate::error::SaveResult;
 use crate::ludusavi::{GameQuery, Ludusavi};
 
-/// Minimum fuzzy score worth offering. On Ludusavi 0.31 this keeps "Celeste" at 0.85 and drops
-/// "Aces and Adventures" at 0.75.
+/// Minimum fuzzy score to offer: keeps "Celeste" (0.85), drops "Aces and Adventures" (0.75).
 const FUZZY_FLOOR: f64 = 0.80;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -40,64 +39,37 @@ pub struct GameIdentity {
     pub title: String,
     /// From the Steam plugin's entry in `GameMetadata.originalIds`, when the server exposes it.
     pub steam_app_id: Option<u32>,
-    pub gog_id: Option<u64>,
 }
 
 pub async fn resolve(lud: &Ludusavi, identity: &GameIdentity) -> SaveResult<TitleMatch> {
-    // 1. Store IDs are exact.
+    let by_title = |normalized, fuzzy| GameQuery::Title {
+        title: identity.title.clone(),
+        normalized,
+        fuzzy,
+    };
+
+    // 1. A store id is exact.
     if let Some(app_id) = identity.steam_app_id {
         if let Some(title) = single_title(lud, &GameQuery::SteamId(app_id)).await? {
             return Ok(TitleMatch::Certain(title));
         }
     }
-    if let Some(gog_id) = identity.gog_id {
-        if let Some(title) = single_title(lud, &GameQuery::GogId(gog_id)).await? {
-            return Ok(TitleMatch::Certain(title));
-        }
-    }
 
     // 2. Exact title. Ludusavi resolves aliases here too.
-    let exact = lud
-        .find(&GameQuery::Title {
-            title: identity.title.clone(),
-            normalized: false,
-            fuzzy: false,
-        })
-        .await?;
-    if let Some((title, _)) = exact.games.iter().next() {
-        if exact.games.len() == 1 {
-            return Ok(TitleMatch::Certain(title.clone()));
-        }
-    }
-
-    // 3. Normalized: forgiving about edition suffixes, punctuation and year markers.
-    // A single hit is still certain, because normalization is deterministic.
-    let normalized = lud
-        .find(&GameQuery::Title {
-            title: identity.title.clone(),
-            normalized: true,
-            fuzzy: false,
-        })
-        .await?;
-    if normalized.games.len() == 1 {
-        let title = normalized.games.keys().next().expect("len checked").clone();
+    if let Some(title) = single_title(lud, &by_title(false, false)).await? {
         return Ok(TitleMatch::Certain(title));
     }
-    if normalized.games.len() > 1 {
-        return Ok(TitleMatch::Ambiguous(candidates(&normalized)));
+
+    // 3. Normalized, forgiving about editions and punctuation. Still certain when single.
+    let normalized = candidates(lud.find(&by_title(true, false)).await?);
+    match normalized.as_slice() {
+        [] => {}
+        [only] => return Ok(TitleMatch::Certain(only.title.clone())),
+        _ => return Ok(TitleMatch::Ambiguous(normalized)),
     }
 
-    // 4. Fuzzy, as a last resort. Never accepted unattended, however high the score:
-    // a confident-looking wrong match is exactly the failure mode to avoid.
-    let fuzzy = lud
-        .find(&GameQuery::Title {
-            title: identity.title.clone(),
-            normalized: false,
-            fuzzy: true,
-        })
-        .await?;
-
-    let mut found = candidates(&fuzzy);
+    // 4. Fuzzy, never accepted unattended: a confident wrong match is the worst case.
+    let mut found = candidates(lud.find(&by_title(false, true)).await?);
     found.retain(|c| c.score.is_none_or(|s| s >= FUZZY_FLOOR));
     if found.is_empty() {
         return Ok(TitleMatch::None);
@@ -115,43 +87,31 @@ async fn single_title(lud: &Ludusavi, query: &GameQuery) -> SaveResult<Option<St
     }
 }
 
-fn candidates(out: &crate::api::ApiOutput<crate::api::FoundGame>) -> Vec<Candidate> {
+fn candidates(out: ApiOutput<FoundGame>) -> Vec<Candidate> {
     let mut list: Vec<Candidate> = out
         .games
-        .iter()
+        .into_iter()
         .map(|(title, game)| Candidate {
-            title: title.clone(),
+            title,
             score: game.score,
         })
         .collect();
     // Best first. Scoreless (exact) entries outrank scored ones.
-    list.sort_by(|a, b| {
-        b.score
-            .unwrap_or(f64::INFINITY)
-            .partial_cmp(&a.score.unwrap_or(f64::INFINITY))
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    let rank = |c: &Candidate| c.score.unwrap_or(f64::INFINITY);
+    list.sort_by(|a, b| rank(b).total_cmp(&rank(a)));
     list
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runner::{CommandOutput, CommandRunner, FakeRunner};
+    use crate::runner::{CommandOutput, FakeRunner};
     use std::sync::Arc;
-
-    struct Shared(Arc<FakeRunner>);
-    #[async_trait::async_trait]
-    impl CommandRunner for Shared {
-        async fn run(&self, program: &str, args: &[String]) -> SaveResult<CommandOutput> {
-            self.0.run(program, args).await
-        }
-    }
 
     fn lud(responses: Vec<CommandOutput>) -> (Ludusavi, Arc<FakeRunner>) {
         let runner = Arc::new(FakeRunner::new(responses));
         (
-            Ludusavi::with_runner("/l", "/cfg", Box::new(Shared(runner.clone()))),
+            Ludusavi::with_runner("/l", "/cfg", Box::new(runner.clone())),
             runner,
         )
     }
@@ -169,7 +129,6 @@ mod tests {
         let id = GameIdentity {
             title: "Celeste (2018)".into(),
             steam_app_id: Some(504230),
-            gog_id: None,
         };
 
         let m = resolve(&l, &id).await.unwrap();
@@ -281,7 +240,6 @@ mod tests {
         let id = GameIdentity {
             title: "Indie Game".into(),
             steam_app_id: Some(999999),
-            gog_id: None,
         };
         let m = resolve(&l, &id).await.unwrap();
         assert_eq!(m, TitleMatch::Certain("Indie Game".into()));

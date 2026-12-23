@@ -5,7 +5,6 @@ import type { SaveBackend } from "./SaveBackend";
 import type { Theme } from "./Theme";
 
 /**
- * A partial update: a field that was not sent keeps its value. For text fields an empty
- * string clears the value.
+ * A partial update: a missing field keeps its value, an empty string clears it.
  */
 export type SettingsPatch = { notifyEnabled?: boolean, notifyTransfers?: boolean, notifyFailures?: boolean, notifyUpdates?: boolean, notifyProton?: boolean, notifySignIn?: boolean, notifyConnection?: boolean, notifySaves?: boolean, notifyNewGames?: boolean, notifyGameUpdates?: boolean, closeToTray?: boolean, autostartHidden?: boolean, autostart?: boolean, focusAfterGame?: boolean, autoInstall?: boolean, autoExtract?: boolean, muteInstallers?: boolean, gamepadEnabled?: boolean, gamepadDeadzone?: number, couchModeAuto?: boolean, umuFixes?: boolean, umuAutoUpdate?: boolean, checkForUpdates?: boolean, installerMemoryLimit?: InstallerMemoryLimit, downloadLimitKib?: number, deleteArchiveAfterExtract?: boolean, deleteDownloadAfterInstall?: boolean, innoSetupArguments?: string, nsisArguments?: string, theme?: Theme, logLevel?: LogLevel, libraryRoot?: string, extractionPassword?: string, ignoredExecutables?: Array<string>, saveManifestAutoUpdate?: boolean, deviceName?: string, saveSyncEnabled?: boolean, syncSavesOnLaunch?: boolean, syncSavesOnExit?: boolean, saveBackend?: SaveBackend, saveFolder?: string, webdavUrl?: string, webdavUsername?: string, webdavPassword?: string, saveMaxVersions?: number, };

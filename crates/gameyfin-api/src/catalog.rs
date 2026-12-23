@@ -1,9 +1,9 @@
-//! Listing games and libraries. Gameyfin 2.5.1 replaced `getAll` with a delta `sync` of summaries
-//! plus `getByIds` for the full games; older servers only have `getAll`.
+//! Listing games and libraries: 2.5.1 has a delta `sync` plus `getByIds`, older servers `getAll`.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicU8, Ordering};
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -14,8 +14,7 @@ use crate::models::{Game, Library};
 /// Full games are asked for in batches, so one request never carries thousands of ids.
 const DETAILS_BATCH: usize = 500;
 
-/// Which way the server lists, learned on the first call. A server never loses `sync`, and one
-/// gaining it is a restart the app notices by reconnecting.
+/// Which way the server lists, learned on the first call. An upgraded server means a reconnect.
 #[derive(Debug, Default)]
 pub(crate) struct Listing(AtomicU8);
 
@@ -38,13 +37,11 @@ impl Listing {
 #[serde(rename_all = "camelCase", default)]
 pub struct GameCatalog {
     pub games: Vec<Game>,
-    /// The server's `serverTime` from the sync that produced this, passed back as `since`. None
-    /// from `getAll`, which has no deltas.
+    /// The server's time at that sync, passed back as `since`. None from `getAll`.
     pub synced_at: Option<String>,
 }
 
-/// A `GameSyncDto` or `LibrarySyncDto`. Only ids are read from game summaries: the full games
-/// come from `getByIds`.
+/// A `GameSyncDto` or `LibrarySyncDto`. Only ids are read from game summaries.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Sync<T> {
@@ -63,22 +60,21 @@ struct Summary {
 
 /// A server without the method. Hilla refuses an unknown method as it does an unknown endpoint.
 fn lacks_method(error: &ApiError) -> bool {
-    matches!(error, ApiError::Unauthenticated(_))
-        || matches!(error, ApiError::Status { status: 404, .. })
+    matches!(
+        error,
+        ApiError::Unauthenticated(_) | ApiError::Status { status: 404, .. }
+    )
 }
 
-/// `previous` without the games the server no longer has or has changed, then the changed ones.
-fn merged(previous: &[Game], changed: Vec<Game>, all_ids: &[i64]) -> Vec<Game> {
-    let existing: HashSet<i64> = all_ids.iter().copied().collect();
-    let replaced: HashSet<i64> = changed.iter().map(|g| g.id).collect();
-    let mut games: Vec<Game> = previous
-        .iter()
-        .filter(|g| existing.contains(&g.id) && !replaced.contains(&g.id))
-        .cloned()
-        .collect();
-    games.extend(changed);
-    games.sort_by_key(|g| g.id);
-    games
+/// The games of `previous` worth keeping, with the changed ones swapped in, ordered by id.
+pub(crate) fn merged(
+    previous: &[Game],
+    changed: Vec<Game>,
+    keep: impl Fn(i64) -> bool,
+) -> Vec<Game> {
+    let kept = previous.iter().filter(|g| keep(g.id)).cloned();
+    let games: BTreeMap<i64, Game> = kept.chain(changed).map(|g| (g.id, g)).collect();
+    games.into_values().collect()
 }
 
 impl GameyfinClient {
@@ -87,28 +83,42 @@ impl GameyfinClient {
         if self.rest_only() {
             return self.v1_game_catalog(previous).await;
         }
-        if self.listing().get() != GET_ALL {
-            let since = previous.and_then(|p| p.synced_at.as_deref());
-            match self
-                .call::<Sync<Summary>>("GameEndpoint", "sync", json!({ "since": since }))
-                .await
-            {
-                Ok(sync) => {
-                    self.listing().set(SYNC);
-                    return self.apply_sync(previous, sync).await;
-                }
-                Err(e) if self.listing().get() == UNKNOWN && lacks_method(&e) => {
-                    tracing::info!("GameEndpoint.sync is not there ({e}); listing with getAll");
-                }
-                Err(e) => return Err(e),
-            }
+        let since = previous.and_then(|p| p.synced_at.as_deref());
+        if let Some(sync) = self.sync("GameEndpoint", since).await? {
+            return self.apply_sync(previous, sync).await;
         }
-        let games = self.call("GameEndpoint", "getAll", json!({})).await?;
-        self.listing().set(GET_ALL);
         Ok(GameCatalog {
-            games,
+            games: self.get_all("GameEndpoint").await?,
             synced_at: None,
         })
+    }
+
+    /// The endpoint's `sync`, or `None` on a server that only has `getAll`.
+    async fn sync<T: DeserializeOwned>(
+        &self,
+        endpoint: &str,
+        since: Option<&str>,
+    ) -> ApiResult<Option<Sync<T>>> {
+        if self.listing().get() == GET_ALL {
+            return Ok(None);
+        }
+        match self.call(endpoint, "sync", json!({ "since": since })).await {
+            Ok(sync) => {
+                self.listing().set(SYNC);
+                Ok(Some(sync))
+            }
+            Err(e) if self.listing().get() == UNKNOWN && lacks_method(&e) => {
+                tracing::info!("{endpoint}.sync is not there ({e}); listing with getAll");
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn get_all<T: DeserializeOwned>(&self, endpoint: &str) -> ApiResult<Vec<T>> {
+        let all = self.call(endpoint, "getAll", json!({})).await?;
+        self.listing().set(GET_ALL);
+        Ok(all)
     }
 
     async fn apply_sync(
@@ -119,8 +129,11 @@ impl GameyfinClient {
         let ids: Vec<i64> = sync.items.iter().map(|s| s.id).collect();
         let changed = self.games_by_ids(&ids).await?;
         let games = match previous {
-            Some(previous) if !sync.full => merged(&previous.games, changed, &sync.all_ids),
-            _ => merged(&[], changed, &ids),
+            Some(previous) if !sync.full => {
+                let existing: HashSet<i64> = sync.all_ids.into_iter().collect();
+                merged(&previous.games, changed, |id| existing.contains(&id))
+            }
+            _ => merged(&[], changed, |_| false),
         };
         Ok(GameCatalog {
             games,
@@ -144,24 +157,10 @@ impl GameyfinClient {
         if self.rest_only() {
             return self.v1_libraries().await;
         }
-        if self.listing().get() != GET_ALL {
-            match self
-                .call::<Sync<Library>>("LibraryEndpoint", "sync", json!({ "since": null }))
-                .await
-            {
-                Ok(sync) => {
-                    self.listing().set(SYNC);
-                    return Ok(sync.items);
-                }
-                Err(e) if self.listing().get() == UNKNOWN && lacks_method(&e) => {
-                    tracing::info!("LibraryEndpoint.sync is not there ({e}); listing with getAll");
-                }
-                Err(e) => return Err(e),
-            }
+        match self.sync("LibraryEndpoint", None).await? {
+            Some(sync) => Ok(sync.items),
+            None => self.get_all("LibraryEndpoint").await,
         }
-        let libraries = self.call("LibraryEndpoint", "getAll", json!({})).await?;
-        self.listing().set(GET_ALL);
-        Ok(libraries)
     }
 }
 
@@ -183,11 +182,9 @@ mod tests {
     #[test]
     fn a_delta_drops_deleted_games_and_replaces_changed_ones() {
         let previous = [game(1, "Celeste"), game(2, "Hades"), game(3, "Old")];
-        let games = merged(
-            &previous,
-            vec![game(2, "Hades II"), game(4, "New")],
-            &[1, 2, 4],
-        );
+        let games = merged(&previous, vec![game(2, "Hades II"), game(4, "New")], |id| {
+            id != 3
+        });
         let titles: Vec<&str> = games.iter().map(|g| g.title.as_str()).collect();
         assert_eq!(titles, ["Celeste", "Hades II", "New"]);
     }

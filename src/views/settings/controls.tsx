@@ -12,7 +12,7 @@ import type { SettingsPatch } from "@/types";
 /** Shows a refused save, or clears it. Settings keeps it in sight wherever the pane is scrolled. */
 export const ReportSaveError = createContext<(error: string | null) => void>(() => {});
 
-/** Saves a settings change and reports a refusal, which would otherwise look like a no-op. */
+/** Saves a settings change, reporting a refusal. Answers whether it was kept. */
 export function useSettingSaver() {
   const update = useSettingsUpdate();
   const report = useContext(ReportSaveError);
@@ -20,8 +20,10 @@ export function useSettingSaver() {
     try {
       await update(patch);
       report(null);
+      return true;
     } catch (e) {
       report(messageOf(e));
+      return false;
     }
   };
 }

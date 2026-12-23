@@ -1,5 +1,4 @@
-//! The Ludusavi driver: a subprocess speaking `--api` JSON, which is versioned where the library
-//! crate is not. Every call passes `--force`, or it waits on a confirmation prompt.
+//! Drives Ludusavi through `--api` JSON. Always with `--force`, or it waits for a prompt.
 
 use std::path::{Path, PathBuf};
 
@@ -7,29 +6,12 @@ use serde::de::DeserializeOwned;
 
 use crate::api::{ApiOutput, BackupsGame, FoundGame, ScanGame};
 use crate::error::{SaveError, SaveResult};
-use crate::runner::{CommandRunner, ProcessRunner};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BackupFormat {
-    /// One zip per backup, the sensible unit to upload to a server.
-    Zip,
-    Simple,
-}
-
-impl BackupFormat {
-    fn as_str(self) -> &'static str {
-        match self {
-            BackupFormat::Zip => "zip",
-            BackupFormat::Simple => "simple",
-        }
-    }
-}
+use crate::runner::{CommandOutput, CommandRunner, ProcessRunner};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GameQuery {
     /// Exact and deterministic. Preferred whenever the Steam AppID is known.
     SteamId(u32),
-    GogId(u64),
     Title {
         title: String,
         normalized: bool,
@@ -46,12 +28,7 @@ pub struct Ludusavi {
 
 impl Ludusavi {
     pub fn new(binary: impl Into<PathBuf>, config_dir: impl Into<PathBuf>) -> Self {
-        Self {
-            binary: binary.into(),
-            config_dir: config_dir.into(),
-            runner: Box::new(ProcessRunner::default()),
-            auto_update_manifest: true,
-        }
+        Self::with_runner(binary, config_dir, Box::new(ProcessRunner::default()))
     }
 
     pub fn with_runner(
@@ -67,8 +44,7 @@ impl Ludusavi {
         }
     }
 
-    /// Whether Ludusavi may refresh the database itself: a daily check in the middle of a
-    /// backup, whose failure is made non-fatal rather than breaking that backup.
+    /// Whether Ludusavi may refresh the database itself, where a failure does not break a backup.
     pub fn auto_update_manifest(mut self, auto: bool) -> Self {
         self.auto_update_manifest = auto;
         self
@@ -78,8 +54,7 @@ impl Ludusavi {
         &self.config_dir
     }
 
-    /// Just the config directory, for `manifest update`, which is the explicit request and
-    /// must not be talked out of it by the automatic-update policy.
+    /// Just the config folder, for `manifest update`, which the automatic policy must not stop.
     fn config_args(&self) -> Vec<String> {
         vec![
             "--config".into(),
@@ -99,61 +74,76 @@ impl Ludusavi {
         args
     }
 
+    /// Runs Ludusavi and logs its reply, so an empty scan does not look like none.
+    async fn run(&self, command: &str, args: &[String]) -> SaveResult<CommandOutput> {
+        let program = self.binary.to_string_lossy();
+        let mut output = self.runner.run(&program, args).await?;
+        output.stdout = output.stdout.trim().to_string();
+        output.stderr = output.stderr.trim().to_string();
+        tracing::debug!(
+            command,
+            status = output.status,
+            response = output.stdout,
+            stderr = output.stderr,
+            "ludusavi replied"
+        );
+        Ok(output)
+    }
+
     async fn run_api<T: DeserializeOwned>(
         &self,
         command: &str,
         args: Vec<String>,
     ) -> SaveResult<T> {
-        let output = self
-            .runner
-            .run(&self.binary.to_string_lossy(), &args)
-            .await?;
+        let output = self.run(command, &args).await?;
 
-        // A non-zero exit still carries a full JSON payload (e.g. an unrecognised game),
-        // so prefer the payload whenever it parses; the exit code only shapes the error.
-        let stdout = output.stdout.trim();
-        // The only record of what Ludusavi did: without it a scan that found nothing looks like one
-        // that never ran.
-        tracing::debug!(
-            command,
-            status = output.status,
-            response = stdout,
-            "ludusavi replied"
-        );
-        if !output.stderr.trim().is_empty() {
-            tracing::debug!(
-                command,
-                stderr = output.stderr.trim(),
-                "ludusavi wrote to stderr"
-            );
-        }
-
-        let parse_error = if stdout.is_empty() {
-            None
-        } else {
-            match serde_json::from_str::<T>(stdout) {
-                Ok(parsed) => return Ok(parsed),
-                Err(source) => Some(source),
-            }
-        };
-
-        if !output.success() {
-            return Err(SaveError::CommandFailed {
+        // A non-zero exit still carries JSON, so prefer that when it parses.
+        match serde_json::from_str(&output.stdout) {
+            Ok(parsed) => Ok(parsed),
+            Err(_) if !output.success() => Err(failed(command, output)),
+            Err(_) if output.stdout.is_empty() => Err(SaveError::EmptyOutput {
                 command: command.to_string(),
-                status: output.status,
-                stderr: output.stderr.trim().to_string(),
-            });
-        }
-
-        Err(match parse_error {
-            Some(source) => SaveError::Parse {
+            }),
+            Err(source) => Err(SaveError::Parse {
                 command: command.to_string(),
                 source,
-            },
-            None => SaveError::EmptyOutput {
-                command: command.to_string(),
-            },
-        })
+            }),
+        }
+    }
+
+    /// A `backup` or `restore` run against the backups in `path`, without any prompt.
+    fn scan_args(&self, command: &str, preview: bool, path: &Path) -> Vec<String> {
+        let mut args = self.base_args();
+        args.extend([command.into(), "--api".into()]);
+        if preview {
+            args.push("--preview".into());
+        }
+        args.extend([
+            "--force".into(),
+            "--no-cloud-sync".into(),
+            "--path".into(),
+            path.to_string_lossy().into_owned(),
+        ]);
+        args
+    }
+
+    /// Scans one game, refusing a title the database does not know.
+    async fn scan(
+        &self,
+        command: &str,
+        title: &str,
+        mut args: Vec<String>,
+    ) -> SaveResult<ApiOutput<ScanGame>> {
+        push_title(&mut args, title);
+        let result = self.run_api(command, args).await;
+        let out: ApiOutput<ScanGame> = unknown_game_panic(title, result)?;
+        // Its own error, so the caller knows the game needs identifying.
+        if out.unknown_games().iter().any(|g| g == title) {
+            return Err(SaveError::NoMatch {
+                title: title.to_string(),
+            });
+        }
+        Ok(out)
     }
 
     pub async fn find(&self, query: &GameQuery) -> SaveResult<ApiOutput<FoundGame>> {
@@ -166,10 +156,6 @@ impl Ludusavi {
         match query {
             GameQuery::SteamId(id) => {
                 args.push("--steam-id".into());
-                args.push(id.to_string());
-            }
-            GameQuery::GogId(id) => {
-                args.push("--gog-id".into());
                 args.push(id.to_string());
             }
             GameQuery::Title {
@@ -204,117 +190,43 @@ impl Ludusavi {
         Ok(found.games.into_keys().next())
     }
 
-    /// Back a single game up into `staging`; retention is one full backup, no
-    /// differentials, because the server owns version history.
-    pub async fn backup(
-        &self,
-        title: &str,
-        staging: &Path,
-        format: BackupFormat,
-    ) -> SaveResult<ApiOutput<ScanGame>> {
-        let mut args = self.base_args();
-        args.extend([
-            "backup".into(),
-            "--api".into(),
-            "--force".into(),
-            "--no-cloud-sync".into(),
-            "--format".into(),
-            format.as_str().into(),
-            "--full-limit".into(),
-            "1".into(),
-            "--differential-limit".into(),
-            "0".into(),
-            "--path".into(),
-            staging.to_string_lossy().into_owned(),
-        ]);
-        if format == BackupFormat::Zip {
-            // zstd gives the best ratio-to-time for small, highly compressible save data.
-            args.extend(["--compression".into(), "zstd".into()]);
-        }
-        push_title(&mut args, title);
-
-        let out: ApiOutput<ScanGame> =
-            unknown_game_panic(title, self.run_api("backup", args).await)?;
-        reject_unknown_game("backup", title, &out)?;
-        Ok(out)
+    /// Backs one game up into `staging`. One full backup, as the store owns the history.
+    pub async fn backup(&self, title: &str, staging: &Path) -> SaveResult<ApiOutput<ScanGame>> {
+        let mut args = self.scan_args("backup", false, staging);
+        // zstd gives the best ratio-to-time for small, highly compressible save data.
+        let options = "--format zip --compression zstd --full-limit 1 --differential-limit 0";
+        args.extend(options.split(' ').map(String::from));
+        self.scan("backup", title, args).await
     }
 
-    /// What a backup would capture, without writing. Reports live paths, which the manifest's
-    /// patterns cannot.
+    /// What a backup would capture, without writing. Reports the live paths.
     pub async fn preview(&self, title: &str, staging: &Path) -> SaveResult<ApiOutput<ScanGame>> {
-        let mut args = self.base_args();
-        args.extend([
-            "backup".into(),
-            "--api".into(),
-            "--preview".into(),
-            "--force".into(),
-            "--no-cloud-sync".into(),
-            "--path".into(),
-            staging.to_string_lossy().into_owned(),
-        ]);
-        push_title(&mut args, title);
-        let out: ApiOutput<ScanGame> =
-            unknown_game_panic(title, self.run_api("preview", args).await)?;
-        reject_unknown_game("preview", title, &out)?;
-        Ok(out)
+        let args = self.scan_args("backup", true, staging);
+        self.scan("preview", title, args).await
     }
 
-    /// What a backup would capture for every known game on this machine, including ones Gameyfin
-    /// never installed.
+    /// What a backup would capture for every known game on this machine.
     pub async fn preview_all(&self, staging: &Path) -> SaveResult<ApiOutput<ScanGame>> {
-        let mut args = self.base_args();
-        args.extend([
-            "backup".into(),
-            "--api".into(),
-            "--preview".into(),
-            "--force".into(),
-            "--no-cloud-sync".into(),
-            "--path".into(),
-            staging.to_string_lossy().into_owned(),
-        ]);
+        let args = self.scan_args("backup", true, staging);
         self.run_api("preview-all", args).await
     }
 
     pub async fn restore(&self, title: &str, source: &Path) -> SaveResult<ApiOutput<ScanGame>> {
-        self.run_restore(title, source, false).await
+        let args = self.scan_args("restore", false, source);
+        self.scan("restore", title, args).await
     }
 
-    /// What a restore would change on this PC, without writing. A file the same as the backup's
-    /// is reported unchanged, which is how two machines' saves are compared.
+    /// What a restore would change, without writing. Also how two machines' saves are compared.
     pub async fn restore_preview(
         &self,
         title: &str,
         source: &Path,
     ) -> SaveResult<ApiOutput<ScanGame>> {
-        self.run_restore(title, source, true).await
+        let args = self.scan_args("restore", true, source);
+        self.scan("restore", title, args).await
     }
 
-    async fn run_restore(
-        &self,
-        title: &str,
-        source: &Path,
-        preview: bool,
-    ) -> SaveResult<ApiOutput<ScanGame>> {
-        let mut args = self.base_args();
-        args.extend(["restore".into(), "--api".into()]);
-        if preview {
-            args.push("--preview".into());
-        }
-        args.extend([
-            "--force".into(),
-            "--no-cloud-sync".into(),
-            "--path".into(),
-            source.to_string_lossy().into_owned(),
-        ]);
-        push_title(&mut args, title);
-
-        let out: ApiOutput<ScanGame> = self.run_api("restore", args).await?;
-        reject_unknown_game("restore", title, &out)?;
-        Ok(out)
-    }
-
-    /// Refreshes the database of save locations. `force` is what a button press means:
-    /// Ludusavi otherwise skips any check made in the last day.
+    /// Refreshes the save database. Without `force`, Ludusavi checks once a day.
     pub async fn update_manifest(&self, force: bool) -> SaveResult<()> {
         let mut args = self.config_args();
         args.extend(["manifest".into(), "update".into()]);
@@ -323,23 +235,9 @@ impl Ludusavi {
         }
 
         // No `--api` on this one: it prints nothing on success and a message on failure.
-        let output = self
-            .runner
-            .run(&self.binary.to_string_lossy(), &args)
-            .await?;
-        tracing::debug!(
-            status = output.status,
-            stdout = output.stdout.trim(),
-            stderr = output.stderr.trim(),
-            "ludusavi manifest update"
-        );
-
+        let output = self.run("manifest update", &args).await?;
         if !output.success() {
-            return Err(SaveError::CommandFailed {
-                command: "manifest update".into(),
-                status: output.status,
-                stderr: output.stderr.trim().to_string(),
-            });
+            return Err(failed("manifest update", output));
         }
         Ok(())
     }
@@ -362,8 +260,7 @@ fn push_title(args: &mut Vec<String>, title: &str) {
     args.extend(["--".into(), title.to_string()]);
 }
 
-/// Ludusavi accepts a title it holds a backup of but has no entry for, then panics looking it up.
-/// That happens with a save from another PC's hand-set folders, and means the game is unknown here.
+/// Ludusavi panics on a title it has a backup of but no entry for: here, an unknown game.
 fn unknown_game_panic<T>(title: &str, result: SaveResult<T>) -> SaveResult<T> {
     match result {
         Err(SaveError::CommandFailed {
@@ -384,16 +281,12 @@ fn unknown_game_panic<T>(title: &str, result: SaveResult<T>) -> SaveResult<T> {
     }
 }
 
-/// Map Ludusavi's `errors.unknownGames` to [`SaveError::NoMatch`] so the caller knows the
-/// game needs identifying rather than seeing an opaque command failure.
-fn reject_unknown_game(command: &str, title: &str, out: &ApiOutput<ScanGame>) -> SaveResult<()> {
-    if out.unknown_games().iter().any(|g| g == title) {
-        return Err(SaveError::NoMatch {
-            title: title.to_string(),
-        });
+fn failed(command: &str, output: CommandOutput) -> SaveError {
+    SaveError::CommandFailed {
+        command: command.to_string(),
+        status: output.status,
+        stderr: output.stderr,
     }
-    let _ = command;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -403,18 +296,7 @@ mod tests {
     use std::sync::Arc;
 
     fn ludusavi(runner: Arc<FakeRunner>) -> Ludusavi {
-        struct Shared(Arc<FakeRunner>);
-        #[async_trait::async_trait]
-        impl CommandRunner for Shared {
-            async fn run(
-                &self,
-                program: &str,
-                args: &[String],
-            ) -> SaveResult<crate::runner::CommandOutput> {
-                self.0.run(program, args).await
-            }
-        }
-        Ludusavi::with_runner("/opt/ludusavi", "/cfg", Box::new(Shared(runner)))
+        Ludusavi::with_runner("/opt/ludusavi", "/cfg", Box::new(runner))
     }
 
     #[tokio::test]
@@ -432,8 +314,7 @@ mod tests {
             vec![
                 "--config",
                 "/cfg",
-                // Left to refresh the database on its own, but never fatally: a failed
-                // check must not take a backup down with it.
+                // May refresh the database, but a failed check must not fail the backup.
                 "--try-manifest-update",
                 "find",
                 "--api",
@@ -493,7 +374,7 @@ mod tests {
         )]));
         let lud = ludusavi(runner.clone());
         let out = lud
-            .backup("Celeste", Path::new("/tmp/stage"), BackupFormat::Zip)
+            .backup("Celeste", Path::new("/tmp/stage"))
             .await
             .unwrap();
 
@@ -507,19 +388,6 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["--full-limit", "1"]));
         assert!(args.windows(2).any(|w| w == ["--differential-limit", "0"]));
         assert_eq!(args.last().unwrap(), "Celeste");
-    }
-
-    #[tokio::test]
-    async fn simple_format_omits_compression() {
-        let runner = Arc::new(FakeRunner::new(vec![FakeRunner::ok(r#"{"games":{}}"#)]));
-        let lud = ludusavi(runner.clone());
-        lud.backup("G", Path::new("/s"), BackupFormat::Simple)
-            .await
-            .unwrap();
-
-        let args = runner.call(0);
-        assert!(args.windows(2).any(|w| w == ["--format", "simple"]));
-        assert!(!args.contains(&"--compression".to_string()));
     }
 
     #[tokio::test]
@@ -555,10 +423,7 @@ mod tests {
             r#"{"errors":{"unknownGames":["Nope"]},"overall":{"totalGames":0},"games":{}}"#,
         )]));
         let lud = ludusavi(runner);
-        let err = lud
-            .backup("Nope", Path::new("/s"), BackupFormat::Zip)
-            .await
-            .unwrap_err();
+        let err = lud.backup("Nope", Path::new("/s")).await.unwrap_err();
         assert!(matches!(err, SaveError::NoMatch { ref title } if title == "Nope"));
     }
 
@@ -571,7 +436,7 @@ mod tests {
         ]));
         let lud = ludusavi(runner);
         let err = lud
-            .backup("Towers of Babble", Path::new("/s"), BackupFormat::Zip)
+            .backup("Towers of Babble", Path::new("/s"))
             .await
             .unwrap_err();
         assert!(matches!(err, SaveError::NoMatch { ref title } if title == "Towers of Babble"));
@@ -589,10 +454,7 @@ mod tests {
             "thread 'main' panicked at src/path.rs:1:1:\nsomething else",
         )]));
         let lud = ludusavi(runner);
-        let err = lud
-            .backup("Celeste", Path::new("/s"), BackupFormat::Zip)
-            .await
-            .unwrap_err();
+        let err = lud.backup("Celeste", Path::new("/s")).await.unwrap_err();
         assert!(matches!(err, SaveError::CommandFailed { status: 101, .. }));
     }
 
@@ -602,10 +464,7 @@ mod tests {
             r#"{"errors":{"unknownGames":["Other"]},"games":{"Celeste":{"decision":"Processed","files":{"a":{"bytes":1}}}}}"#,
         )]));
         let lud = ludusavi(runner);
-        let out = lud
-            .backup("Celeste", Path::new("/s"), BackupFormat::Zip)
-            .await
-            .unwrap();
+        let out = lud.backup("Celeste", Path::new("/s")).await.unwrap();
         assert!(out.games["Celeste"].produced_data());
     }
 
@@ -613,10 +472,7 @@ mod tests {
     async fn non_zero_exit_is_reported_with_stderr() {
         let runner = Arc::new(FakeRunner::new(vec![FakeRunner::failure(1, "boom")]));
         let lud = ludusavi(runner);
-        let err = lud
-            .backup("G", Path::new("/s"), BackupFormat::Zip)
-            .await
-            .unwrap_err();
+        let err = lud.backup("G", Path::new("/s")).await.unwrap_err();
         assert!(matches!(
             err,
             SaveError::CommandFailed { status: 1, ref stderr, .. } if stderr == "boom"

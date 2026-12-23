@@ -8,8 +8,8 @@ use serde::Serialize;
 use tauri::{AppHandle, Manager, State};
 
 use super::library::{discard_download_if_asked, extract_download};
-use super::{contained, file_label, notify, notify_state};
-use crate::error::{blocking, CommandError, CommandResult, Context};
+use super::{claim, contained, downloaded, file_label, notify, notify_state};
+use crate::error::{blocking, off_thread, CommandError, CommandResult, Context};
 use crate::library_state::{
     relative_to, scan_download_setups, scan_setups, Activity, GameRecord, Stage,
 };
@@ -100,13 +100,7 @@ pub async fn install_options(
             setups.into_iter().map(|(setup, _)| setup).collect(),
         )
     } else {
-        let archive = record
-            .existing_archive()
-            .ok_or_else(|| CommandError::msg("This game has not been downloaded yet."))?;
-        let payload = blocking("could not inspect the download", move || {
-            gameyfin_core::classify(&archive)
-        })
-        .await?;
+        let payload = inspect(downloaded(&record)?).await?;
         let methods = if payload.is_archive() {
             vec![InstallMethod::Extract]
         } else {
@@ -141,6 +135,13 @@ pub async fn install_options(
         browse_dir: browse_dir_for(&record),
         setups,
     })
+}
+
+async fn inspect(download: PathBuf) -> CommandResult<gameyfin_core::Payload> {
+    blocking("could not inspect the download", move || {
+        gameyfin_core::classify(&download)
+    })
+    .await
 }
 
 /// Setups from the unpacked download, then the installed folder, planned as one set.
@@ -180,14 +181,13 @@ async fn setup_programs(state: &AppState, game_id: i64) -> Vec<(SetupProgram, Pa
         })
         .collect();
     let programs: Vec<PathBuf> = planned.iter().map(|(_, path)| path.clone()).collect();
-    let silent: Vec<bool> = tokio::task::spawn_blocking(move || {
+    let silent: Vec<bool> = off_thread(move || {
         programs
             .iter()
             .map(|p| gameyfin_core::identify(p).is_ok_and(|kind| kind.runs_unattended()))
             .collect()
     })
-    .await
-    .unwrap_or_default();
+    .await;
 
     let game_installed = record.is_installed();
     let games = plan
@@ -235,11 +235,10 @@ async fn other_programs(
         return Vec::new();
     };
     let scan = dir.clone();
-    let found = tokio::task::spawn_blocking(move || {
+    let found = off_thread(move || {
         gameyfin_core::executable::find_download_programs(&scan).unwrap_or_default()
     })
-    .await
-    .unwrap_or_default();
+    .await;
     found
         .into_iter()
         .filter(|path| !known.iter().any(|(_, matched)| matched == path))
@@ -281,10 +280,7 @@ async fn windows_runtime(
     let ctx = crate::proton::runtime_context(state, Some(game_id), None).await;
     // umu downloads a Proton build on first run, so it counts before one exists.
     let umu_ready = ctx.umu_launcher.is_some();
-    let found = tokio::task::spawn_blocking(move || gameyfin_core::detect_windows_runtime(&ctx))
-        .await
-        .ok()
-        .flatten();
+    let found = off_thread(move || gameyfin_core::detect_windows_runtime(&ctx)).await;
     let available = umu_ready || found.is_some();
     (found, available)
 }
@@ -366,9 +362,7 @@ pub async fn install_game(
         return move_into_place(&app, game_id, &staging()?, &install_dir, delete_download).await;
     }
 
-    let archive = record
-        .existing_archive()
-        .ok_or_else(|| CommandError::msg("This game has not been downloaded yet."))?;
+    let archive = downloaded(&record)?;
     match gameyfin_core::InstallMethod::from_key(&method) {
         Some(gameyfin_core::InstallMethod::CopyExecutable) => {
             copy_executable(&app, game_id, &archive, &install_dir, delete_download).await
@@ -389,13 +383,7 @@ async fn default_method(state: &AppState, game_id: i64) -> CommandResult<String>
     if record.existing_staging().is_some() {
         return Ok("move".to_string());
     }
-    let archive = record
-        .existing_archive()
-        .ok_or_else(|| CommandError::msg("This game has not been downloaded yet."))?;
-    let payload = blocking("could not inspect the download", move || {
-        gameyfin_core::classify(&archive)
-    })
-    .await?;
+    let payload = inspect(downloaded(&record)?).await?;
     if payload.is_archive() {
         return Ok("extract".to_string());
     }
@@ -410,19 +398,7 @@ async fn default_method(state: &AppState, game_id: i64) -> CommandResult<String>
         })
 }
 
-fn claim(
-    state: &AppState,
-    game_id: i64,
-    activity: Activity,
-) -> CommandResult<crate::library_state::Claim> {
-    state
-        .library()
-        .claim(game_id, activity)
-        .ok_or_else(|| CommandError::msg("Wait for what this game is doing to finish."))
-}
-
-/// Moves unpacked files into the games folder. The old install is replaced only once the
-/// new files are completely in place beside it.
+/// Moves unpacked files into place. The old install goes only once the new one is beside it.
 async fn move_into_place(
     app: &AppHandle,
     game_id: i64,
@@ -446,9 +422,7 @@ async fn move_into_place(
     let name = file_label(install_dir);
     let incoming = parent.join(format!(".incoming-{name}"));
     let outgoing = parent.join(format!(".outgoing-{name}"));
-    tokio::fs::create_dir_all(parent)
-        .await
-        .context(format!("could not create {}", parent.display()))?;
+    super::create_folder(parent).await?;
     let _ = tokio::fs::remove_dir_all(&incoming).await;
     // An interrupted run may have left the old install aside; it goes back before anything else.
     if outgoing.exists() && !install_dir.exists() {
@@ -461,12 +435,7 @@ async fn move_into_place(
     // A rename is instant on one filesystem; Downloads may be on another, which needs a copy.
     let copied = tokio::fs::rename(source, &incoming).await.is_err();
     if copied {
-        let measured = source.to_path_buf();
-        let total = tokio::task::spawn_blocking(move || {
-            gameyfin_core::extract::directory_size(&measured).unwrap_or(0)
-        })
-        .await
-        .unwrap_or(0);
+        let total = size_of(vec![source.to_path_buf()]).await;
         let watcher = watch_written(app, game_id, vec![incoming.clone()], 0, total);
         let (from, to) = (source.to_path_buf(), incoming.clone());
         let copied = blocking("could not copy the files", move || copy_tree(&from, &to)).await;
@@ -493,18 +462,7 @@ async fn move_into_place(
         let _ = tokio::fs::remove_dir_all(source).await;
     }
 
-    if let Some(download_dir) = source.parent() {
-        if super::dir_is_empty(download_dir).await {
-            let _ = tokio::fs::remove_dir(download_dir).await;
-        }
-    }
-    state
-        .library()
-        .update_record(game_id, |r| {
-            r.extracted_dir = None;
-            r.staging_setups.clear();
-        })
-        .await;
+    super::forget_staging(&state, game_id, Some(source)).await;
     finish_install(&state, game_id, install_dir).await;
     discard_download_if_asked(app, game_id, install_dir, delete_download).await;
     notify_state(app, game_id);
@@ -625,9 +583,7 @@ async fn copy_executable(
 
 /// Copies a program into the install folder, keeping the download where Downloads expects it.
 async fn keep_program(program: &Path, install_dir: &Path) -> CommandResult<String> {
-    tokio::fs::create_dir_all(install_dir)
-        .await
-        .context(format!("could not create {}", install_dir.display()))?;
+    super::create_folder(install_dir).await?;
     let name = file_label(program);
     tokio::fs::copy(program, install_dir.join(&name))
         .await
@@ -657,8 +613,7 @@ pub async fn finish_install(state: &AppState, game_id: i64, install_dir: &Path) 
     state.library().clear_activity(game_id);
 }
 
-/// Looks for what to launch in installs a rescan attached, as an install would have. Once
-/// each: adopting records the install. Waits for the game's title, which ranks the candidates.
+/// Looks for what to launch in rescanned installs, once each and only with a title to rank by.
 pub async fn adopt_found_installs(state: &AppState) {
     let _account = state.account.read().await;
     for (game_id, dir) in state.library().unadopted_installs() {
@@ -675,27 +630,23 @@ pub async fn adopt_found_installs(state: &AppState) {
     }
 }
 
-/// Records what is in the folder, leaving the busy state to a run that has more to do.
-/// A chosen executable that still exists is kept.
+/// Records what is in the folder. A chosen executable that still exists is kept.
 async fn adopt_install(state: &AppState, game_id: i64, install_dir: &Path) {
     let dir = install_dir.to_path_buf();
     // The title picks `Binaries/Win64/Game.exe` over a launcher helper beside it.
     let title = state.title(game_id).await;
     let recorded_title = title.clone();
-    let (detected, setups) = tokio::task::spawn_blocking(move || {
+    let (detected, setups) = off_thread(move || {
         let detected = match gameyfin_core::executable::detect(&dir, &title) {
             Ok(gameyfin_core::Detection::Confident(path)) => relative_to(&path, &dir),
             _ => None,
         };
         (detected, scan_setups(&dir))
     })
-    .await
-    .unwrap_or_default();
+    .await;
     let staging = state.library().record(game_id).existing_staging();
     let staging_setups = match staging {
-        Some(dir) => tokio::task::spawn_blocking(move || scan_download_setups(&dir))
-            .await
-            .unwrap_or_default(),
+        Some(dir) => off_thread(move || scan_download_setups(&dir)).await,
         None => Vec::new(),
     };
 
@@ -720,13 +671,12 @@ const STUCK_AFTER: Duration = Duration::from_secs(180);
 const MEASURE_EVERY: Duration = Duration::from_secs(2);
 
 async fn size_of(dirs: Vec<PathBuf>) -> u64 {
-    tokio::task::spawn_blocking(move || {
+    off_thread(move || {
         dirs.iter()
             .filter_map(|dir| gameyfin_core::extract::directory_size(dir).ok())
             .sum()
     })
     .await
-    .unwrap_or(0)
 }
 
 /// Shows bytes written to `dirs` past `baseline` until aborted. Zero `total_bytes` is unknown.
@@ -765,6 +715,15 @@ pub struct SetupStep {
     pub role: SetupRole,
 }
 
+impl SetupStep {
+    fn game(program: PathBuf) -> Self {
+        Self {
+            program,
+            role: SetupRole::Game,
+        }
+    }
+}
+
 pub struct SetupRun {
     /// In the order they run.
     pub steps: Vec<SetupStep>,
@@ -781,12 +740,10 @@ pub struct SetupRun {
 }
 
 impl SetupRun {
-    fn single(program: PathBuf, delete_download: Option<bool>) -> Self {
+    /// As the user starts one: asking what the setups ask.
+    fn new(steps: Vec<SetupStep>, delete_download: Option<bool>) -> Self {
         Self {
-            steps: vec![SetupStep {
-                program,
-                role: SetupRole::Game,
-            }],
+            steps,
             elevated: false,
             ask_to_elevate: true,
             silent: false,
@@ -794,10 +751,13 @@ impl SetupRun {
             left_for_user: 0,
         }
     }
+
+    fn single(program: PathBuf, delete_download: Option<bool>) -> Self {
+        Self::new(vec![SetupStep::game(program)], delete_download)
+    }
 }
 
-/// Runs setup programs one after another and adopts what they install. Returns once the first
-/// is started, so a prefix that cannot be built is reported to the caller.
+/// Runs setups in turn and adopts the result. Returns once the first has started.
 async fn run_setups(app: &AppHandle, game_id: i64, run: SetupRun) -> CommandResult<()> {
     let state = app.state::<AppState>();
     let Some(first) = run.steps.first() else {
@@ -902,7 +862,9 @@ async fn run_setups(app: &AppHandle, game_id: i64, run: SetupRun) -> CommandResu
         let title = state.title(game_id).await;
         match outcome {
             Ok(()) => crate::notify::install_finished(&app, game_id, &title).await,
-            Err(message) => crate::notify::failed(&app, game_id, "Install", &title, &message).await,
+            Err(message) => {
+                crate::notify::failed(&app, game_id, Stage::Install, &title, &message).await
+            }
         }
         if run.left_for_user > 0 {
             crate::notify::setup_needed(
@@ -928,8 +890,7 @@ struct Attempt {
     label: Option<String>,
 }
 
-/// Runs one setup program, and again under WOW64 when it had no 32-bit graphics driver. A patch or
-/// DLC that exits cleanly but changes nothing in the game's folder is reported as not applied.
+/// Runs one setup, again under WOW64 without a 32-bit driver. Says when a patch did nothing.
 async fn run_step(
     app: &AppHandle,
     game_id: i64,
@@ -972,10 +933,7 @@ async fn run_step(
                 attempt.wow64,
             )
             .await
-            .map_err(|e| StepFailure {
-                message: e.to_string(),
-                ends_run: false,
-            }),
+            .map_err(StepFailure::new),
         };
         let result = match ready {
             Ok(ready) => {
@@ -1018,10 +976,7 @@ async fn run_step(
             }
         };
         tracing::warn!(game_id, program = ?step.program, "setup finished without changing the game's folder");
-        return Err(StepFailure {
-            message: nothing_changed(&output, lacks_gl),
-            ends_run: false,
-        });
+        return Err(StepFailure::new(nothing_changed(&output, lacks_gl)));
     }
 }
 
@@ -1029,6 +984,15 @@ struct StepFailure {
     message: String,
     /// Stopped by the user, which stops the rest of the run too.
     ends_run: bool,
+}
+
+impl StepFailure {
+    fn new(message: impl ToString) -> Self {
+        Self {
+            message: message.to_string(),
+            ends_run: false,
+        }
+    }
 }
 
 /// An installer command ready to start, with what watching it needs.
@@ -1129,9 +1093,7 @@ async fn prepare_installer(
     let command =
         gameyfin_core::resolve_command(&config).context("could not build the installer command")?;
     tracing::debug!(game_id, program = ?command.program, args = ?command.args, kind = kind.label(), "installer command");
-    tokio::fs::create_dir_all(install_dir)
-        .await
-        .context(format!("could not create {}", install_dir.display()))?;
+    super::create_folder(install_dir).await?;
 
     state
         .library()
@@ -1161,33 +1123,30 @@ async fn prepare_installer(
     })
 }
 
-/// Clears `C:\Games\<title>` for a first install. A folder that exists makes Inno Setup ask
-/// whether to install into it anyway, so the installer makes its own, moved into place after.
-/// One with files in it stays, for the move to pick up.
+/// Clears `C:\Games\<title>`, as Inno Setup asks about an existing folder. Files are kept.
 async fn clear_game_link(link: &Path) {
     let link = link.to_path_buf();
-    let _ = tokio::task::spawn_blocking(move || match std::fs::symlink_metadata(&link) {
-        Ok(meta) if meta.is_dir() => std::fs::remove_dir(&link),
-        Ok(_) => std::fs::remove_file(&link),
-        Err(e) => Err(e),
+    off_thread(move || {
+        let _ = match std::fs::symlink_metadata(&link) {
+            Ok(meta) if meta.is_dir() => std::fs::remove_dir(&link),
+            _ => std::fs::remove_file(&link),
+        };
     })
     .await;
 }
 
-/// Links `C:\Games\<title>` to the game's folder. Files an installer wrote to a real folder
-/// there, having replaced the link, are moved into the game's folder first.
+/// Links `C:\Games\<title>` to the game's folder, moving in files an installer left there.
 async fn settle_game_link(link: &Path, install_dir: &Path) {
     let (link, install_dir) = (link.to_path_buf(), install_dir.to_path_buf());
-    let settled = tokio::task::spawn_blocking(move || {
+    let settled = blocking("could not link the game into its prefix", move || {
         if std::fs::symlink_metadata(&link).is_ok_and(|m| m.is_dir()) {
             merge_into(&link, &install_dir)?;
         }
         gameyfin_core::prefix::link_folder(&link, &install_dir)
-            .map_err(|e| std::io::Error::other(e.to_string()))
     })
     .await;
-    if !matches!(settled, Ok(Ok(()))) {
-        tracing::warn!(?settled, "could not link the game into its prefix");
+    if let Err(e) = settled {
+        tracing::warn!("{e}");
     }
 }
 
@@ -1212,11 +1171,6 @@ async fn execute_installer(
         limit,
         cap_mib,
     } = prepared;
-    let failed = |message: String| StepFailure {
-        message,
-        ends_run: false,
-    };
-
     let baseline = size_of(watched.clone()).await;
     state.library().set_activity(
         game_id,
@@ -1290,8 +1244,7 @@ async fn execute_installer(
                     format!("The installer exited with code {code}:\n{tail}")
                 }
             };
-            // A recognised cause beats the memory guess.
-            // From the whole output: the driver lines come well before the tail.
+            // A recognised cause beats the memory guess, and needs the whole output.
             let advice = if *lacks_32bit_gl {
                 Some(gameyfin_core::diagnose::MISSING_32BIT_GL.to_string())
             } else {
@@ -1311,7 +1264,7 @@ async fn execute_installer(
         // Not a broken download: remembering the program lets the UI offer the elevated retry.
         Err(gameyfin_core::CoreError::ElevationRequired { .. }) => {
             remember_for_elevation(&state, game_id, program).await;
-            Some(failed(format!(
+            Some(StepFailure::new(format!(
                 "{} needs to run as administrator.",
                 file_label(program)
             )))
@@ -1319,9 +1272,9 @@ async fn execute_installer(
         // A dismissed consent dialog, which the same button retries.
         Err(e) if asked => {
             remember_for_elevation(&state, game_id, program).await;
-            Some(failed(e.to_string()))
+            Some(StepFailure::new(e))
         }
-        Err(e) => Some(failed(e.to_string())),
+        Err(e) => Some(StepFailure::new(e)),
     };
     if let Some(failure) = failure {
         tracing::error!(game_id, ?elapsed, "installer failed: {}", failure.message);
@@ -1349,19 +1302,17 @@ async fn execute_installer(
         );
         let name = keep_program(program, install_dir)
             .await
-            .map_err(|e| failed(e.to_string()))?;
+            .map_err(StepFailure::new)?;
         record_install(&state, game_id, install_dir, Some(name)).await;
         return Ok(output);
     }
-    Err(failed(
+    Err(StepFailure::new(
         "The installer finished without putting anything in the suggested folder. \
-         If you chose a different location, use \"I installed it myself\"."
-            .to_string(),
+         If you chose a different location, use \"I installed it myself\".",
     ))
 }
 
-/// `msiexec` reports an install that wants a restart (3010) or began one (1641) as an error.
-/// Linux keeps only the low byte of either.
+/// `msiexec` reports a needed restart (3010, 1641) as an error. Linux keeps the low byte.
 fn only_wants_a_restart(program: &Path, status: Option<i32>) -> bool {
     const RESTART: [i32; 2] = [3010, 1641];
     gameyfin_core::is_msi(program)
@@ -1378,8 +1329,7 @@ async fn remember_for_elevation(state: &AppState, game_id: i64, program: &Path) 
         .await;
 }
 
-/// The destination switch with the user's options. Theirs go last so they win, except that
-/// NSIS reads `/D=` to the end of the line, so that one always goes last.
+/// The destination switch and the user's options, which win. NSIS needs its `/D=` last.
 fn with_destination(
     kind: gameyfin_core::InstallerKind,
     destination: &str,
@@ -1397,8 +1347,7 @@ fn with_destination(
     }
 }
 
-/// Wine quotes an argument with a space in it, and NSIS ignores a quoted `/D=`. As separate
-/// words, Wine joins them with single spaces, which NSIS reads to the end of the line.
+/// Unquoted words: NSIS ignores a quoted `/D=` and reads Wine's to the end of the line.
 fn nsis_folder_for_wine(mut args: Vec<String>) -> Vec<String> {
     match args.pop() {
         Some(last) if last.starts_with("/D=") => {
@@ -1414,14 +1363,10 @@ fn nsis_folder_for_wine(mut args: Vec<String>) -> Vec<String> {
     args
 }
 
-/// Files, bytes and the newest change under a folder, to tell whether a program touched it.
-/// `None` when it cannot be read, which never compares equal.
+/// Files, bytes and newest change, to tell what a program touched. `None` never compares equal.
 async fn folder_state(dir: &Path) -> Option<(u64, u64, std::time::SystemTime)> {
     let dir = dir.to_path_buf();
-    tokio::task::spawn_blocking(move || scan_folder_state(&dir))
-        .await
-        .ok()
-        .flatten()
+    off_thread(move || scan_folder_state(&dir)).await
 }
 
 fn scan_folder_state(dir: &Path) -> Option<(u64, u64, std::time::SystemTime)> {
@@ -1518,25 +1463,15 @@ fn memory_advice(
     })
 }
 
-/// What a finished download does with automatic install on: an archive is unpacked, a program
-/// that needs no answers is installed, and a setup program runs silently where it can.
+/// Automatic install: unpacks an archive, or runs a setup silently where it can.
 pub async fn auto_install_download(
     app: &AppHandle,
     game_id: i64,
     title: &str,
 ) -> CommandResult<()> {
     let state = app.state::<AppState>();
-    let archive = state
-        .library()
-        .record(game_id)
-        .existing_archive()
-        .ok_or_else(|| CommandError::msg("This game has not been downloaded yet."))?;
-
-    let inspect = archive.clone();
-    let payload = blocking("could not inspect the download", move || {
-        gameyfin_core::classify(&inspect)
-    })
-    .await?;
+    let archive = downloaded(&state.library().record(game_id))?;
+    let payload = inspect(archive.clone()).await?;
     if payload.is_archive() {
         return extract_download(app, game_id, None).await;
     }
@@ -1550,25 +1485,15 @@ pub async fn auto_install_download(
             let install_dir = super::install_dir_for(&state, game_id).await?;
             copy_executable(app, game_id, &archive, &install_dir, None).await
         }
-        Some(_) => {
-            let step = SetupStep {
-                program: archive,
-                role: SetupRole::Game,
-            };
-            auto_run_setups(app, game_id, title, vec![step]).await
-        }
+        Some(_) => auto_run_setups(app, game_id, title, vec![SetupStep::game(archive)]).await,
         None => {
-            let note = crate::notify::Note {
-                category: crate::notify::Category::Action,
-                title: "Downloaded".into(),
-                body: format!(
-                    "{title} is a {}. Choose how to install it in Downloads.",
-                    payload.label()
-                ),
-                route: Some("/downloads".into()),
-                game_id: Some(game_id),
-            };
-            crate::notify::send(app, note).await;
+            let body = format!(
+                "{title} is a {}. Choose how to install it in Downloads.",
+                payload.label()
+            );
+            let note =
+                crate::notify::Note::new(crate::notify::Category::Action, "Downloaded", body);
+            crate::notify::send(app, note.route("/downloads").game(game_id)).await;
             Ok(())
         }
     }
@@ -1589,8 +1514,7 @@ pub fn planned_steps(
         .collect()
 }
 
-/// Runs setups silently. One without silent switches waits for the user, and so does the rest
-/// when that one is the game.
+/// Runs setups silently. One that cannot waits for the user, as does the rest if it is the game.
 pub async fn auto_run_setups(
     app: &AppHandle,
     game_id: i64,
@@ -1638,14 +1562,13 @@ pub async fn auto_run_setups(
         crate::notify::setup_needed(app, game_id, "/downloads", &body).await;
         return Ok(());
     }
+    let steps = silent.into_iter().map(|(step, _)| step).collect();
     let run = SetupRun {
-        steps: silent.into_iter().map(|(step, _)| step).collect(),
-        elevated: false,
         // A consent dialog nobody is waiting for could sit unseen, so it is offered instead.
         ask_to_elevate: false,
         silent: true,
-        delete_download: None,
         left_for_user: manual.len(),
+        ..SetupRun::new(steps, None)
     };
     run_setups(app, game_id, run).await
 }
@@ -1668,7 +1591,7 @@ pub async fn finish_auto_install(app: &AppHandle, game_id: i64) {
         Ok(()) => crate::notify::install_finished(app, game_id, &title).await,
         Err(e) => {
             tracing::error!(game_id, "automatic install failed: {e}");
-            crate::notify::failed(app, game_id, "Install", &title, &e.to_string()).await;
+            crate::notify::failed(app, game_id, Stage::Install, &title, &e.to_string()).await;
         }
     }
 }
@@ -1740,12 +1663,8 @@ pub async fn install_setups(
         "running chosen setup programs"
     );
     let run = SetupRun {
-        steps,
-        elevated: false,
-        ask_to_elevate: true,
         silent: silent.unwrap_or(false),
-        delete_download,
-        left_for_user: 0,
+        ..SetupRun::new(steps, delete_download)
     };
     run_setups(&app, game_id, run).await
 }
@@ -1774,11 +1693,7 @@ pub async fn run_setup_elevated(
     state: State<'_, AppState>,
     game_id: i64,
 ) -> CommandResult<()> {
-    if !cfg!(windows) {
-        return Err(CommandError::msg(
-            "Running as administrator only applies on Windows.",
-        ));
-    }
+    super::ensure_can_elevate()?;
     let program = state
         .library()
         .record(game_id)
@@ -1805,14 +1720,11 @@ pub async fn find_game_uninstaller(
     else {
         return Ok(None);
     };
-    let found = tokio::task::spawn_blocking(move || gameyfin_core::find_uninstaller(&dir))
-        .await
-        .unwrap_or(None);
+    let found = off_thread(move || gameyfin_core::find_uninstaller(&dir)).await;
     Ok(found.map(|p| p.to_string_lossy().into_owned()))
 }
 
-/// Removes an installed game's files, keeping the download. A picked `uninstaller` must be
-/// inside the game's folder, since it is run.
+/// Removes a game's files, keeping the download. `uninstaller` must be inside its folder.
 #[tauri::command]
 pub async fn uninstall_game(
     app: AppHandle,
@@ -1920,8 +1832,7 @@ async fn remove_game_folder(dir: &Path) -> std::io::Result<()> {
     }
 }
 
-/// NSIS uninstallers copy themselves to the temp folder and return at once, unless told where
-/// the game is. They then run to the end, which matters before the files are removed.
+/// Told where the game is, an NSIS uninstaller finishes before the files are removed.
 fn wait_for_nsis(uninstaller: &Path) -> Option<String> {
     let kind = gameyfin_core::identify(uninstaller).ok()?;
     let dir = uninstaller.parent()?;

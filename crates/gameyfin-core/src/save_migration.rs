@@ -1,5 +1,4 @@
-//! Copying saves between stores. Nothing is deleted from the source, so a half-finished
-//! migration loses nothing.
+//! Copies saves between stores. Never deletes, so a half-finished run loses nothing.
 
 use std::path::Path;
 
@@ -35,8 +34,7 @@ impl MigrationSummary {
     }
 }
 
-/// Copy every game's saves from `source` to `destination`: only the newest version of each
-/// unless `all_versions` is set.
+/// Copies every game's newest save, or all of them with `all_versions`.
 pub async fn migrate<F>(
     source: &dyn SaveStore,
     destination: &dyn SaveStore,
@@ -77,8 +75,7 @@ where
             }
         };
 
-        // Oldest first, so the destination ends up ordered the way the source was, and its
-        // own retention limit keeps the newest rather than the first to arrive.
+        // Oldest first, so the destination's retention limit keeps the newest.
         let chosen: Vec<_> = if all_versions {
             versions.into_iter().rev().collect()
         } else {
@@ -110,8 +107,7 @@ where
                 installation_id: version.installation_id.clone(),
                 device_name: version.device_name.clone(),
                 ludusavi_title: version.ludusavi_title.clone(),
-                // A migration is a deliberate copy, not a concurrent edit: conflict
-                // detection would reject every version after the first.
+                // A deliberate copy: conflict detection would reject all but the first.
                 base_save_id: None,
                 force: true,
             };

@@ -1,12 +1,12 @@
-//! Resumable HTTP downloads. Only a partial file saved with a strong `ETag` is continued, and
-//! only a `206` with a matching `Content-Range` is trusted as a resume; a `200` restarts rather
-//! than corrupting. A server that sends an `ETag` and `Accept-Ranges` can also resume a zip being
-//! unpacked as it arrives.
+//! Resumable HTTP downloads. Continued only with a strong `ETag` and a matching `206`.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 
 use crate::checkpoint::{Checkpoint, UnpackPoint, FLUSH_INTERVAL};
 use crate::error::{CoreError, CoreResult};
@@ -45,8 +45,7 @@ pub struct DownloadOutcome {
     pub mode: StartMode,
 }
 
-/// Decide how to begin, given a stored checkpoint and a probe of the server. Split out so
-/// it is testable without a network.
+/// Decides how to begin from a checkpoint and a probe. Pure, so testable without a network.
 pub fn plan_start(
     checkpoint: Option<&Checkpoint>,
     current_etag: Option<&str>,
@@ -110,8 +109,7 @@ async fn leftover(destination: &Path, unpack_into: Option<&Path>) -> Leftover {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResumePoint {
     pub at: u64,
-    /// The server vouched for its bytes with an `ETag`, so the next attempt continues.
-    /// `None` when nothing was saved to say.
+    /// Whether an `ETag` lets the next attempt continue. `None` when nothing was saved.
     pub resumable: Option<bool>,
 }
 
@@ -123,55 +121,40 @@ pub async fn resume_point(destination: &Path, unpack_into: Option<&Path>) -> Res
     }
 }
 
-/// Verify a `206` continues from where we asked: a server may answer with a different
-/// range, and appending it blindly would corrupt the file.
+/// Checks a `206` starts where we asked: another range would corrupt the file.
 pub fn content_range_starts_at(header: &str, expected_start: u64) -> bool {
     // Format: `bytes <start>-<end>/<total>`
-    let Some(rest) = header.trim().strip_prefix("bytes ") else {
-        return false;
-    };
-    let Some((range, _total)) = rest.split_once('/') else {
-        return false;
-    };
-    let Some((start, _end)) = range.split_once('-') else {
-        return false;
-    };
-    start.trim().parse::<u64>() == Ok(expected_start)
+    header
+        .trim()
+        .strip_prefix("bytes ")
+        .and_then(|rest| rest.split_once('/')?.0.split_once('-'))
+        .is_some_and(|(start, _)| start.trim().parse() == Ok(expected_start))
 }
 
-/// Filename from a `Content-Disposition` header, preferring the RFC 5987 `filename*` form
-/// that carries non-ASCII titles correctly.
+/// Filename from `Content-Disposition`, preferring `filename*` for non-ASCII titles.
 pub fn filename_from_disposition(header: &str) -> Option<String> {
-    if let Some(idx) = header.find("filename*=") {
-        let value = &header[idx + "filename*=".len()..];
-        let value = value.split(';').next()?.trim();
-        // `UTF-8''<percent-encoded>`
-        if let Some((_charset, encoded)) = value.split_once("''") {
-            return Some(percent_decode(encoded));
-        }
+    let field = |name: &str| {
+        let value = &header[header.find(name)? + name.len()..];
+        Some(value.split(';').next().unwrap_or_default().trim())
+    };
+    // `UTF-8''<percent-encoded>`
+    if let Some((_charset, encoded)) = field("filename*=").and_then(|v| v.split_once("''")) {
+        return Some(percent_decode(encoded));
     }
-
-    let idx = header.find("filename=")?;
-    let value = &header[idx + "filename=".len()..];
-    let value = value.split(';').next()?.trim();
-    let value = value.trim_matches('"');
+    let value = field("filename=")?.trim_matches('"');
     (!value.is_empty()).then(|| value.to_string())
 }
 
 fn percent_decode(value: &str) -> String {
-    let bytes = value.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(byte) = u8::from_str_radix(&value[i + 1..i + 3], 16) {
-                out.push(byte);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
+    let mut out = Vec::with_capacity(value.len());
+    let mut rest = value.as_bytes();
+    while let Some((&first, tail)) = rest.split_first() {
+        let byte = tail
+            .get(..2)
+            .filter(|_| first == b'%')
+            .and_then(|hex| u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok());
+        out.push(byte.unwrap_or(first));
+        rest = if byte.is_some() { &tail[2..] } else { tail };
     }
     String::from_utf8_lossy(&out).into_owned()
 }
@@ -187,54 +170,43 @@ pub struct DiskSpace {
     pub total: u64,
 }
 
+/// The target folder may not exist yet, so its closest parent that does is asked about.
+#[cfg(any(unix, windows))]
+fn nearest_existing(path: &Path) -> Option<&Path> {
+    path.ancestors().find(|path| path.exists())
+}
+
 #[cfg(unix)]
 pub fn disk_space(path: &Path) -> Option<DiskSpace> {
-    use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
-    // Walk up to the nearest existing ancestor: the target directory may not exist yet.
-    let mut probe = path;
-    loop {
-        if probe.exists() {
-            break;
-        }
-        probe = probe.parent()?;
-    }
-
-    let c_path = CString::new(probe.as_os_str().as_bytes()).ok()?;
-    // SAFETY: `c_path` is a valid NUL-terminated string; `stat` is read only after success.
-    unsafe {
-        let mut stat: libc_statvfs = std::mem::zeroed();
-        if statvfs(c_path.as_ptr(), &mut stat) != 0 {
+    let path = std::ffi::CString::new(nearest_existing(path)?.as_os_str().as_bytes()).ok()?;
+    // SAFETY: `path` is a valid NUL-terminated string; `stat` is read only after success.
+    let stat = unsafe {
+        let mut stat: libc::statvfs = std::mem::zeroed();
+        if libc::statvfs(path.as_ptr(), &mut stat) != 0 {
             return None;
         }
-        Some(DiskSpace {
-            available: stat.f_bavail.saturating_mul(stat.f_frsize),
-            total: stat.f_blocks.saturating_mul(stat.f_frsize),
-        })
-    }
+        stat
+    };
+    Some(DiskSpace {
+        available: stat.f_bavail.saturating_mul(stat.f_frsize),
+        total: stat.f_blocks.saturating_mul(stat.f_frsize),
+    })
 }
 
 #[cfg(windows)]
 pub fn disk_space(path: &Path) -> Option<DiskSpace> {
     use std::os::windows::ffi::OsStrExt;
 
-    // Walk up to the nearest existing ancestor: the target directory may not exist yet.
-    let mut probe = path;
-    loop {
-        if probe.exists() {
-            break;
-        }
-        probe = probe.parent()?;
-    }
-
-    let wide: Vec<u16> = probe.as_os_str().encode_wide().chain(Some(0)).collect();
+    let path = nearest_existing(path)?.as_os_str();
+    let wide: Vec<u16> = path.encode_wide().chain(Some(0)).collect();
     let mut space = DiskSpace {
         available: 0,
         total: 0,
     };
 
-    // SAFETY: `wide` is NUL-terminated; out-params read only after success, and null is allowed for the one we skip.
+    // SAFETY: `wide` is NUL-terminated, and null is allowed for the out-param we skip.
     let ok = unsafe {
         GetDiskFreeSpaceExW(
             wide.as_ptr(),
@@ -262,30 +234,6 @@ pub fn disk_space(_path: &Path) -> Option<DiskSpace> {
     None
 }
 
-#[cfg(unix)]
-#[repr(C)]
-#[allow(non_camel_case_types)]
-struct libc_statvfs {
-    f_bsize: u64,
-    f_frsize: u64,
-    f_blocks: u64,
-    f_bfree: u64,
-    f_bavail: u64,
-    f_files: u64,
-    f_ffree: u64,
-    f_favail: u64,
-    f_fsid: u64,
-    f_flag: u64,
-    f_namemax: u64,
-    __spare: [i32; 6],
-}
-
-#[cfg(unix)]
-extern "C" {
-    #[link_name = "statvfs64"]
-    fn statvfs(path: *const std::ffi::c_char, buf: *mut libc_statvfs) -> i32;
-}
-
 pub fn check_space(target: &Path, needed: u64) -> CoreResult<()> {
     let Some(available) = available_space(target) else {
         // Unknown is not the same as insufficient; let the transfer try.
@@ -301,34 +249,28 @@ pub fn check_space(target: &Path, needed: u64) -> CoreResult<()> {
     Ok(())
 }
 
-/// A speed cap that can be changed while a transfer is running, shared between the settings
-/// command and every running download so a change takes effect on the next chunk.
+/// A speed cap shared with running downloads, so a change applies on the next chunk.
 #[derive(Debug, Clone, Default)]
-pub struct RateLimit(std::sync::Arc<std::sync::atomic::AtomicU64>);
+pub struct RateLimit(Arc<AtomicU64>);
 
 impl RateLimit {
     /// A limit in bytes per second. Zero means unlimited.
     pub fn new(bytes_per_second: u64) -> Self {
-        Self(std::sync::Arc::new(std::sync::atomic::AtomicU64::new(
-            bytes_per_second,
-        )))
+        Self(Arc::new(AtomicU64::new(bytes_per_second)))
     }
 
     pub fn set(&self, bytes_per_second: u64) {
-        self.0
-            .store(bytes_per_second, std::sync::atomic::Ordering::Relaxed);
+        self.0.store(bytes_per_second, Ordering::Relaxed);
     }
 
     pub fn get(&self) -> u64 {
-        self.0.load(std::sync::atomic::Ordering::Relaxed)
+        self.0.load(Ordering::Relaxed)
     }
 }
 
-/// A cooperative stop signal: the loop flushes and checkpoints on notice, leaving a
-/// consistent partial file rather than one truncated mid-write. A pause keeps what arrived;
-/// after a cancel the caller discards it.
+/// A cooperative stop: the loop flushes and checkpoints. After a cancel the caller discards it.
 #[derive(Debug, Clone, Default)]
-pub struct Cancel(std::sync::Arc<std::sync::atomic::AtomicU8>);
+pub struct Cancel(Arc<AtomicU8>);
 
 const RUNNING: u8 = 0;
 const CANCELLED: u8 = 1;
@@ -340,27 +282,31 @@ impl Cancel {
     }
 
     pub fn cancel(&self) {
-        self.0
-            .store(CANCELLED, std::sync::atomic::Ordering::Relaxed);
+        self.0.store(CANCELLED, Ordering::Relaxed);
     }
 
     /// Does not soften a cancel already asked for.
     pub fn pause(&self) {
-        let _ = self.0.compare_exchange(
-            RUNNING,
-            PAUSED,
-            std::sync::atomic::Ordering::Relaxed,
-            std::sync::atomic::Ordering::Relaxed,
-        );
+        let _ = self
+            .0
+            .compare_exchange(RUNNING, PAUSED, Ordering::Relaxed, Ordering::Relaxed);
     }
 
     /// Whether the transfer was asked to stop, by a cancel or a pause.
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(std::sync::atomic::Ordering::Relaxed) != RUNNING
+        self.0.load(Ordering::Relaxed) != RUNNING
+    }
+
+    /// Fails once a stop was asked for, for loops that end on an error.
+    pub(crate) fn check(&self) -> CoreResult<()> {
+        if self.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        Ok(())
     }
 
     pub fn is_paused(&self) -> bool {
-        self.0.load(std::sync::atomic::Ordering::Relaxed) == PAUSED
+        self.0.load(Ordering::Relaxed) == PAUSED
     }
 
     /// The error a stopped transfer ends with.
@@ -374,7 +320,7 @@ impl Cancel {
 }
 
 /// How often a transfer waiting on a stalled connection looks for a stop.
-const STOP_POLL: std::time::Duration = std::time::Duration::from_millis(250);
+const STOP_POLL: Duration = Duration::from_millis(250);
 
 enum Next<T> {
     Chunk(T),
@@ -382,18 +328,17 @@ enum Next<T> {
     Stopped,
 }
 
-/// Paces a transfer to a byte-per-second budget by reading more slowly, letting TCP
-/// backpressure genuinely reduce bandwidth rather than merely delay it.
+/// Paces a transfer by reading more slowly, so TCP backpressure really cuts the bandwidth.
 #[derive(Debug)]
 struct RateLimiter {
     limit: RateLimit,
-    /// The limit the current budget window was measured against, kept so a rate change can be noticed.
+    /// The limit the current budget was measured against, so a change is noticed.
     window_limit: u64,
-    started: std::time::Instant,
+    started: Instant,
     transferred: u64,
 }
 
-const MIN_DELAY: std::time::Duration = std::time::Duration::from_millis(2);
+const MIN_DELAY: Duration = Duration::from_millis(2);
 
 impl RateLimiter {
     /// A limiter with a fixed rate, to keep the pacing arithmetic testable without a shared handle.
@@ -406,20 +351,19 @@ impl RateLimiter {
         Self {
             window_limit: limit.get(),
             limit,
-            started: std::time::Instant::now(),
+            started: Instant::now(),
             transferred: 0,
         }
     }
 
-    /// How long to wait before accepting more, having just taken `bytes`. Delays below
-    /// [`MIN_DELAY`] are skipped as not worth the scheduling cost.
-    fn delay_after(&mut self, bytes: u64) -> Option<std::time::Duration> {
+    /// How long to wait after taking `bytes`. Delays below [`MIN_DELAY`] are skipped.
+    fn delay_after(&mut self, bytes: u64) -> Option<Duration> {
         let current = self.limit.get();
 
-        // A changed limit restarts the accounting window, else a lowered cap would demand one enormous catch-up sleep.
+        // A changed limit starts over, or a lowered cap would demand one enormous sleep.
         if current != self.window_limit {
             self.window_limit = current;
-            self.started = std::time::Instant::now();
+            self.started = Instant::now();
             self.transferred = 0;
         }
 
@@ -429,10 +373,34 @@ impl RateLimiter {
         self.transferred += bytes;
 
         // Measured from the transfer's own start, so a burst is repaid over following chunks.
-        let earned = std::time::Duration::from_secs_f64(self.transferred as f64 / current as f64);
+        let earned = Duration::from_secs_f64(self.transferred as f64 / current as f64);
         earned
             .checked_sub(self.started.elapsed())
             .filter(|delay| *delay >= MIN_DELAY)
+    }
+}
+
+/// Turns received bytes into progress reports for one transfer.
+struct Meter {
+    started: Instant,
+    baseline: u64,
+    total_bytes: Option<u64>,
+    resumable: bool,
+}
+
+impl Meter {
+    fn at(&self, received_bytes: u64) -> Progress {
+        let elapsed = self.started.elapsed().as_secs_f64();
+        Progress {
+            received_bytes,
+            total_bytes: self.total_bytes,
+            bytes_per_second: if elapsed > 0.0 {
+                (received_bytes - self.baseline) as f64 / elapsed
+            } else {
+                0.0
+            },
+            resumable: self.resumable,
+        }
     }
 }
 
@@ -476,8 +444,7 @@ impl Downloader {
         self
     }
 
-    /// Transfer `url` into `destination`, reporting progress through `on_progress`.
-    /// `authorize` is a closure so this crate stays independent of how the caller authenticates.
+    /// Transfers `url` into `destination`. `authorize` keeps this crate free of the caller's auth.
     pub async fn download<F, A>(
         &self,
         url: &str,
@@ -530,15 +497,26 @@ impl Downloader {
             }
         }
 
-        let response = request.send().await?.error_for_status()?;
+        let response = request.send().await?;
+        // Nothing left to send: the last stop came right after the final byte.
+        if response.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE
+            && unpack_point.is_none()
+            && resume_from > 0
+            && checkpoint.is_some_and(|cp| cp.total_bytes == Some(resume_from))
+        {
+            Checkpoint::clear(destination).await?;
+            return Ok(Outcome::File(DownloadOutcome {
+                path: destination.to_path_buf(),
+                bytes: resume_from,
+                mode: StartMode::Resumed,
+            }));
+        }
+        let response = response.error_for_status()?;
         let status = response.status();
         let headers = response.headers().clone();
-        // Gameyfin sends games as octet streams. A lapsed session is redirected to the sign-in
-        // page, and the REST API answers a link provider with JSON: neither is the game.
-        let content_type = headers
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or_default();
+        let header = |name| headers.get(name).and_then(|v| v.to_str().ok());
+        // Games come as octet streams. A sign-in page or an API's JSON is not the game.
+        let content_type = header(reqwest::header::CONTENT_TYPE).unwrap_or_default();
         if content_type.starts_with("text/html") {
             return Err(CoreError::SignInRequired);
         }
@@ -549,43 +527,27 @@ impl Downloader {
         }
 
         // A weak validator cannot vouch for a byte range.
-        let etag = headers
-            .get(reqwest::header::ETAG)
-            .and_then(|v| v.to_str().ok())
+        let etag = header(reqwest::header::ETAG)
             .filter(|v| !v.starts_with("W/"))
             .map(str::to_string);
         let accepts_ranges = status == reqwest::StatusCode::PARTIAL_CONTENT
-            || headers
-                .get(reqwest::header::ACCEPT_RANGES)
-                .and_then(|v| v.to_str().ok())
+            || header(reqwest::header::ACCEPT_RANGES)
                 .is_some_and(|v| v.eq_ignore_ascii_case("bytes"));
         let resumable = etag.is_some() && accepts_ranges;
-        let filename = headers
-            .get(reqwest::header::CONTENT_DISPOSITION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(filename_from_disposition);
+        let filename =
+            header(reqwest::header::CONTENT_DISPOSITION).and_then(filename_from_disposition);
 
-        let (mode, mut written) =
-            if resume_from > 0 && status == reqwest::StatusCode::PARTIAL_CONTENT {
-                let honoured = headers
-                    .get(reqwest::header::CONTENT_RANGE)
-                    .and_then(|v| v.to_str().ok())
-                    .map(|h| content_range_starts_at(h, resume_from))
-                    .unwrap_or(false);
-                if honoured {
-                    (StartMode::Resumed, resume_from)
-                } else {
-                    // A 206 for a range we did not ask for: safer to start again.
-                    (StartMode::RestartedByServer, 0)
-                }
-            } else if resume_from > 0 {
-                // Whole file despite the Range header: Gameyfin without Range support, or a changed file.
-                (StartMode::RestartedByServer, 0)
-            } else {
-                (StartMode::Fresh, 0)
-            };
+        let honoured = status == reqwest::StatusCode::PARTIAL_CONTENT
+            && header(reqwest::header::CONTENT_RANGE)
+                .is_some_and(|range| content_range_starts_at(range, resume_from));
+        let (mode, mut written) = match resume_from {
+            0 => (StartMode::Fresh, 0),
+            _ if honoured => (StartMode::Resumed, resume_from),
+            // The whole file, or a range we did not ask for: safer to start again.
+            _ => (StartMode::RestartedByServer, 0),
+        };
 
-        // `Content-Length` is the remaining bytes, so a resumed transfer adds the offset back for the true total.
+        // `Content-Length` counts only what is still to come.
         let total_bytes = response.content_length().map(|len| len + written);
 
         if let (Some(point), Some(dir), StartMode::Resumed) = (unpack_point, unpack_into, mode) {
@@ -618,11 +580,7 @@ impl Downloader {
                     None => break,
                 }
             }
-            let first: Vec<u8> = head
-                .iter()
-                .flat_map(|chunk| chunk.iter().copied())
-                .take(SNIFF_BYTES)
-                .collect();
+            let first: Vec<u8> = head.iter().flatten().copied().take(SNIFF_BYTES).collect();
             if let Some(kind) = crate::extract::streamable_kind(&first) {
                 let stream = futures_util::stream::iter(head.into_iter().map(Ok)).chain(stream);
                 // Only a zip records where it can resume.
@@ -648,13 +606,11 @@ impl Downloader {
         let mut stream = futures_util::stream::iter(head.into_iter().map(Ok)).chain(stream);
 
         let file = if written > 0 {
-            let mut f = tokio::fs::OpenOptions::new()
-                .write(true)
-                .open(destination)
-                .await?;
+            let mut options = tokio::fs::OpenOptions::new();
+            let mut f = options.write(true).open(destination).await?;
             // Discard anything past the resume point; it was never acknowledged.
             f.set_len(written).await?;
-            f.seek_end().await?;
+            f.seek(std::io::SeekFrom::End(0)).await?;
             f
         } else {
             tokio::fs::File::create(destination).await?
@@ -665,80 +621,53 @@ impl Downloader {
         let mut cp = Checkpoint::new(total_bytes, etag, filename);
         cp.received_bytes = written;
 
-        let started = std::time::Instant::now();
-        let mut last_flush = std::time::Instant::now();
-        let baseline = written;
-
-        // Record the transfer before any bytes move, so even an immediate failure can be resumed from.
+        // Before any bytes move, so even an immediate failure can be resumed from.
         cp.save(destination).await?;
 
+        let meter = Meter {
+            started: Instant::now(),
+            baseline: written,
+            total_bytes,
+            resumable,
+        };
+        let mut last_flush = Instant::now();
         let mut limiter = RateLimiter::shared(self.rate_limit.clone());
-
-        loop {
+        let pumped: CoreResult<()> = loop {
             let chunk = match self.next_unless_stopped(&mut stream).await {
-                Next::Chunk(chunk) => chunk,
-                Next::End => break,
-                Next::Stopped => {
-                    persist(&mut file, &mut cp, destination, written).await;
-                    return Err(self.cancel.stop_error());
-                }
+                Next::Chunk(Ok(chunk)) => chunk,
+                Next::Chunk(Err(e)) => break Err(e.into()),
+                Next::End => break Ok(()),
+                Next::Stopped => break Err(self.cancel.stop_error()),
             };
-
-            // A dropped connection must not lose progress already on disk; the periodic flush can be behind.
-            let chunk = match chunk {
-                Ok(chunk) => chunk,
-                Err(e) => {
-                    persist(&mut file, &mut cp, destination, written).await;
-                    return Err(e.into());
-                }
-            };
-
             if let Err(e) = file.write_all(&chunk).await {
-                persist(&mut file, &mut cp, destination, written).await;
-                return Err(e.into());
+                break Err(e.into());
             }
             written += chunk.len() as u64;
-
-            let elapsed = started.elapsed().as_secs_f64();
-            let rate = if elapsed > 0.0 {
-                (written - baseline) as f64 / elapsed
-            } else {
-                0.0
-            };
-            on_progress(Progress {
-                received_bytes: written,
-                total_bytes,
-                bytes_per_second: rate,
-                resumable,
-            });
-
+            on_progress(meter.at(written));
             if let Some(delay) = limiter.delay_after(chunk.len() as u64) {
                 tokio::time::sleep(delay).await;
             }
-
             if last_flush.elapsed() >= FLUSH_INTERVAL {
-                file.flush().await?;
-                cp.received_bytes = written;
-                cp.save(destination).await?;
-                last_flush = std::time::Instant::now();
+                if let Err(e) = flush(&mut file, &mut cp, destination, written).await {
+                    break Err(e);
+                }
+                last_flush = Instant::now();
             }
-        }
+        };
 
-        file.flush().await?;
+        // Kept whatever happened: the periodic flush can be behind, and a next attempt resumes.
+        let flushed = flush(&mut file, &mut cp, destination, written).await;
+        if let (Err(_), Err(e)) = (&pumped, &flushed) {
+            tracing::warn!("could not record download progress for {destination:?}: {e}");
+        }
+        pumped.and(flushed)?;
         drop(file);
-
-        if let Some(expected) = total_bytes {
-            if written != expected {
-                // Leave the partial file and checkpoint so the next attempt can resume.
-                cp.received_bytes = written;
-                cp.save(destination).await?;
-                return Err(CoreError::SizeMismatch {
-                    expected,
-                    actual: written,
-                });
-            }
+        if let Some(expected) = total_bytes.filter(|expected| *expected != written) {
+            return Err(CoreError::SizeMismatch {
+                expected,
+                actual: written,
+            });
         }
-
         Checkpoint::clear(destination).await?;
 
         Ok(Outcome::File(DownloadOutcome {
@@ -765,10 +694,7 @@ impl Downloader {
         }
     }
 
-    /// Unpacks an archive into `dir` as it downloads. A zip with an `ETag` in `checkpoint`
-    /// records the entry it is in, so a pause or a dropped connection continues from there.
-    /// Anything else that stops removes the folder rather than leaving half a game, except
-    /// a pause, whose next attempt starts over.
+    /// Unpacks an archive as it downloads. Only a zip with an `ETag` can continue later.
     #[allow(clippy::too_many_arguments)]
     async fn unpack<S, F>(
         &self,
@@ -805,13 +731,11 @@ impl Downloader {
         let unpacker = {
             let (dir, cancel, mark) = (dir.to_path_buf(), self.cancel.clone(), mark.clone());
             tokio::task::spawn_blocking(move || {
-                crate::extract::unpack_stream(
-                    kind,
-                    ChunkReader::new(receiver),
-                    &dir,
-                    &cancel,
-                    &mark,
-                )
+                let reader = ChunkReader {
+                    chunks: receiver,
+                    current: bytes::Bytes::new(),
+                };
+                crate::extract::unpack_stream(kind, reader, &dir, &cancel, &mark)
             })
         };
 
@@ -821,9 +745,14 @@ impl Downloader {
             checkpoint.save(destination).await?;
         }
 
-        let started = std::time::Instant::now();
-        let mut last_flush = std::time::Instant::now();
         let mut received = start.next_entry_at;
+        let meter = Meter {
+            started: Instant::now(),
+            baseline: received,
+            total_bytes: checkpoint.total_bytes,
+            resumable,
+        };
+        let mut last_flush = Instant::now();
         let mut limiter = RateLimiter::shared(self.rate_limit.clone());
         let pumped: CoreResult<()> = loop {
             let chunk = match self.next_unless_stopped(&mut stream).await {
@@ -838,17 +767,7 @@ impl Downloader {
                 break Ok(());
             }
             received += len;
-            let elapsed = started.elapsed().as_secs_f64();
-            on_progress(Progress {
-                received_bytes: received,
-                total_bytes: checkpoint.total_bytes,
-                bytes_per_second: if elapsed > 0.0 {
-                    (received - start.next_entry_at) as f64 / elapsed
-                } else {
-                    0.0
-                },
-                resumable,
-            });
+            on_progress(meter.at(received));
             if let Some(delay) = limiter.delay_after(len) {
                 tokio::time::sleep(delay).await;
             }
@@ -857,7 +776,7 @@ impl Downloader {
                 if let Err(e) = checkpoint.save(destination).await {
                     break Err(e);
                 }
-                last_flush = std::time::Instant::now();
+                last_flush = Instant::now();
             }
         };
 
@@ -911,63 +830,33 @@ impl Downloader {
 struct ChunkReader {
     chunks: tokio::sync::mpsc::Receiver<std::io::Result<bytes::Bytes>>,
     current: bytes::Bytes,
-    at: usize,
-}
-
-impl ChunkReader {
-    fn new(chunks: tokio::sync::mpsc::Receiver<std::io::Result<bytes::Bytes>>) -> Self {
-        Self {
-            chunks,
-            current: bytes::Bytes::new(),
-            at: 0,
-        }
-    }
 }
 
 impl std::io::Read for ChunkReader {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        while self.at == self.current.len() {
+        while self.current.is_empty() {
             match self.chunks.blocking_recv() {
-                Some(Ok(chunk)) => {
-                    self.current = chunk;
-                    self.at = 0;
-                }
-                Some(Err(e)) => return Err(e),
+                Some(chunk) => self.current = chunk?,
                 None => return Ok(0),
             }
         }
-        let n = buf.len().min(self.current.len() - self.at);
-        buf[..n].copy_from_slice(&self.current[self.at..self.at + n]);
-        self.at += n;
+        let n = buf.len().min(self.current.len());
+        buf[..n].copy_from_slice(&self.current.split_to(n));
         Ok(n)
     }
 }
 
-/// Flush and record progress on an error path, ignoring secondary failures so they cannot
-/// mask the original cause.
-async fn persist(
+/// Puts everything received on disk, then records how much that is.
+async fn flush(
     file: &mut tokio::io::BufWriter<tokio::fs::File>,
     cp: &mut Checkpoint,
     destination: &Path,
     written: u64,
-) {
-    let _ = file.flush().await;
+) -> CoreResult<()> {
+    let flushed = file.flush().await;
     cp.received_bytes = written;
-    if let Err(e) = cp.save(destination).await {
-        tracing::warn!("could not record download progress for {destination:?}: {e}");
-    }
-}
-
-/// Seek helper, kept local so the trait import does not leak into the module surface.
-trait SeekEnd {
-    async fn seek_end(&mut self) -> std::io::Result<()>;
-}
-
-impl SeekEnd for tokio::fs::File {
-    async fn seek_end(&mut self) -> std::io::Result<()> {
-        use tokio::io::AsyncSeekExt;
-        self.seek(std::io::SeekFrom::End(0)).await.map(|_| ())
-    }
+    cp.save(destination).await?;
+    Ok(flushed?)
 }
 
 #[cfg(test)]
@@ -982,8 +871,7 @@ mod tests {
         assert_eq!(limiter.delay_after(10_000), None, "unlimited to begin with");
 
         limit.set(1_000);
-        // The first chunk after a change opens a fresh window, so it is not itself
-        // delayed; the next one is, now that the budget is being measured.
+        // The first chunk after a change opens a fresh window, so only the next is delayed.
         limiter.delay_after(10_000);
         assert!(
             limiter.delay_after(10_000).is_some(),
@@ -1000,8 +888,7 @@ mod tests {
 
     #[test]
     fn lowering_the_limit_does_not_demand_a_catch_up_sleep() {
-        // Re-measuring already-transferred bytes against a slower rate would produce one
-        // enormous sleep and look like the download had frozen.
+        // Old bytes against a slower rate would make one huge sleep that looks frozen.
         let limit = RateLimit::new(10_000_000);
         let mut limiter = RateLimiter::shared(limit.clone());
         limiter.delay_after(5_000_000);
@@ -1009,15 +896,14 @@ mod tests {
         limit.set(1_000);
         let delay = limiter.delay_after(1);
         assert!(
-            delay.is_none_or(|d| d < std::time::Duration::from_secs(1)),
+            delay.is_none_or(|d| d < Duration::from_secs(1)),
             "got {delay:?}"
         );
     }
 
     #[test]
     fn a_cancel_signal_is_visible_through_every_clone() {
-        // The download loop holds a clone; cancelling through the registry's copy has to
-        // be what that loop sees.
+        // The loop holds a clone, which must see a cancel through the registry's copy.
         let cancel = Cancel::new();
         let held_by_download = cancel.clone();
         assert!(!held_by_download.is_cancelled());
@@ -1028,8 +914,7 @@ mod tests {
     #[test]
     fn a_rate_limiter_asks_for_no_delay_when_under_budget() {
         let mut limiter = RateLimiter::new(1_000_000);
-        // One byte earns a microsecond of budget, far too little to be worth sleeping
-        // for, and a chunk arrives this often.
+        // One byte earns a microsecond of budget, too little to sleep for.
         assert!(limiter.delay_after(1).is_none());
     }
 
@@ -1049,8 +934,7 @@ mod tests {
 
     #[test]
     fn the_limit_is_measured_across_the_whole_transfer() {
-        // Budget is cumulative, so a burst is repaid over subsequent chunks rather than
-        // each chunk being judged in isolation.
+        // The budget is cumulative, so later chunks repay a burst.
         let mut limiter = RateLimiter::new(1_000);
         let first = limiter.delay_after(2_000).expect("a delay");
         let second = limiter.delay_after(2_000).expect("a delay");

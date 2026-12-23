@@ -1,6 +1,7 @@
-import { useEffect, useState, type InputHTMLAttributes, type TextareaHTMLAttributes } from "react";
+import type { ComponentProps, InputHTMLAttributes, TextareaHTMLAttributes } from "react";
 
 import { Icon, type IconName } from "@/components/Icon";
+import { useDraft } from "@/lib/useDraft";
 
 const FIELD =
   "w-full min-w-0 rounded-lg border border-default-200 bg-content2 text-foreground outline-hidden transition-colors placeholder:text-foreground/35 focus:border-primary disabled:cursor-not-allowed disabled:opacity-50";
@@ -56,37 +57,52 @@ export function TextArea({
   );
 }
 
-/** A labelled text box that saves when you leave it or press Enter, not on every keystroke. */
+type Draft = { stored: string | undefined; onCommit: (value: string) => unknown };
+
+/** A text box that saves when you leave it or press Enter, not on every keystroke. */
+export function DraftInput({
+  stored,
+  onCommit,
+  ...rest
+}: Omit<ComponentProps<typeof TextInput>, "value" | "onChange" | "onBlur"> & Draft) {
+  const draft = useDraft(stored, onCommit);
+  return (
+    <TextInput
+      spellCheck={false}
+      onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()}
+      {...rest}
+      {...draft}
+    />
+  );
+}
+
+/** `DraftInput` for several lines, where Enter starts a new one. */
+export function DraftArea({
+  stored,
+  onCommit,
+  ...rest
+}: Omit<ComponentProps<typeof TextArea>, "value" | "onChange" | "onBlur"> & Draft) {
+  return <TextArea spellCheck={false} {...rest} {...useDraft(stored, onCommit)} />;
+}
+
+/** A `DraftInput` with its label above. */
 export function TextField({
   label,
   value,
   onCommit,
   type = "text",
   placeholder,
-  mono,
 }: {
   label: string;
   value: string;
-  onCommit: (value: string) => void;
+  onCommit: (value: string) => unknown;
   type?: string;
   placeholder?: string;
-  mono?: boolean;
 }) {
-  const [draft, setDraft] = useState(value);
-  useEffect(() => setDraft(value), [value]);
-
   return (
     <label className="flex flex-col gap-1">
       <span className="text-xs text-foreground/85">{label}</span>
-      <TextInput
-        type={type}
-        mono={mono}
-        placeholder={placeholder}
-        value={draft}
-        onChange={(e) => setDraft(e.target.value)}
-        onBlur={() => draft !== value && onCommit(draft)}
-        onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()}
-      />
+      <DraftInput type={type} placeholder={placeholder} stored={value} onCommit={onCommit} />
     </label>
   );
 }

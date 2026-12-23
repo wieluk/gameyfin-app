@@ -1,5 +1,4 @@
-/** Where each help button leads in the published docs. Kept in one place so a renamed heading
- *  is caught by the test beside it, not by a user landing at the top of the wrong page. */
+/** Where each help button leads. In one place, so the test catches renamed headings. */
 
 const DOCS_URL = "https://wieluk.github.io/gameyfin-app/docs/";
 

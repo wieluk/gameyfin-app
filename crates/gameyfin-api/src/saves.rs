@@ -4,8 +4,10 @@ use std::path::Path;
 
 use reqwest::header::{CONTENT_LENGTH, CONTENT_TYPE};
 use reqwest::{Body, StatusCode};
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{json, Value};
+use sha2::Sha256;
 use tokio::io::AsyncWriteExt;
 use tokio_util::io::ReaderStream;
 
@@ -36,8 +38,7 @@ pub struct SaveVersion {
     pub locked: bool,
     #[serde(default)]
     pub created_at: Option<String>,
-    /// The version that was newest when this one was written. Only a folder or WebDAV store
-    /// records it: with no compare-and-swap there, it is how two PCs uploading at once is told.
+    /// The newest version when this was written, so a store without locking can spot a clash.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_save_id: Option<String>,
 }
@@ -75,55 +76,45 @@ struct ConflictBody {
     base_save_id: Option<String>,
 }
 
-/// An id written as a number or a string: the server sends a number, a folder store sends
-/// a filename.
-fn lenient_id<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
-    Ok(match serde_json::Value::deserialize(deserializer)? {
-        serde_json::Value::String(text) => text,
-        serde_json::Value::Number(number) => number.to_string(),
+/// An id written as a number (server) or a string (a folder store's filename).
+fn lenient_id<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    Value::deserialize(deserializer).map(id_text)
+}
+
+pub fn lenient_optional_id<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    Ok(Option::<Value>::deserialize(deserializer)?.map(id_text))
+}
+
+fn id_text(id: Value) -> String {
+    match id {
+        Value::String(text) => text,
         other => other.to_string(),
+    }
+}
+
+/// The number the server's methods take, refusing an id from a folder or WebDAV store.
+fn server_id(save_id: &str) -> ApiResult<i64> {
+    save_id
+        .parse()
+        .map_err(|_| ApiError::Other(format!("not a server save id: {save_id}")))
+}
+
+fn decode<T: DeserializeOwned>(endpoint: &str, body: &str) -> ApiResult<T> {
+    serde_json::from_str(body).map_err(|source| ApiError::Decode {
+        endpoint: endpoint.into(),
+        source,
     })
 }
 
-pub fn lenient_optional_id<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<String>, D::Error> {
-    Ok(
-        match Option::<serde_json::Value>::deserialize(deserializer)? {
-            None | Some(serde_json::Value::Null) => None,
-            Some(serde_json::Value::String(text)) => Some(text),
-            Some(serde_json::Value::Number(number)) => Some(number.to_string()),
-            Some(other) => Some(other.to_string()),
-        },
-    )
-}
-
-/// SHA-256 of a file, hex encoded, read in chunks so a large archive stays off the heap.
+/// SHA-256 of a file, hex encoded.
 pub async fn hash_file(path: &Path) -> std::io::Result<String> {
-    use tokio::io::AsyncReadExt;
-
-    let mut file = tokio::fs::File::open(path).await?;
-    let mut hasher = Sha256::new();
-    let mut buffer = vec![0u8; 64 * 1024];
-
-    loop {
-        let read = file.read(&mut buffer).await?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-    }
-
-    Ok(hasher
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect())
+    crate::checksum::file_hex::<Sha256>(path).await
 }
 
 impl GameyfinClient {
-    /// Versions for a game, newest first. Also the capability probe: an unknown game has no
-    /// versions rather than a 404, so a 404 means the route itself is missing.
+    /// Versions for a game, newest first. An unknown game has none, so a 404 means no save sync.
     pub async fn list_saves(&self, game_id: i64) -> ApiResult<Vec<SaveVersion>> {
         let url = self.url_for(&format!("/saves/game/{game_id}"));
         let req = self.auth().apply(self.http().get(&url)).await?;
@@ -142,10 +133,7 @@ impl GameyfinClient {
                 .refused_or_unsupported(e, format!("GET {url}"), status.as_u16())
                 .await);
         }
-        serde_json::from_str(&body).map_err(|source| ApiError::Decode {
-            endpoint: "list_saves".into(),
-            source,
-        })
+        decode("list_saves", &body)
     }
 
     /// Streams a version to `destination`. Returns the number of bytes written.
@@ -155,14 +143,9 @@ impl GameyfinClient {
         save_id: &str,
         destination: &Path,
     ) -> ApiResult<u64> {
-        self.download_from(&format!("/saves/game/{game_id}/{save_id}"), destination)
-            .await
-    }
-
-    async fn download_from(&self, path: &str, destination: &Path) -> ApiResult<u64> {
         use futures_util::StreamExt;
 
-        let url = self.url_for(path);
+        let url = self.url_for(&format!("/saves/game/{game_id}/{save_id}"));
         let req = self.auth().apply(self.http().get(&url)).await?;
         let resp = req.send().await?;
         let status = resp.status();
@@ -212,20 +195,18 @@ impl GameyfinClient {
             .header("X-Content-Hash", &metadata.content_hash)
             .body(Body::wrap_stream(ReaderStream::new(file)));
 
-        if !metadata.platform.is_empty() {
-            req = req.header("X-Save-Platform", &metadata.platform);
+        let platform = Some(&metadata.platform).filter(|platform| !platform.is_empty());
+        for (name, value) in [
+            ("X-Save-Platform", platform),
+            ("X-Installation-Id", metadata.installation_id.as_ref()),
+            ("X-Device-Name", metadata.device_name.as_ref()),
+            ("X-Ludusavi-Title", metadata.ludusavi_title.as_ref()),
+        ] {
+            if let Some(value) = value {
+                req = req.header(name, value);
+            }
         }
-        if let Some(id) = &metadata.installation_id {
-            req = req.header("X-Installation-Id", id);
-        }
-        if let Some(name) = &metadata.device_name {
-            req = req.header("X-Device-Name", name);
-        }
-        if let Some(title) = &metadata.ludusavi_title {
-            req = req.header("X-Ludusavi-Title", title);
-        }
-        // Server ids are numbers. One from a folder or WebDAV store fails to parse there and
-        // comes back as a bare 403, which reads as a dead session.
+        // A folder store's id fails to parse there and comes back as a 403, like a dead session.
         match metadata.base_save_id.as_deref() {
             Some(base) if base.parse::<i64>().is_ok() => req = req.header("X-Base-Save-Id", base),
             Some(base) => tracing::warn!(base, "dropping a base save id the server never issued"),
@@ -242,11 +223,7 @@ impl GameyfinClient {
         match status {
             StatusCode::NO_CONTENT => Ok(UploadOutcome::Unchanged),
             StatusCode::CONFLICT => {
-                let conflict: ConflictBody =
-                    serde_json::from_str(&body).map_err(|source| ApiError::Decode {
-                        endpoint: "upload_save".into(),
-                        source,
-                    })?;
+                let conflict: ConflictBody = decode("upload_save", &body)?;
                 Ok(UploadOutcome::Conflict {
                     remote: Box::new(conflict.remote),
                     base_save_id: conflict.base_save_id,
@@ -254,35 +231,20 @@ impl GameyfinClient {
             }
             _ => {
                 check_status("upload_save", status, &body)?;
-                let stored: SaveVersion =
-                    serde_json::from_str(&body).map_err(|source| ApiError::Decode {
-                        endpoint: "upload_save".into(),
-                        source,
-                    })?;
-                Ok(UploadOutcome::Stored(Box::new(stored)))
+                Ok(UploadOutcome::Stored(decode("upload_save", &body)?))
             }
         }
     }
 
     /// Marks a version exempt from retention pruning. Metadata only, so this one goes over Hilla.
     pub async fn set_save_locked(&self, save_id: &str, locked: bool) -> ApiResult<()> {
-        let id: i64 = save_id
-            .parse()
-            .map_err(|_| ApiError::Other(format!("not a server save id: {save_id}")))?;
-        self.call::<Option<serde_json::Value>>(
-            "SaveSyncEndpoint",
-            "setLocked",
-            serde_json::json!({ "saveId": id, "locked": locked }),
-        )
-        .await?;
-        Ok(())
+        let params = json!({ "saveId": server_id(save_id)?, "locked": locked });
+        self.call_void("SaveSyncEndpoint", "setLocked", params)
+            .await
     }
 
     pub async fn my_saves(&self) -> ApiResult<Vec<SaveVersion>> {
-        match self
-            .call("SaveSyncEndpoint", "getMySaves", serde_json::json!({}))
-            .await
-        {
+        match self.call("SaveSyncEndpoint", "getMySaves", json!({})).await {
             Ok(saves) => Ok(saves),
             Err(e) => Err(self
                 .refused_or_unsupported(e, "SaveSyncEndpoint.getMySaves".into(), 403)
@@ -290,8 +252,7 @@ impl GameyfinClient {
         }
     }
 
-    /// A server without save sync refuses its routes rather than answering 404, which reads
-    /// exactly like a dead session. A session that still works tells the two apart.
+    /// Tells a dead session from a server without save sync, which also answers 403.
     async fn refused_or_unsupported(
         &self,
         error: ApiError,
@@ -311,27 +272,14 @@ impl GameyfinClient {
     pub async fn delete_saves(&self, save_ids: &[&str]) -> ApiResult<()> {
         let ids = save_ids
             .iter()
-            .map(|id| {
-                id.parse::<i64>()
-                    .map_err(|_| ApiError::Other(format!("not a server save id: {id}")))
-            })
+            .map(|id| server_id(id))
             .collect::<ApiResult<Vec<i64>>>()?;
-        self.call::<Option<serde_json::Value>>(
-            "SaveSyncEndpoint",
-            "deleteSaves",
-            serde_json::json!({ "saveIds": ids }),
-        )
-        .await?;
-        Ok(())
-    }
-
-    pub async fn delete_save(&self, game_id: i64, save_id: &str) -> ApiResult<()> {
-        self.delete_at(&format!("/saves/game/{game_id}/{save_id}"))
+        self.call_void("SaveSyncEndpoint", "deleteSaves", json!({ "saveIds": ids }))
             .await
     }
 
-    async fn delete_at(&self, path: &str) -> ApiResult<()> {
-        let url = self.url_for(path);
+    pub async fn delete_save(&self, game_id: i64, save_id: &str) -> ApiResult<()> {
+        let url = self.url_for(&format!("/saves/game/{game_id}/{save_id}"));
         let req = self.auth().apply(self.http().delete(&url)).await?;
         let resp = req.send().await?;
         let status = resp.status();
@@ -355,8 +303,7 @@ fn check_status(endpoint: &str, status: StatusCode, body: &str) -> ApiResult<()>
 
 /// Maps the statuses the save routes add on top of the usual ones.
 fn status_error(endpoint: &str, status: StatusCode, body: &str) -> ApiError {
-    // 401 and 403 both become `Unauthenticated`, which reads as a dead session and hides
-    // which one it was. A rejected save upload with a live session is a 403.
+    // Logged, since 401 and 403 both become `Unauthenticated` and hide which it was.
     tracing::warn!(
         endpoint,
         status = status.as_u16(),

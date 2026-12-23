@@ -17,6 +17,37 @@ import type { ProtonRelease } from "@/bindings/ProtonRelease";
 import type { TransferProgress as Transfer } from "@/bindings/TransferProgress";
 import { ActionError, Facts, Row, Section, useSettingSaver } from "./controls";
 
+const BUILDS: Array<{
+  family: ProtonFamily;
+  latest: "latestUmu" | "latestGe" | "latestCachyos";
+  label: string;
+  hint: string;
+  /** Can be removed, since nothing falls back to it. */
+  optional: boolean;
+}> = [
+  {
+    family: "umu-proton",
+    latest: "latestUmu",
+    label: "UMU-Proton",
+    hint: "What every game runs on, unless it picks another build. Downloads on the first launch.",
+    optional: false,
+  },
+  {
+    family: "ge-proton",
+    latest: "latestGe",
+    label: "GE-Proton",
+    hint: "Optional. Adds media codecs some cutscenes need.",
+    optional: true,
+  },
+  {
+    family: "proton-cachyos",
+    latest: "latestCachyos",
+    label: "Proton-CachyOS",
+    hint: "Optional. Often the first to carry a fix for a new game.",
+    optional: true,
+  },
+];
+
 /** Proton, which runs Windows games, and the 32-bit support installers need. */
 export function ProtonSection() {
   const invalidate = useInvalidate();
@@ -29,7 +60,7 @@ export function ProtonSection() {
   const status = useProtonStatus();
   const proton = status.data;
   const downloading = busy !== null && busy !== "i386";
-  useTauriEvent<Transfer>("proton-progress", setProgress, downloading);
+  useTauriEvent<Transfer>("proton-progress", setProgress, { enabled: downloading });
 
   async function run(key: ProtonFamily | "i386", work: () => Promise<unknown>) {
     setBusy(key);
@@ -44,9 +75,6 @@ export function ProtonSection() {
     setProgress(null);
   }
 
-  const installedOf = (family: ProtonFamily) =>
-    proton?.installed.find((build) => build.family === family);
-
   return (
     <Section title="Proton" help="windowsGames">
       {proton?.launcherProblem && (
@@ -55,40 +83,19 @@ export function ProtonSection() {
         </Alert>
       )}
       <div className="flex flex-col gap-1.5">
-        <BuildRow
-          label="UMU-Proton"
-          hint="What every game runs on, unless it picks another build. Downloads on the first launch."
-          installed={installedOf("umu-proton")}
-          latest={proton?.latestUmu}
-          loading={!proton}
-          download={busy === "umu-proton" ? { progress } : undefined}
-          disabled={busy !== null}
-          onDownload={() => void run("umu-proton", () => backend.installProton("umu-proton"))}
-        />
-        <BuildRow
-          label="GE-Proton"
-          hint="Optional. Adds media codecs some cutscenes need."
-          installed={installedOf("ge-proton")}
-          latest={proton?.latestGe}
-          loading={!proton}
-          download={busy === "ge-proton" ? { progress } : undefined}
-          disabled={busy !== null}
-          onDownload={() => void run("ge-proton", () => backend.installProton("ge-proton"))}
-          onRemove={(name) => void run("ge-proton", () => backend.removeProton(name))}
-        />
-        <BuildRow
-          label="Proton-CachyOS"
-          hint="Optional. Often the first to carry a fix for a new game."
-          installed={installedOf("proton-cachyos")}
-          latest={proton?.latestCachyos}
-          loading={!proton}
-          download={busy === "proton-cachyos" ? { progress } : undefined}
-          disabled={busy !== null}
-          onDownload={() =>
-            void run("proton-cachyos", () => backend.installProton("proton-cachyos"))
-          }
-          onRemove={(name) => void run("proton-cachyos", () => backend.removeProton(name))}
-        />
+        {BUILDS.map(({ family, latest, optional, ...text }) => (
+          <BuildRow
+            key={family}
+            {...text}
+            installed={proton?.installed.find((build) => build.family === family)}
+            latest={proton?.[latest]}
+            loading={!proton}
+            download={busy === family ? { progress } : undefined}
+            disabled={busy !== null}
+            onDownload={() => void run(family, () => backend.installProton(family))}
+            onRemove={optional ? (name) => void run(family, () => backend.removeProton(name)) : undefined}
+          />
+        ))}
       </div>
       <Row
         label="32-bit programs"

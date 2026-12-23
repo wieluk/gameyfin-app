@@ -1,6 +1,4 @@
-//! A reverse proxy in front of Gameyfin, such as Pangolin, authenticates separately. When its
-//! session expires it answers instead of Gameyfin, which must read as "sign in again" rather
-//! than as a server that is down.
+//! A reverse proxy's expired session must read as "sign in again", not as a server that is down.
 
 use std::sync::Arc;
 

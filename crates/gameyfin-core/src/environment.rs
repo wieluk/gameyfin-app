@@ -1,5 +1,4 @@
-//! Per-game environment variables as `KEY=value` lines, split with [`crate::arguments::split`]
-//! so quoting works but a pasted value can never reach a shell.
+//! Per-game `KEY=value` lines, split without a shell so a pasted value cannot reach one.
 
 use std::collections::BTreeMap;
 
@@ -31,16 +30,14 @@ pub fn for_toggles(toggles: &LaunchToggles, proton: bool) -> Vec<(String, String
     .collect()
 }
 
-/// Asks Proton for its gamepad helper on every window. Left alone, Proton limits it to the
-/// dialogs it recognises, and a setup wizard is not one. A value already set is kept.
+/// Asks Proton for its gamepad helper on every window: it does not recognise setup wizards.
 pub fn gamepad_ui(environment: &mut BTreeMap<String, String>) {
     environment
         .entry("PROTON_USE_XALIA".to_string())
         .or_insert_with(|| "1".to_string());
 }
 
-/// Turns Wine's audio drivers off for one process tree, so an installer's music stays quiet
-/// while the prefix, and so the game, keeps its sound. Overrides already set win per DLL.
+/// Turns Wine's audio off for one process tree, so an installer is quiet. Set overrides win.
 pub fn without_audio(environment: &mut BTreeMap<String, String>) {
     const SILENT: &str = "winepulse.drv=d;winealsa.drv=d;wineoss.drv=d";
     let current = environment
@@ -57,7 +54,7 @@ pub fn parse(input: &str) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for line in input.lines() {
         let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
+        if line.starts_with('#') {
             continue;
         }
         // One line can hold several assignments, which is how a ProtonDB line is written.

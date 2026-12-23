@@ -1,8 +1,4 @@
-/**
- * What a controller's buttons mean. Everything moves real DOM focus rather than a selection
- * of its own, so keyboard users get the same behaviour and scrolling takes care of itself.
- * Movement between elements is geometric: see `spatial.ts`.
- */
+/** What a controller's buttons do. They move real DOM focus, so keyboard users get the same. */
 
 import type { AxisEvent } from "@/bindings/AxisEvent";
 
@@ -18,10 +14,7 @@ const FOCUSABLE = [
   '[tabindex]:not([tabindex="-1"])',
 ].join(",");
 
-/**
- * Whether an element can be reached now. A zero-sized rectangle catches what a CSS check
- * misses: a collapsed sidebar's labels, anything inside a hidden ancestor.
- */
+/** Whether an element can be reached now. Zero size catches anything inside a hidden ancestor. */
 function isReachable(element: Element): boolean {
   const rect = element.getBoundingClientRect();
   if (rect.width === 0 || rect.height === 0) return false;
@@ -51,23 +44,26 @@ function reachableIn(root: ParentNode): HTMLElement[] {
   return Array.from(root.querySelectorAll<HTMLElement>(FOCUSABLE)).filter(isReachable);
 }
 
-/**
- * What the user can move between. Confined to an open dialog, or a direction press would
- * focus the library behind it and activate something nobody can see.
- */
+/** What the user can move between: only an open dialog, never the page hidden behind it. */
 function navigableElements(): HTMLElement[] {
   return reachableIn(currentScope() ?? document);
 }
 
-/** The scrolling element around one, if any. */
-function scrollParent(element: HTMLElement): HTMLElement | null {
-  let node = element.parentElement;
-  while (node && node !== document.body) {
-    if (/auto|scroll/.test(getComputedStyle(node).overflowY)) return node;
-    node = node.parentElement;
+const overflows = (pane: HTMLElement) => pane.scrollHeight > pane.clientHeight;
+
+/** The first scrolling element from `node` outwards that also passes `accept`. */
+function scrollingFrom(
+  node: HTMLElement | null,
+  accept: (pane: HTMLElement) => boolean = () => true,
+): HTMLElement | null {
+  for (; node && node !== document.body; node = node.parentElement) {
+    if (/auto|scroll/.test(getComputedStyle(node).overflowY) && accept(node)) return node;
   }
   return null;
 }
+
+/** The scrolling element around one, if any. */
+const scrollParent = (element: HTMLElement) => scrollingFrom(element.parentElement);
 
 /** Whether any of an element shows, in the window and in the pane it scrolls with. */
 function isOnScreen(element: HTMLElement): boolean {
@@ -78,10 +74,7 @@ function isOnScreen(element: HTMLElement): boolean {
   return rect.bottom > top && rect.top < bottom;
 }
 
-/**
- * Where a controller starts inside a dialog or view: the element marked `data-nav-entry`, or
- * the first control inside a marked container, so A on a game lands on Install, not Close.
- */
+/** Where a controller starts: at or inside `data-nav-entry`, so A lands on Install, not Close. */
 function entryPoint(root: ParentNode, elements: HTMLElement[]): HTMLElement | null {
   for (const marked of root.querySelectorAll<HTMLElement>("[data-nav-entry]")) {
     if (elements.includes(marked)) return marked;
@@ -165,15 +158,14 @@ export function moveFocus(direction: Direction, repeat = false): boolean {
   return true;
 }
 
-/** Focus an element and bring it into view. Nearest, not centred: centring makes a grid
- * lurch under the user even when the target was already on screen. A held direction scrolls
- * at once, since each repeat would cut the previous smooth scroll short and stutter. */
+/** Focus an element and bring it into view. Nearest, not centred, which makes a grid lurch. */
 export function focusForPad(element: HTMLElement, repeat = false) {
   document.documentElement.dataset.padFocus = "true";
   element.focus({ preventScroll: true });
   element.scrollIntoView({
     block: "nearest",
     inline: "nearest",
+    // Each repeat of a held direction would cut a smooth scroll short and stutter.
     behavior: repeat ? "auto" : "smooth",
   });
   const region = regionOf(element);
@@ -196,10 +188,7 @@ export function focusInto(root: HTMLElement) {
   if (start) focusForPad(start);
 }
 
-/**
- * After a bumper switches tabs: the sidebar follows to the new tab, and focus lost with the
- * old view starts again at the new one's entry point.
- */
+/** After a tab switch: the sidebar follows, and focus lost with the old view starts afresh. */
 export function settleAfterNavigation() {
   const active = document.activeElement;
   const region = active instanceof HTMLElement ? regionOf(active) : null;
@@ -220,10 +209,7 @@ export function clearPadFocus() {
   delete document.documentElement.dataset.padFocus;
 }
 
-/**
- * Press the focused control. A `<select>` is returned instead: its native list cannot be
- * opened from script, so the caller shows a picker of its own.
- */
+/** Press the focused control. A `<select>`, which script cannot open, is returned instead. */
 export function activateFocused(): HTMLSelectElement | boolean {
   const active = document.activeElement;
   if (!(active instanceof HTMLElement)) return false;
@@ -280,10 +266,7 @@ export function chooseOption(select: HTMLSelectElement, value: string) {
   select.dispatchEvent(new Event("change", { bubbles: true }));
 }
 
-/**
- * Back: close the topmost dialog, or leave the field being edited. Dispatched as Escape,
- * which every dialog already handles for keyboard users.
- */
+/** Back: leave the field being edited, or close the topmost dialog, which listens for Escape. */
 export function goBack(): boolean {
   const active = document.activeElement;
   if (active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement) {
@@ -301,25 +284,19 @@ function scrollContainer(): HTMLElement | null {
   const scope = currentScope();
   const active = document.activeElement as HTMLElement | null;
   // Focus left behind a dialog must not scroll the page under it.
-  let node = active && (!scope || scope.contains(active)) ? active : null;
-  while (node && node !== document.body) {
-    const style = getComputedStyle(node);
-    const scrolls = /auto|scroll/.test(style.overflowY);
-    if (scrolls && node.scrollHeight > node.clientHeight) return node;
-    node = node.parentElement;
-  }
+  const inFront = active && (!scope || scope.contains(active)) ? active : null;
+  const around = scrollingFrom(inFront, overflows);
+  if (around) return around;
   // Panes scroll internally, so use one in the dialog or the view, not the document.
   const within = scope ?? contentRegion() ?? document;
   const panes = Array.from(within.querySelectorAll<HTMLElement>(".overflow-y-auto"));
   if (scope) panes.unshift(scope);
-  return panes.find((pane) => pane.scrollHeight > pane.clientHeight) ?? null;
+  return panes.find(overflows) ?? null;
 }
 
 /** Scroll by a fraction of a page. Used by the right stick and the triggers. */
 function scrollBy(amount: number) {
-  const container = scrollContainer();
-  if (!container) return;
-  container.scrollBy({ top: amount, behavior: "auto" });
+  scrollContainer()?.scrollBy({ top: amount, behavior: "auto" });
 }
 
 /** How fast the right stick scrolls, in pixels per poll at full push. */

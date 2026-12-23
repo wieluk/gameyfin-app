@@ -1,5 +1,4 @@
-//! Shared application state. Locks are std, never held across an await, so progress
-//! callbacks and drop guards can update state synchronously.
+//! Shared state. Locks are std and never held across an await, so callbacks can use them.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -36,38 +35,20 @@ pub struct CachedCatalog {
 pub const CATALOG_FORMAT: u32 = 1;
 
 /// A one-way flag that tasks can wait on, for "startup has read the settings file".
-#[derive(Debug)]
-struct ReadyFlag {
-    tx: tokio::sync::watch::Sender<bool>,
-    rx: tokio::sync::watch::Receiver<bool>,
-}
-
-impl Default for ReadyFlag {
-    fn default() -> Self {
-        let (tx, rx) = tokio::sync::watch::channel(false);
-        Self { tx, rx }
-    }
-}
+#[derive(Debug, Default)]
+struct ReadyFlag(tokio::sync::watch::Sender<bool>);
 
 impl ReadyFlag {
     fn set(&self) {
-        let _ = self.tx.send(true);
+        self.0.send_replace(true);
     }
 
     fn get(&self) -> bool {
-        *self.rx.borrow()
+        *self.0.borrow()
     }
 
     async fn wait(&self) {
-        let mut rx = self.rx.clone();
-        loop {
-            if *rx.borrow_and_update() {
-                return;
-            }
-            if rx.changed().await.is_err() {
-                return;
-            }
-        }
+        let _ = self.0.subscribe().wait_for(|ready| *ready).await;
     }
 }
 
@@ -129,8 +110,7 @@ pub struct AppState {
     settings: RwLock<Settings>,
     /// Serialises read-modify-write of settings, so concurrent changes are not lost.
     settings_writer: tokio::sync::Mutex<()>,
-    /// Set once the settings file has been read. Until then every field holds its default,
-    /// which would read as "no server, no session".
+    /// Set once the settings are read. Until then the defaults would read as "signed out".
     restored: ReadyFlag,
     config_dir: OnceLock<PathBuf>,
     http: OnceLock<reqwest::Client>,
@@ -139,18 +119,14 @@ pub struct AppState {
     pub account: tokio::sync::RwLock<()>,
     /// Every Ludusavi run shares one config dir (the manifest is 17 MB), so runs are serial.
     ludusavi_lock: Arc<tokio::sync::Mutex<()>>,
-    /// A scan of the whole machine runs for minutes, in a config directory of its own, so
-    /// it never stands between a game and the save it is waiting for at launch.
+    /// A whole-machine scan has its own lock, so no launch waits minutes for it.
     save_scan_lock: Arc<tokio::sync::Mutex<()>>,
-    /// Games whose automatic sync the user has asked to stop. Read between steps, never
-    /// mid-write, so skipping can never leave half a save behind.
+    /// Games whose sync should stop. Read between steps, so a save is never half written.
     save_skips: Arc<Mutex<HashSet<i64>>>,
-    /// Games started without the newer save they were waiting for. Their exit upload waits
-    /// for the user, or it would bury that save under whatever this session wrote.
+    /// Games started without a newer save. Their exit upload would bury it, so it waits.
     unsynced_sessions: Arc<Mutex<HashSet<i64>>>,
-    /// When a game's first-start save prompt was answered, so the launch it starts does not
-    /// check again what the answer just settled.
-    answered_offers: Arc<Mutex<std::collections::HashMap<i64, Instant>>>,
+    /// When a first-start prompt was answered, so its launch does not ask again.
+    answered_offers: Arc<Mutex<HashMap<i64, Instant>>>,
     /// Stops two launches downloading the same runtime into the same directory.
     runtime_lock: tokio::sync::Mutex<()>,
     /// Freshness cache: `list_entries` runs several times a second during a transfer.
@@ -222,8 +198,7 @@ impl AppState {
         Ok(())
     }
 
-    /// The cookies come along for a reverse proxy in front of Gameyfin, which has its own
-    /// session and knows nothing about device tokens.
+    /// The cookies come along for a reverse proxy, which knows no device tokens.
     pub fn connect_with_token(
         &self,
         base_url: &str,
@@ -240,9 +215,7 @@ impl AppState {
         Ok(())
     }
 
-    /// Swaps a cookie session for a device token where the server offers one, so the login
-    /// survives the session's idle timeout. Gameyfin 2.6 without them issues an API key, and
-    /// older servers keep the cookies.
+    /// Swaps the session for a device token or a 2.6 API key, where the server has them.
     pub async fn adopt_device_token(&self, base_url: &str) {
         let Some(client) = self.client() else {
             return;
@@ -254,23 +227,16 @@ impl AppState {
             .unwrap_or_else(|| "Gameyfin app".to_string());
         // The session was just accepted, so a refusal means the endpoint does not exist.
         let lacks = |e: &ApiError| e.is_auth() || matches!(e, ApiError::Status { status: 404, .. });
-        let token = match client.create_device_token(&name).await {
+        // A device token keeps Hilla, so the fork's saves and resumable downloads, and wins.
+        let mut issued = client.create_device_token(&name).await;
+        if issued.as_ref().is_err_and(lacks) {
+            issued = client.create_api_token(&name).await;
+        }
+        let token = match issued {
             Ok(token) => token,
-            // A device token keeps Hilla, so the fork's saves and resumable downloads, and wins.
-            Err(e) if lacks(&e) => match client.create_api_token(&name).await {
-                Ok(key) => key,
-                Err(e) if lacks(&e) => {
-                    tracing::debug!("the server issues no tokens");
-                    return;
-                }
-                Err(e) => {
-                    tracing::info!("could not get an API key, staying on the session: {e}");
-                    return;
-                }
-            },
+            Err(e) if lacks(&e) => return tracing::debug!("the server issues no tokens"),
             Err(e) => {
-                tracing::info!("could not get a device token, staying on the session: {e}");
-                return;
+                return tracing::info!("could not get a token, staying on the session: {e}");
             }
         };
         let kind = if gameyfin_api::is_api_key(&token) {
@@ -278,8 +244,7 @@ impl AppState {
         } else {
             "a device token"
         };
-        // Stored before use: a token only in memory would be lost on the next start. The
-        // cookies stay: a reverse proxy in front of Gameyfin still checks its own session.
+        // Stored before use, or a restart loses it. A reverse proxy still needs the cookies.
         let stored = self
             .set_settings(|s| s.device_token = Some(token.clone()))
             .await;
@@ -362,12 +327,8 @@ impl AppState {
 
     /// Fresh cache, else the server, else the offline mirror when the server is unreachable.
     pub async fn games(&self) -> gameyfin_api::ApiResult<Vec<Game>> {
-        const TTL: Duration = Duration::from_secs(30);
-
-        if let Some((fetched, games)) = read(&self.catalog).as_ref() {
-            if fetched.elapsed() < TTL {
-                return Ok(games.clone());
-            }
+        if let Some(games) = self.fresh_games() {
+            return Ok(games);
         }
 
         let _fetching = self.catalog_fetch.lock().await;
@@ -378,10 +339,8 @@ impl AppState {
         };
 
         // Whoever held the lock may just have fetched it.
-        if let Some((fetched, games)) = read(&self.catalog).as_ref() {
-            if fetched.elapsed() < TTL {
-                return Ok(games.clone());
-            }
+        if let Some(games) = self.fresh_games() {
+            return Ok(games);
         }
 
         // A delta needs the games it applies to, so an empty mirror starts over.
@@ -408,8 +367,7 @@ impl AppState {
                 self.set_reachable(false);
                 self.stale_games().ok_or(e)
             }
-            // A server that answers but cannot list (an API change, a fault on its side) must
-            // not hide the installed games, which play without it.
+            // A server that cannot list must not hide the installed games.
             Err(e) => {
                 tracing::warn!("could not list the library, showing the cached one: {e}");
                 let stale = self.stale_games().ok_or(e)?;
@@ -418,6 +376,14 @@ impl AppState {
                 Ok(stale)
             }
         }
+    }
+
+    fn fresh_games(&self) -> Option<Vec<Game>> {
+        const TTL: Duration = Duration::from_secs(30);
+        read(&self.catalog)
+            .as_ref()
+            .filter(|(fetched, _)| fetched.elapsed() < TTL)
+            .map(|(_, games)| games.clone())
     }
 
     fn stale_games(&self) -> Option<Vec<Game>> {
@@ -458,8 +424,7 @@ impl AppState {
             .ok_or_else(|| CommandError::msg("That game is no longer in the library."))
     }
 
-    /// The server's entry, else what this PC recorded of a game the server no longer lists,
-    /// with `true` for the latter. Without any list nothing says it is gone, so that is `false`.
+    /// The server's entry, else what this PC recorded, with `true` once the server dropped it.
     pub async fn game_or_local(&self, game_id: i64) -> CommandResult<(Game, bool)> {
         let missing = match self.games().await {
             Ok(games) => match games.into_iter().find(|g| g.id == game_id) {
@@ -477,16 +442,14 @@ impl AppState {
 
     /// A game's title for messages, never failing.
     pub async fn title(&self, game_id: i64) -> String {
-        self.game(game_id)
-            .await
-            .map(|g| g.title)
-            .unwrap_or_else(|_| {
-                let record = self.library().record(game_id);
-                let title = record.title.clone();
-                title
-                    .or_else(|| record.local_game(game_id).map(|game| game.title))
-                    .unwrap_or_else(|| format!("Game {game_id}"))
-            })
+        if let Ok(game) = self.game(game_id).await {
+            return game.title;
+        }
+        let record = self.library().record(game_id);
+        let recorded = record.title.clone();
+        recorded
+            .or_else(|| record.local_game(game_id).map(|game| game.title))
+            .unwrap_or_else(|| format!("Game {game_id}"))
     }
 
     fn cached_games(&self) -> Option<Vec<Game>> {
@@ -529,7 +492,11 @@ impl AppState {
         let _fetching = self.catalog_fetch.lock().await;
         let _writer = self.catalog_writer.lock().await;
         *write(&self.catalog) = None;
-        *write(&self.offline_catalog) = CachedCatalog::default();
+        // Current, or the next start would fetch the whole library again.
+        *write(&self.offline_catalog) = CachedCatalog {
+            format: CATALOG_FORMAT,
+            ..CachedCatalog::default()
+        };
         let Some(dir) = self.config_dir.get() else {
             return;
         };
@@ -621,8 +588,7 @@ impl AppState {
         Ok(count)
     }
 
-    /// The fix the umu database finds for a game, honouring the fixes setting. `proton` is
-    /// the build about to run, which settles which of the game's stores to name.
+    /// The umu fix for a game, if fixes are on. `proton` settles which store to name.
     pub async fn automatic_fix(&self, game_id: i64, proton: Option<&Path>) -> GameFix {
         if !self.settings().umu_fixes {
             return GameFix::default();
@@ -697,7 +663,7 @@ impl AppState {
         self.save_skips.clone()
     }
 
-    pub fn runs_on_proton(&self, game_id: i64, build: &std::path::Path) {
+    pub fn runs_on_proton(&self, game_id: i64, build: &Path) {
         lock(&self.proton_builds).insert(game_id, build.to_path_buf());
     }
 
@@ -731,7 +697,7 @@ impl AppState {
         self.unsynced_sessions.clone()
     }
 
-    pub fn answered_offers(&self) -> Arc<Mutex<std::collections::HashMap<i64, Instant>>> {
+    pub fn answered_offers(&self) -> Arc<Mutex<HashMap<i64, Instant>>> {
         self.answered_offers.clone()
     }
 
@@ -787,15 +753,14 @@ impl AppState {
         change: impl FnOnce(&mut Settings) -> Result<R, String>,
     ) -> CommandResult<R> {
         let _writer = self.settings_writer.lock().await;
-        // Writing before the file has been read would persist the defaults over whatever it
-        // holds, which for a stored session means signing the user out.
+        // Writing before the read would replace the file with defaults and sign out.
         let dir = self
             .config_dir
             .get()
             .filter(|_| self.restored.get())
             .ok_or_else(|| CommandError::msg("Gameyfin is still starting. Try again."))?;
         let mut next = self.settings();
-        let result = change(&mut next).map_err(CommandError::Message)?;
+        let result = change(&mut next)?;
         crate::persist::write_json(&dir.join(SETTINGS_FILE), &next, true)
             .await
             .map_err(|e| CommandError::msg(format!("could not save settings: {e}")))?;
@@ -816,8 +781,7 @@ impl AppState {
         self.restored.get()
     }
 
-    /// Waits for startup to have read the settings file, so a command cannot answer from
-    /// defaults. Bounded: a startup that never finishes must not hang the window forever.
+    /// Waits for the settings to be read. Bounded, so the window never hangs forever.
     pub async fn wait_until_restored(&self) -> bool {
         const GIVE_UP_AFTER: Duration = Duration::from_secs(20);
         if self.restored.get() {
@@ -868,8 +832,7 @@ impl AppState {
                 .await
                 .is_ok(),
         };
-        // Before the session check, which talks to the server: callers wait for the stored
-        // answer, not for a round trip that a slow or absent network can stretch out.
+        // Before the session check: callers wait for the file, not for the network.
         self.restored.set();
         let authenticated = connected && self.check_session(true).await.0;
         // Sessions from before the server issued device tokens are upgraded while they still work.

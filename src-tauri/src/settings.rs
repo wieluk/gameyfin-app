@@ -1,5 +1,4 @@
-//! Persisted client settings. Session cookies, device tokens and passwords live here too, in an
-//! owner-only file; moving them to the OS keyring is the intended next step.
+//! Client settings, with secrets, in an owner-only file. The OS keyring is the next step.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -7,8 +6,7 @@ use std::path::{Path, PathBuf};
 use gameyfin_core::InstallerKind;
 use serde::{Deserialize, Serialize};
 
-/// A partial update: a field that was not sent keeps its value. For text fields an empty
-/// string clears the value.
+/// A partial update: a missing field keeps its value, an empty string clears it.
 #[derive(Debug, Default, Clone, Deserialize, ts_rs::TS)]
 // Refused rather than ignored, so a misspelled field fails loudly instead of changing nothing.
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
@@ -123,11 +121,13 @@ impl SettingsPatch {
         }
         set_text!(device_name, save_folder, webdav_url, webdav_username,);
         // Passwords are not trimmed: spaces can be part of one.
-        if let Some(password) = &self.extraction_password {
-            s.extraction_password = Some(password.clone()).filter(|p| !p.is_empty());
-        }
-        if let Some(password) = &self.webdav_password {
-            s.webdav_password = Some(password.clone()).filter(|p| !p.is_empty());
+        for (patch, stored) in [
+            (&self.extraction_password, &mut s.extraction_password),
+            (&self.webdav_password, &mut s.webdav_password),
+        ] {
+            if let Some(password) = patch {
+                *stored = Some(password.clone()).filter(|p| !p.is_empty());
+            }
         }
         // Blank restores the default.
         let switches = |value: &String, kind: InstallerKind| {
@@ -189,6 +189,14 @@ pub struct Profile {
 }
 
 impl Profile {
+    fn new(server: &str, username: &str) -> Self {
+        Self {
+            server: server.to_owned(),
+            username: username.to_owned(),
+            ..Self::default()
+        }
+    }
+
     fn owned_by(&self, server: &str, username: &str) -> bool {
         self.username == username
             && (self.server == server || self.aliases.iter().any(|alias| alias == server))
@@ -213,8 +221,7 @@ pub struct Settings {
     pub extra_library_roots: Vec<String>,
     #[ts(skip)]
     pub cookies: HashMap<String, String>,
-    /// A login that outlives the web session, from servers that issue one. Wins over the cookies.
-    /// A fork device token (`gyf_`) or a Gameyfin 2.6 API key (`gf_pat_`), told apart by prefix.
+    /// A token that outlives the session and wins over it: `gyf_` (fork) or `gf_pat_` (2.6).
     #[ts(skip)]
     pub device_token: Option<String>,
     pub username: Option<String>,
@@ -395,8 +402,7 @@ impl From<Settings> for PublicSettings {
     }
 }
 
-/// How a request proves who sent it. Both can apply at once: the token is Gameyfin's, the
-/// cookies may be what a reverse proxy in front of it wants.
+/// How a request proves who sent it. Both can apply: a proxy may want the cookies.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Credentials {
     pub token: Option<String>,
@@ -536,7 +542,7 @@ impl Settings {
         self.is_configured() && (self.device_token.is_some() || !self.cookies.is_empty())
     }
 
-    pub fn profile_dir(&self, base: &std::path::Path) -> std::path::PathBuf {
+    pub fn profile_dir(&self, base: &Path) -> PathBuf {
         if self.active_profile == 0 {
             base.to_owned()
         } else {
@@ -547,11 +553,7 @@ impl Settings {
     pub fn remember_owner(&mut self) {
         if self.profiles.is_empty() {
             if let (Some(server), Some(username)) = (&self.server_url, &self.username) {
-                self.profiles.push(Profile {
-                    server: server.clone(),
-                    username: username.clone(),
-                    ..Default::default()
-                });
+                self.profiles.push(Profile::new(server, username));
             }
         }
     }
@@ -559,11 +561,7 @@ impl Settings {
     pub fn select_profile(&mut self, server: &str, username: &str) -> bool {
         self.remember_owner();
         if self.profiles.is_empty() {
-            self.profiles.push(Profile {
-                server: server.to_owned(),
-                username: username.to_owned(),
-                ..Default::default()
-            });
+            self.profiles.push(Profile::new(server, username));
             return false;
         }
         let owned = |p: &Profile| p.owned_by(server, username);
@@ -572,10 +570,8 @@ impl Settings {
         }
         let index = self.profiles.iter().position(owned).unwrap_or_else(|| {
             self.profiles.push(Profile {
-                server: server.to_owned(),
-                username: username.to_owned(),
                 sync: true,
-                ..Default::default()
+                ..Profile::new(server, username)
             });
             self.profiles.len() - 1
         });
@@ -652,11 +648,7 @@ impl Settings {
     }
 
     pub fn check_root_owner(&self, root: &str) -> Result<(), String> {
-        let resolve = |s: &str| {
-            std::path::Path::new(s)
-                .canonicalize()
-                .unwrap_or_else(|_| s.into())
-        };
+        let resolve = |s: &str| Path::new(s).canonicalize().unwrap_or_else(|_| s.into());
         let target = resolve(root);
         if self.profiles.iter().enumerate().any(|(i, p)| {
             i != self.active_profile
@@ -680,8 +672,7 @@ impl Settings {
         self.username = None;
     }
 
-    /// Every preference back to its default. The server, session, games folders and save
-    /// location stay: losing those strands installed games and stored saves.
+    /// Every preference back to default, except those that would strand games or saves.
     pub fn reset_preferences(&mut self) {
         let kept = std::mem::take(self);
         *self = Settings {
@@ -721,12 +712,7 @@ impl Settings {
             SaveBackend::Folder => &self.save_folder,
             SaveBackend::WebDav => &self.webdav_url,
         };
-        let location = location
-            .as_deref()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .map(str::to_string);
-        (self.save_backend, location)
+        (self.save_backend, location.as_deref().and_then(non_blank))
     }
 
     pub fn default_library_root(home: &Path) -> PathBuf {

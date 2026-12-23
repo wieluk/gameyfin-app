@@ -1,5 +1,4 @@
-//! The server version is optional twice over: the endpoint may be missing, and a server built
-//! without build info reports none.
+//! The server version is optional twice over: no endpoint, or no build info behind it.
 
 use std::sync::Arc;
 

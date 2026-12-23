@@ -1,10 +1,10 @@
 import { useState } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import { Alert } from "@/components/Alert";
 import { Button, FormField, Select } from "@/components/ui";
 import { backend } from "@/lib/backend";
-import { messageOf } from "@/lib/errors";
-import { keys } from "@/lib/queries";
+import { keys, useInvalidate } from "@/lib/queries";
+import { useAction } from "@/lib/useAction";
 
 /** Which file Play starts: one the scan found, or any other in the game's folder. */
 export function ExecutablePicker({
@@ -18,47 +18,34 @@ export function ExecutablePicker({
   current: string | null;
   className?: string;
 }) {
-  const queryClient = useQueryClient();
-  const [error, setError] = useState<string | null>(null);
-  // What the user just picked, until the catalogue answers with it: the select is
-  // controlled by the stored value and would otherwise snap back to the old one.
+  const invalidate = useInvalidate();
+  const { run, error } = useAction();
+  // Shown until the catalogue answers with it, or the select would snap back to the old one.
   const [picked, setPicked] = useState<string | null>(null);
   const executables = useQuery({
-    queryKey: ["executables", gameId],
+    queryKey: keys.executables(gameId),
     queryFn: () => backend.listExecutables(gameId),
   });
 
   const chosen = picked ?? current;
   const listed = executables.data ?? [];
-  // The list holds only files that are there, so a choice missing from it is a file that
-  // has been deleted or moved since it was chosen.
+  // The list holds only files that are there, so this one was deleted or moved.
   const missing = Boolean(chosen) && listed.length > 0 && !listed.includes(chosen as string);
 
   async function choose(file: string) {
-    setError(null);
     setPicked(file);
-    try {
+    await run(async () => {
       await backend.setExecutable(gameId, file);
-      await queryClient.invalidateQueries({ queryKey: keys.entries });
-      await queryClient.invalidateQueries({ queryKey: ["executables", gameId] });
-    } catch (e) {
-      setError(messageOf(e));
-    } finally {
-      // The stored value is authoritative again: a browsed file was picked by its full
-      // path and is stored relative to the game's folder.
-      setPicked(null);
-    }
+      await invalidate(keys.entries, keys.executables(gameId));
+    });
+    // The stored value counts again: a browsed file is stored relative to the game's folder.
+    setPicked(null);
   }
 
   /** Any file in the game's folder, for a launcher the scan did not think was one. */
   async function browse() {
-    setError(null);
-    try {
-      const file = await backend.pickFile(installDir ?? undefined);
-      if (file) await choose(file);
-    } catch (e) {
-      setError(messageOf(e));
-    }
+    const file = await run(() => backend.pickFile(installDir ?? undefined));
+    if (file) await choose(file);
   }
 
   return (

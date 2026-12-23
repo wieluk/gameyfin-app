@@ -13,10 +13,7 @@ interface NavItem {
 
 const COLLAPSED_KEY = "gameyfin.sidebar.collapsed";
 
-/**
- * Primary navigation. `h-full` keeps the panel the height of the window rather than the
- * current view, so it does not visibly resize between tabs.
- */
+/** Primary navigation. `h-full` keeps it from resizing between tabs. */
 export function Sidebar({
   downloadCount,
   conflictCount,

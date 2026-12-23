@@ -1,11 +1,11 @@
-import { formatBytes, formatSpeed } from "@/lib/format";
+import { formatBytes, formatSpeed, percentOf } from "@/lib/format";
 
 /** The bar every download and install shares: percentage, speed and totals. */
 export function TransferProgress({
   percent,
-  receivedBytes,
-  totalBytes,
-  bytesPerSecond,
+  receivedBytes = 0,
+  totalBytes = 0,
+  bytesPerSecond = 0,
   label,
 }: {
   percent?: number;
@@ -14,9 +14,10 @@ export function TransferProgress({
   bytesPerSecond?: number;
   label?: string;
 }) {
-  const done =
-    percent ??
-    (totalBytes && totalBytes > 0 ? ((receivedBytes ?? 0) / totalBytes) * 100 : undefined);
+  const done = percent ?? percentOf({ receivedBytes, totalBytes });
+  const amount = totalBytes > 0
+    ? `${formatBytes(receivedBytes)} of ${formatBytes(totalBytes)}`
+    : receivedBytes > 0 && formatBytes(receivedBytes);
 
   return (
     <div>
@@ -29,16 +30,7 @@ export function TransferProgress({
       <div className="mt-1 flex justify-between text-[0.6875rem] text-foreground/65">
         <span>{label ?? (done === undefined ? "Working…" : `${Math.round(done)}%`)}</span>
         <span>
-          {[
-            bytesPerSecond !== undefined && bytesPerSecond > 0 ? formatSpeed(bytesPerSecond) : "",
-            totalBytes !== undefined && totalBytes > 0
-              ? `${formatBytes(receivedBytes ?? 0)} of ${formatBytes(totalBytes)}`
-              : receivedBytes
-                ? formatBytes(receivedBytes)
-                : "",
-          ]
-            .filter(Boolean)
-            .join(", ")}
+          {[bytesPerSecond > 0 && formatSpeed(bytesPerSecond), amount].filter(Boolean).join(", ")}
         </span>
       </div>
     </div>

@@ -1,5 +1,4 @@
-//! Losing the connection must never look like being signed out: the wizard that follows
-//! offers to switch servers, discarding the session and cached library.
+//! Losing the connection must never look signed out: the wizard would discard the session.
 
 use std::sync::Arc;
 
@@ -11,8 +10,7 @@ fn client(url: &str) -> GameyfinClient {
 
 #[tokio::test]
 async fn a_body_cut_short_is_a_transport_failure_not_an_empty_answer() {
-    // A server that dies after its headers: Content-Length promises more than it sends.
-    // Read as an empty body this deserializes to null, which reads as "nobody is signed in".
+    // Dies after its headers. Read as an empty body, that would mean "nobody is signed in".
     let mut server = mockito::Server::new_async().await;
     server
         .mock("POST", "/connect/UserEndpoint/getUserInfo")

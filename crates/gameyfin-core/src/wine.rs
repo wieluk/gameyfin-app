@@ -3,12 +3,11 @@
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use sha2::Sha256;
 
 use crate::error::{CoreError, CoreResult};
+use crate::github;
 
-/// Kron4ek's self-contained Wine-Staging builds, as Lutris and Bottles use. Listed rather than
-/// `latest`, which is almost always a development release.
+/// Kron4ek's Wine-Staging builds. Listed, as `latest` is usually a development release.
 const RELEASES_LIST_API: &str = "https://api.github.com/repos/Kron4ek/Wine-Builds/releases";
 
 /// GitHub's page limit. Wine ships about 25 releases a year, so this reaches two stables back.
@@ -67,8 +66,7 @@ pub fn installed(config_dir: &Path) -> Option<InstalledWine> {
     marker.binary.is_file().then_some(marker)
 }
 
-/// The `wine` binary inside an extracted build. `files/bin` is Proton's layout, probed so a
-/// build that unpacks that way is not mistaken for one with no binary.
+/// The `wine` binary in an extracted build, also in Proton's `files/bin` layout.
 fn binary_in(dir: &Path) -> PathBuf {
     let nested = dir.join("files").join("bin").join("wine");
     if nested.is_file() {
@@ -79,81 +77,26 @@ fn binary_in(dir: &Path) -> PathBuf {
 
 /// The newest stable release that publishes the WoW64 build.
 pub async fn latest_release(http: &reqwest::Client) -> CoreResult<WineRelease> {
-    let feed: Vec<serde_json::Value> = http
-        .get(format!("{RELEASES_LIST_API}?per_page={FEED_PAGE}"))
-        .header(reqwest::header::USER_AGENT, "Gameyfin-App")
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
-
-    let version = feed
+    let feed = github::releases(http, RELEASES_LIST_API, FEED_PAGE).await?;
+    let (release, build) = feed
         .iter()
-        .find_map(|entry| {
-            let version = entry.get("tag_name")?.as_str()?;
-            let wanted = asset_name(version);
-            let has_build = entry.get("assets")?.as_array()?.iter().any(|a| {
-                a.get("name").and_then(serde_json::Value::as_str) == Some(wanted.as_str())
-            });
-            (is_wine_tag(version) && is_stable(version) && has_build).then(|| version.to_string())
-        })
+        .filter(|release| is_wine_tag(&release.tag_name) && is_stable(&release.tag_name))
+        .find_map(|release| Some((release, release.asset(&asset_name(&release.tag_name))?)))
         .ok_or_else(|| {
             CoreError::Other("no recent stable Wine release has a WoW64 build".into())
         })?;
-    release_for(http, &version).await
-}
 
-async fn release_for(http: &reqwest::Client, version: &str) -> CoreResult<WineRelease> {
-    // GitHub answers 403 without a user agent, which reads as a permissions problem.
-    let response: serde_json::Value = http
-        .get(format!("{RELEASES_LIST_API}/tags/{version}"))
-        .header(reqwest::header::USER_AGENT, "Gameyfin-App")
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
-
-    let assets = response
-        .get("assets")
-        .and_then(serde_json::Value::as_array)
-        .ok_or_else(|| CoreError::Other("the Wine release feed listed no builds".into()))?;
-    let named = |name: &str| {
-        assets
-            .iter()
-            .find(|a| a.get("name").and_then(serde_json::Value::as_str) == Some(name))
-    };
-
-    let wanted = asset_name(version);
-    let url = named(&wanted)
-        .and_then(|a| a.get("browser_download_url"))
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| CoreError::Other(format!("Wine {version} has no WoW64 build")))?
-        .to_string();
-
-    let mut sha256 = None;
-    if let Some(sums_url) = named("sha256sums.txt")
-        .and_then(|a| a.get("browser_download_url"))
-        .and_then(serde_json::Value::as_str)
-    {
-        let fetched = http
-            .get(sums_url)
-            .header(reqwest::header::USER_AGENT, "Gameyfin-App")
-            .send()
+    let sha256 = match release.asset("sha256sums.txt") {
+        Some(sums) => github::text(http, &sums.url)
             .await
-            .and_then(reqwest::Response::error_for_status);
-        if let Ok(response) = fetched {
-            if let Ok(text) = response.text().await {
-                sha256 = sha_for(&text, &wanted);
-            }
-        }
-    }
-
+            .ok()
+            .and_then(|text| sha_for(&text, &build.name)),
+        None => None,
+    };
     Ok(WineRelease {
-        version: version.to_string(),
-        asset: wanted,
-        url,
+        version: release.tag_name.clone(),
+        asset: build.name.clone(),
+        url: build.url.clone(),
         sha256,
     })
 }
@@ -180,38 +123,17 @@ where
     F: FnMut(crate::download::Progress) + Send,
 {
     let root = wine_root(config_dir);
-    tokio::fs::create_dir_all(&root).await?;
-
-    let archive = root.join(&release.asset);
-    downloader
-        .download(&release.url, &archive, |r| r, on_progress)
+    let package = github::Package {
+        root: &root,
+        url: &release.url,
+        asset: &release.asset,
+        label: "Wine build",
+        checksum: release.sha256.clone().map(github::Checksum::Sha256),
+    };
+    let place = |_: &Path| root.join(CURRENT);
+    let destination = package
+        .install(downloader, on_progress, unpack, place)
         .await?;
-
-    if let Some(expected) = &release.sha256 {
-        let actual = crate::checksum::file_hex::<Sha256>(&archive).await?;
-        if !actual.eq_ignore_ascii_case(expected) {
-            // A kept file would be resumed onto by the next attempt.
-            let _ = tokio::fs::remove_file(&archive).await;
-            return Err(CoreError::Other(
-                "the downloaded Wine build did not match its checksum, so it was discarded".into(),
-            ));
-        }
-    }
-
-    let staging = root.join(".unpacking");
-    let _ = tokio::fs::remove_dir_all(&staging).await;
-    tokio::fs::create_dir_all(&staging).await?;
-
-    let (from, into) = (archive.clone(), staging.clone());
-    let unpacked = tokio::task::spawn_blocking(move || unpack(&from, &into))
-        .await
-        .map_err(|e| CoreError::Other(format!("could not unpack Wine: {e}")))??;
-
-    let destination = root.join(CURRENT);
-    let _ = tokio::fs::remove_dir_all(&destination).await;
-    tokio::fs::rename(&unpacked, &destination).await?;
-    let _ = tokio::fs::remove_dir_all(&staging).await;
-    let _ = tokio::fs::remove_file(&archive).await;
 
     let binary = binary_in(&destination);
     if !binary.is_file() {

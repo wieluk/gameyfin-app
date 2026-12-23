@@ -3,10 +3,7 @@ import { useState } from "react";
 import { Icon } from "@/components/Icon";
 import { backend } from "@/lib/backend";
 
-/**
- * Gameplay videos: IGDB gives YouTube links, Steam gives video files, so both play. Nothing
- * loads until play is pressed, and embeds use `youtube-nocookie.com`.
- */
+/** Gameplay videos, YouTube links from IGDB or files from Steam. Nothing loads until pressed. */
 export function Trailers({ urls, title }: { urls: string[]; title: string }) {
   const [playing, setPlaying] = useState<string | null>(null);
 
@@ -53,8 +50,7 @@ export function Trailers({ urls, title }: { urls: string[]; title: string }) {
               <button
                 type="button"
                 onClick={() => {
-                  // Anything else opens in the browser: there is nothing to play, and a dead
-                  // frame explains nothing. The backend accepts only http and https.
+                  // Anything else opens in the browser. The backend accepts only http and https.
                   if (id || file) setPlaying(url);
                   else void backend.openUrl(url);
                 }}
@@ -62,8 +58,7 @@ export function Trailers({ urls, title }: { urls: string[]; title: string }) {
                 className="group relative flex h-full w-full flex-col items-center justify-center gap-1.5 bg-content2 transition-colors hover:bg-default-100"
               >
                 {id && (
-                  // YouTube's own poster. onError leaves the plain tile behind it, which is
-                  // what a video with no thumbnail, or no connection, falls back to.
+                  // YouTube's own poster, or the plain tile when it does not load.
                   <img
                     src={`https://i.ytimg.com/vi/${id}/hqdefault.jpg`}
                     alt=""
@@ -90,33 +85,16 @@ export function Trailers({ urls, title }: { urls: string[]; title: string }) {
   );
 }
 
-/**
- * Whether a URL names a video file the player can take directly, as the Steam metadata
- * plugin's trailers are. Only https, so nothing local or unencrypted is ever loaded.
- */
+/** Whether a URL is a video file to play. Only https, so nothing local or unencrypted loads. */
 export function videoFile(raw: string): boolean {
-  let url: URL;
-  try {
-    url = new URL(raw);
-  } catch {
-    return false;
-  }
-  if (url.protocol !== "https:") return false;
-  return /\.(mp4|webm|ogv|ogg|m4v|mov)$/i.test(url.pathname);
+  const url = URL.canParse(raw) ? new URL(raw) : null;
+  return url?.protocol === "https:" && /\.(mp4|webm|ogv|ogg|m4v|mov)$/i.test(url.pathname);
 }
 
-/**
- * The video id in a YouTube URL, or null. Parsed with `URL`, not a regex, so a lookalike
- * host like `youtube.com.example.com` cannot match.
- */
+/** The video id in a YouTube URL, or null. Parsed, so a lookalike host cannot match. */
 export function youtubeId(raw: string): string | null {
-  let url: URL;
-  try {
-    url = new URL(raw);
-  } catch {
-    return null;
-  }
-  if (url.protocol !== "https:" && url.protocol !== "http:") return null;
+  const url = URL.canParse(raw) ? new URL(raw) : null;
+  if (url?.protocol !== "https:" && url?.protocol !== "http:") return null;
 
   const host = url.hostname.replace(/^www\./, "");
   const id =

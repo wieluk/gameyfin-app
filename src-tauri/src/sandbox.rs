@@ -2,12 +2,54 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::error::{CommandError, CommandResult};
+use gameyfin_core::runtime::FLATPAK_SPAWN;
 
-pub(crate) const INFO: &str = "/.flatpak-info";
+use crate::error::{CommandError, CommandResult, Context};
 
-/// Refuses a games folder the sandbox does not share. The file picker answers with a private
-/// path for one, which the host's Wine and Proton cannot open.
+const INFO: &str = "/.flatpak-info";
+
+/// Flatpak's description of this sandbox, empty outside one.
+pub fn info() -> String {
+    std::fs::read_to_string(INFO).unwrap_or_default()
+}
+
+/// The value of `key` in [`info`].
+pub fn info_value<'a>(info: &'a str, key: &str) -> Option<&'a str> {
+    info.lines()
+        .find_map(|line| line.trim().strip_prefix(key)?.strip_prefix('='))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+/// A command to run on the host, since flatpak does not work inside the sandbox.
+pub fn host_command(program: &str) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(FLATPAK_SPAWN);
+    command
+        .args(["--host", program])
+        .stdin(std::process::Stdio::null());
+    command
+}
+
+/// Runs `flatpak` on the host. Returns trimmed stdout, or what it printed as the error.
+pub async fn host_flatpak(args: &[&str]) -> CommandResult<String> {
+    let output = host_command("flatpak")
+        .args(args)
+        .output()
+        .await
+        .context("could not ask the system to run flatpak")?;
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim().to_string();
+    if output.status.success() {
+        return Ok(text(&output.stdout));
+    }
+    Err(printed(text(&output.stderr), text(&output.stdout)))
+}
+
+/// What a failed command said, on stdout when stderr is empty.
+pub fn printed(stderr: String, stdout: String) -> CommandError {
+    CommandError::Message(if stderr.is_empty() { stdout } else { stderr })
+}
+
+/// Refuses a games folder the sandbox does not share: Wine cannot open the picker's path.
 pub fn ensure_shared(dir: &Path) -> CommandResult<()> {
     let Ok(info) = std::fs::read_to_string(INFO) else {
         return Ok(());
@@ -38,10 +80,7 @@ fn real(dir: &Path) -> PathBuf {
 
 /// Whether the sandbox description lists a writable filesystem holding `dir`.
 fn shares(info: &str, home: &Path, dir: &Path) -> bool {
-    let Some(shared) = info
-        .lines()
-        .find_map(|line| line.strip_prefix("filesystems="))
-    else {
+    let Some(shared) = info_value(info, "filesystems") else {
         return false;
     };
     shared.split(';').any(|entry| {
@@ -60,10 +99,8 @@ fn shares(info: &str, home: &Path, dir: &Path) -> bool {
     })
 }
 
-/// Turns starting at login on or off. The plugin names the binary, which on the host does not
-/// exist for a Flatpak, so its entry is replaced there.
+/// Starting at login. A Flatpak's binary does not exist on the host, so its entry is replaced.
 pub fn set_autostart(app: &tauri::AppHandle, enabled: bool) -> CommandResult<()> {
-    use crate::error::Context;
     use tauri_plugin_autostart::ManagerExt;
 
     let manager = app.autolaunch();

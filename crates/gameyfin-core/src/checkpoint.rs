@@ -1,5 +1,4 @@
-//! Resume state for an in-flight download: a sidecar next to the partial file recording
-//! progress, expected total, and the server `ETag` so a changed file is never spliced.
+//! Resume state beside a partial file, with the server's `ETag` so a changed file is not spliced.
 
 use std::path::{Path, PathBuf};
 
@@ -72,17 +71,13 @@ impl Checkpoint {
         }
     }
 
-    /// Whether a stored checkpoint can continue against the current response. Only bytes the
-    /// server vouched for with an `ETag` are continued: without one, a server that has since
-    /// started honouring `Range` (a plugin updated or reconfigured) would send the rest of a different
-    /// file, and the two would be spliced.
+    /// Whether this can continue. Without an `ETag` the rest may come from a different file.
     pub fn is_resumable_against(&self, current_etag: Option<&str>) -> bool {
         self.received_bytes > 0
             && matches!((&self.etag, current_etag), (Some(stored), Some(current)) if stored == current)
     }
 
-    /// Reconcile against the partial file. The sidecar is written after the bytes, so after a
-    /// crash the file length is the authority.
+    /// Reconciles against the partial file, whose length is right after a crash.
     pub fn reconcile(&mut self, file_len: u64) {
         self.received_bytes = file_len;
     }

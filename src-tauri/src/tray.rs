@@ -1,5 +1,4 @@
-//! The system tray icon. Downloads run in this process, so closing the window can hide it
-//! instead of quitting; the setting decides.
+//! The tray icon. Downloads run in this process, so closing can hide instead of quit.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -13,12 +12,10 @@ use crate::state::AppState;
 /// Both closes arrive as the same event, so this is what tells hide from quit.
 static QUITTING: AtomicBool = AtomicBool::new(false);
 
-/// How long the window stays hidden before its webview is let go. Rebuilding it takes a moment;
-/// keeping it holds a few hundred MB for as long as the app sits in the tray.
+/// How long until a hidden window's webview is let go, which frees a few hundred MB.
 const RELEASE_AFTER: Duration = Duration::from_secs(10 * 60);
 
-/// How long the window may sit behind a running game before it is let go, so the game gets the
-/// memory. Long enough that a quick look at the library from the game keeps it.
+/// How long behind a running game before the window is let go to free memory.
 const GAME_RELEASE_AFTER: Duration = Duration::from_secs(60);
 
 /// Games running now. While any is, a window in the background is let go.
@@ -33,8 +30,7 @@ static QUIT_AFTER_GAME: AtomicBool = AtomicBool::new(false);
 /// Bumped on every hide and show, so a release timer can tell the window has moved on.
 static VISIBILITY: AtomicU64 = AtomicU64::new(0);
 
-/// How the window sat when it was let go, so the rebuilt one comes back fullscreen or
-/// maximised rather than at the configured default size.
+/// How the window sat when it was let go, to bring it back the same way.
 #[derive(Debug, Clone, Copy)]
 struct Placement {
     fullscreen: bool,
@@ -84,8 +80,7 @@ impl Placement {
     }
 }
 
-/// Not a given on Linux, where the appindicator library is often missing. Anything that
-/// would strand the window behind a tray has to check this first.
+/// Often missing on Linux, so check before hiding a window behind the tray.
 static TRAY_PRESENT: AtomicBool = AtomicBool::new(false);
 
 /// Readable from outside a sandbox, and created eagerly because the library will not.
@@ -106,38 +101,30 @@ pub fn is_quitting() -> bool {
 }
 
 pub fn install(app: &AppHandle) -> tauri::Result<()> {
-    // The appindicator binding aborts rather than reporting a missing library, and no tray
-    // is a degraded app where no window is a broken one.
+    // The appindicator binding aborts without its library, so look for it first.
     let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build(app)));
 
     match built {
-        Ok(Ok(())) => {
-            TRAY_PRESENT.store(true, Ordering::SeqCst);
-        }
-        Ok(Err(e)) => {
-            tracing::warn!(error = %e, "no tray icon; continuing without one");
-        }
-        Err(_) => {
-            tracing::warn!(
-                "the system tray is unavailable on this desktop; continuing without one"
-            );
-        }
+        Ok(Ok(())) => TRAY_PRESENT.store(true, Ordering::SeqCst),
+        Ok(Err(e)) => tracing::warn!(error = %e, "no tray icon; continuing without one"),
+        Err(_) => tracing::warn!("no system tray on this desktop; continuing without one"),
     }
 
     Ok(())
 }
 
 fn build(app: &AppHandle) -> tauri::Result<()> {
-    let show = MenuItem::with_id(app, "show", "Open Gameyfin", true, None::<&str>)?;
-    let library = MenuItem::with_id(app, "library", "Library", true, None::<&str>)?;
-    let downloads = MenuItem::with_id(app, "downloads", "Downloads", true, None::<&str>)?;
-    let settings = MenuItem::with_id(app, "settings", "Settings", true, None::<&str>)?;
-    let separator = PredefinedMenuItem::separator(app)?;
-    let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-
+    let item = |id: &str, label: &str| MenuItem::with_id(app, id, label, true, None::<&str>);
     let menu = Menu::with_items(
         app,
-        &[&show, &library, &downloads, &settings, &separator, &quit],
+        &[
+            &item("show", "Open Gameyfin")?,
+            &item("library", "Library")?,
+            &item("downloads", "Downloads")?,
+            &item("settings", "Settings")?,
+            &PredefinedMenuItem::separator(app)?,
+            &item("quit", "Quit")?,
+        ],
     )?;
 
     // Only the Linux branch below reassigns this.
@@ -148,8 +135,7 @@ fn build(app: &AppHandle) -> tauri::Result<()> {
         })?)
         .tooltip("Gameyfin");
 
-    // The icon is published as a path to a PNG. The default is $XDG_RUNTIME_DIR, which a
-    // Flatpak keeps private, so the panel would draw an empty slot.
+    // The icon is a path to a PNG, and a Flatpak's default folder is private.
     #[cfg(all(unix, not(target_os = "macos")))]
     if let Some(dir) = tray_icon_dir(app) {
         builder = builder.temp_dir_path(dir);
@@ -237,8 +223,7 @@ pub fn hide(app: &AppHandle) {
     });
 }
 
-/// A game started. Pair with [`game_ended`]. The window comes back from the tray, or by itself
-/// when the game closes if "Bring Gameyfin back" is on.
+/// A game started. Pair with [`game_ended`], which can bring the window back.
 pub fn game_started(app: &AppHandle) {
     if GAMES_RUNNING.fetch_add(1, Ordering::SeqCst) > 0 {
         return;
@@ -348,8 +333,7 @@ fn rebuild(app: &AppHandle, route: Option<&str>) -> Option<tauri::WebviewWindow>
     Some(window)
 }
 
-/// Focus is dropped for a window still hidden or minimised, and show and unminimise only land
-/// once the event loop gets to them, so it is asked for a moment later.
+/// Asked again a moment later, as focus is dropped until the window is really shown.
 async fn raise(window: tauri::WebviewWindow, token: Option<String>) {
     const SETTLE: Duration = Duration::from_millis(80);
     const CHECK: Duration = Duration::from_millis(250);
@@ -365,8 +349,7 @@ async fn raise(window: tauri::WebviewWindow, token: Option<String>) {
     if window.is_focused().unwrap_or(true) {
         return;
     }
-    // Wayland refuses focus without an activation token, which a tray menu does not carry,
-    // but hands it to a window mapped afresh.
+    // Wayland refuses focus without a token, but gives it to a fresh window.
     tracing::debug!("focus refused; mapping the window again");
     let _ = window.hide();
     let _ = window.show();
@@ -429,8 +412,7 @@ fn toggle(app: &AppHandle) {
     }
 }
 
-/// Quits, or during a game hides until it is over: its saves are only uploaded then. Asking
-/// a second time quits at once.
+/// Quits, or hides until a running game's saves are uploaded. A second time quits.
 pub fn quit(app: &AppHandle) {
     if !is_game_running() {
         return quit_now(app);
@@ -455,13 +437,11 @@ pub fn quit(app: &AppHandle) {
         } else {
             ""
         };
-        let note = crate::notify::Note {
-            category: crate::notify::Category::Action,
-            title: "Gameyfin is still running".into(),
-            body: format!("It closes once your game is over and its saves are uploaded.{again}"),
-            route: None,
-            game_id: None,
-        };
+        let note = crate::notify::Note::new(
+            crate::notify::Category::Action,
+            "Gameyfin is still running",
+            format!("It closes once your game is over and its saves are uploaded.{again}"),
+        );
         crate::notify::send(&app, note).await;
     });
 }
@@ -500,8 +480,7 @@ pub fn guard_window(app: &AppHandle) {
     let handle = app.clone();
     window.on_window_event(move |event| {
         if let WindowEvent::CloseRequested { api, .. } = event {
-            // Prevented first and re-closed if it turns out to be a quit: blocking the
-            // event loop on the decision would deadlock it.
+            // Prevented first, closed again on a quit: deciding here would deadlock.
             api.prevent_close();
             let handle = handle.clone();
             tauri::async_runtime::spawn(async move {

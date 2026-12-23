@@ -1,10 +1,8 @@
-//! Non-Steam shortcuts in Steam's binary `shortcuts.vdf`. Other launchers share the file, so it
-//! is parsed into a generic tree and written back with only this app's entry changed.
+//! Non-Steam shortcuts in Steam's `shortcuts.vdf`. Shared, so only our entry changes.
 
 use std::path::{Path, PathBuf};
 
-/// One node of a VDF document. `Map` keeps insertion order: Steam indexes shortcuts by
-/// position, so reordering silently reassigns entries.
+/// A VDF node. `Map` keeps order, since Steam indexes shortcuts by position.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     Map(Vec<(String, Value)>),
@@ -59,8 +57,7 @@ pub enum VdfError {
     NotUtf8,
 }
 
-/// Parses a VDF document. The top level is a map with no opening tag of its own, so this
-/// reads until the input runs out rather than to a terminator.
+/// Parses a VDF document. The top level has no opening tag, so it ends with the input.
 pub fn parse(bytes: &[u8]) -> Result<Value, VdfError> {
     let mut cursor = 0usize;
     let mut entries = Vec::new();
@@ -83,8 +80,16 @@ fn read_entry(bytes: &[u8], cursor: &mut usize) -> Result<(String, Value), VdfEr
     let value = match tag {
         tag::MAP => read_map(bytes, cursor)?,
         tag::STR => Value::Str(read_cstring(bytes, cursor)?),
-        tag::INT => Value::Int(read_i32(bytes, cursor)?),
-        tag::WIDE_U64 => Value::Wide(read_u64(bytes, cursor)?),
+        tag::INT => Value::Int(i32::from_le_bytes(read_number(
+            bytes,
+            cursor,
+            "an integer",
+        )?)),
+        tag::WIDE_U64 => Value::Wide(u64::from_le_bytes(read_number(
+            bytes,
+            cursor,
+            "a wide integer",
+        )?)),
         other => return Err(VdfError::UnknownTag(other, *cursor)),
     };
     Ok((key, value))
@@ -115,29 +120,20 @@ fn read_cstring(bytes: &[u8], cursor: &mut usize) -> Result<String, VdfError> {
         .map(|offset| start + offset)
         .ok_or(VdfError::Truncated("a string"))?;
     *cursor = end + 1;
-    // Steam writes UTF-8, but a hand-edited file need not be. Lossy rather than fatal:
-    // one mangled title is better than refusing to read the user's whole library.
+    // Lossy: one mangled title beats refusing to read the whole library.
     Ok(String::from_utf8_lossy(&bytes[start..end]).into_owned())
 }
 
-fn read_i32(bytes: &[u8], cursor: &mut usize) -> Result<i32, VdfError> {
-    let slice = bytes
-        .get(*cursor..*cursor + 4)
-        .ok_or(VdfError::Truncated("an integer"))?;
-    *cursor += 4;
-    Ok(i32::from_le_bytes(
-        slice.try_into().expect("checked length"),
-    ))
-}
-
-fn read_u64(bytes: &[u8], cursor: &mut usize) -> Result<u64, VdfError> {
-    let slice = bytes
-        .get(*cursor..*cursor + 8)
-        .ok_or(VdfError::Truncated("a wide integer"))?;
-    *cursor += 8;
-    Ok(u64::from_le_bytes(
-        slice.try_into().expect("checked length"),
-    ))
+fn read_number<const N: usize>(
+    bytes: &[u8],
+    cursor: &mut usize,
+    what: &'static str,
+) -> Result<[u8; N], VdfError> {
+    let number = bytes[*cursor..]
+        .first_chunk()
+        .ok_or(VdfError::Truncated(what))?;
+    *cursor += N;
+    Ok(*number)
 }
 
 pub fn serialize(value: &Value) -> Vec<u8> {
@@ -181,8 +177,7 @@ fn write_entry(out: &mut Vec<u8>, key: &str, value: &Value) {
 }
 
 fn write_cstring(out: &mut Vec<u8>, text: &str) {
-    // A NUL inside the text would terminate the field early and shift every byte after
-    // it, so it is dropped rather than written.
+    // A NUL would end the field early and shift every byte after it.
     out.extend(text.bytes().filter(|&b| b != 0));
     out.push(0);
 }
@@ -200,23 +195,20 @@ pub struct Shortcut {
     pub tags: Vec<String>,
 }
 
-/// The tag written on every shortcut this app creates, so ours can be told from the user's
-/// hand-made entries.
+/// The tag on every shortcut this app creates, to tell ours from the user's.
 pub const OWNER_TAG: &str = "Gameyfin";
 
 impl Shortcut {
-    /// The id Steam derives for a non-Steam game: CRC-32 of exe and name with the top bit
-    /// set. Computed here because it names the artwork files and identifies our own entry.
+    /// Steam's id for a non-Steam game: CRC-32 of exe and name, top bit set. Names the artwork.
     pub fn app_id(&self) -> u32 {
-        let mut hasher = Crc32::new();
+        let mut hasher = flate2::Crc::new();
         hasher.update(self.exe.as_bytes());
         hasher.update(self.app_name.as_bytes());
-        hasher.finish() | 0x8000_0000
+        hasher.sum() | 0x8000_0000
     }
 
     fn to_value(&self, existing: Option<&Value>) -> Value {
-        // Start from the existing entry so fields Steam maintains, like LastPlayTime and artwork,
-        // survive each write.
+        // Start from the existing entry, so what Steam maintains survives.
         let mut entries: Vec<(String, Value)> = match existing {
             Some(Value::Map(current)) => current.clone(),
             _ => Vec::new(),
@@ -230,17 +222,14 @@ impl Shortcut {
                 .collect(),
         );
 
-        // `appid` is stored as a signed 32-bit value; the top bit we set above makes it
-        // negative, which is exactly what Steam writes.
+        // Steam stores `appid` signed, and the top bit makes it negative.
         set(&mut entries, "appid", Value::Int(self.app_id() as i32));
         set(&mut entries, "AppName", Value::Str(self.app_name.clone()));
         set(&mut entries, "Exe", Value::Str(self.exe.clone()));
         set(&mut entries, "StartDir", Value::Str(self.start_dir.clone()));
         // An icon the user chose in Steam wins over ours.
-        let icon_is_unset = entries
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("icon"))
-            .and_then(|(_, v)| v.as_str())
+        let icon_is_unset = existing
+            .and_then(|entry| entry.get("icon")?.as_str())
             .is_none_or(str::is_empty);
         if icon_is_unset {
             set(&mut entries, "icon", Value::Str(self.icon.clone()));
@@ -252,8 +241,7 @@ impl Shortcut {
         );
         set(&mut entries, "tags", tags);
 
-        // Defaults only for a new entry: overwriting these would undo deliberate choices
-        // the user made in Steam's own interface.
+        // Defaults only for a new entry, so choices made in Steam stay.
         if existing.is_none() {
             set(&mut entries, "ShortcutPath", Value::Str(String::new()));
             set(&mut entries, "IsHidden", Value::Int(0));
@@ -271,8 +259,7 @@ impl Shortcut {
     }
 }
 
-/// Insert or replace a key, matched case-insensitively, since Steam varies the
-/// capitalisation between versions (`appid` vs `Appid`).
+/// Inserts or replaces a key. Steam varies the case (`appid`, `Appid`).
 fn set(entries: &mut Vec<(String, Value)>, key: &str, value: Value) {
     match entries
         .iter_mut()
@@ -283,24 +270,16 @@ fn set(entries: &mut Vec<(String, Value)>, key: &str, value: Value) {
     }
 }
 
-/// Adds or updates one shortcut, matched by app id, so running it twice for a game updates
-/// the entry rather than adding a duplicate.
+/// Adds or updates one shortcut by app id, so a second run adds no duplicate.
 pub fn upsert(document: &mut Value, shortcut: &Shortcut) {
     let list = shortcuts_map(document);
-    let target = shortcut.app_id() as i32;
-
-    let existing = list
-        .iter()
-        .position(|(_, entry)| matches!(entry.get("appid"), Some(Value::Int(id)) if *id == target));
-
-    match existing {
+    match position(list, shortcut.app_id()) {
         Some(index) => {
             let updated = shortcut.to_value(Some(&list[index].1));
             list[index].1 = updated;
         }
         None => {
-            // Steam keys entries by their index as a string; the next free one is the
-            // current length, since the list is always contiguous.
+            // Keys are indexes and contiguous, so the next one is the length.
             let key = list.len().to_string();
             list.push((key, shortcut.to_value(None)));
         }
@@ -310,20 +289,21 @@ pub fn upsert(document: &mut Value, shortcut: &Shortcut) {
 /// Remove a shortcut by app id. True when one was there.
 pub fn remove(document: &mut Value, app_id: u32) -> bool {
     let list = shortcuts_map(document);
-    let target = app_id as i32;
-    let Some(index) = list
-        .iter()
-        .position(|(_, entry)| matches!(entry.get("appid"), Some(Value::Int(id)) if *id == target))
-    else {
+    let Some(index) = position(list, app_id) else {
         return false;
     };
     list.remove(index);
-    // Steam reads the list by index, so the keys have to stay contiguous; leaving a hole
-    // makes every entry after it invisible.
+    // Steam stops at the first missing index, so keep the keys contiguous.
     for (position, (key, _)) in list.iter_mut().enumerate() {
         *key = position.to_string();
     }
     true
+}
+
+fn position(list: &[(String, Value)], app_id: u32) -> Option<usize> {
+    list.iter().position(
+        |(_, entry)| matches!(entry.get("appid"), Some(Value::Int(id)) if *id == app_id as i32),
+    )
 }
 
 pub fn names(document: &Value) -> Vec<String> {
@@ -355,8 +335,7 @@ fn shortcuts_map(document: &mut Value) -> &mut Vec<(String, Value)> {
         .expect("just ensured it is a map")
 }
 
-/// Where Steam might be on Linux, relative to home. The Flatpak path is listed because that
-/// install keeps `userdata` inside its sandbox and has no native path at all.
+/// Where Steam might be under home. The Flatpak keeps `userdata` in its sandbox.
 #[cfg(not(windows))]
 const STEAM_ROOTS: [&str; 4] = [
     ".local/share/Steam",
@@ -391,8 +370,7 @@ fn roots(_home: &Path) -> Vec<PathBuf> {
     )
 }
 
-/// `SteamPath` is written lower case with forward slashes, so the same folder arrives spelled
-/// several ways and is compared the way Windows would.
+/// `SteamPath` is lower case with forward slashes, so compare the way Windows would.
 #[cfg(any(windows, test))]
 fn distinct_roots(candidates: impl IntoIterator<Item = String>) -> Vec<PathBuf> {
     let mut seen = Vec::new();
@@ -412,8 +390,7 @@ fn distinct_roots(candidates: impl IntoIterator<Item = String>) -> Vec<PathBuf> 
     roots
 }
 
-/// Every `shortcuts.vdf` under `home`, one per Steam account, since a shared machine has
-/// one each and the game should reach all of them.
+/// Every `shortcuts.vdf` under `home`, one per Steam account.
 pub fn shortcut_files(home: &Path) -> Vec<PathBuf> {
     shortcut_files_in(roots(home))
 }
@@ -448,8 +425,7 @@ fn shortcut_files_in(roots: Vec<PathBuf>) -> Vec<PathBuf> {
     found
 }
 
-/// Steam's own folder, the one holding `steamapps` and `userdata`. A save scanner wants it
-/// because Proton keeps each game's prefix under `steamapps/compatdata`.
+/// Steam's own folder. A save scanner needs it for `steamapps/compatdata`.
 pub fn root(home: &Path) -> Option<PathBuf> {
     roots(home)
         .into_iter()
@@ -523,8 +499,7 @@ pub fn encode_artwork(image: &image::DynamicImage) -> Option<Vec<u8>> {
         .map(|()| bytes.into_inner())
 }
 
-/// Writes one piece of artwork unless some is already there, which may be the user's own
-/// choice from Steam. True when it was written.
+/// Writes one piece of artwork unless there is one, maybe the user's. True when written.
 pub fn write_artwork(grid: &Path, app_id: u32, kind: Artwork, png: &[u8]) -> std::io::Result<bool> {
     if has_artwork(grid, app_id, kind) {
         return Ok(false);
@@ -544,8 +519,7 @@ pub fn remove_artwork(grid: &Path, app_id: u32) {
     }
 }
 
-/// Reads a `shortcuts.vdf`, empty when there is none yet. Any other failure is an error: writing
-/// back over a file that could not be read would erase every shortcut in it.
+/// Reads a `shortcuts.vdf`, empty when missing. Other errors fail, or a write would erase it.
 pub fn read_document(path: &Path) -> std::io::Result<Value> {
     match std::fs::read(path) {
         Ok(bytes) => parse(&bytes)
@@ -555,69 +529,23 @@ pub fn read_document(path: &Path) -> std::io::Result<Value> {
     }
 }
 
-/// Writes a document back, keeping one backup: this file is the only record of every
-/// non-Steam game from every launcher, so a bug here would be silent and unrecoverable.
+/// Writes a document, keeping one backup: it is the only record of every non-Steam game.
 pub fn write_document(path: &Path, document: &Value) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     if path.exists() {
         let backup = path.with_extension("vdf.gameyfin-backup");
-        // Best effort: a backup that cannot be written must not stop the write, but it is
-        // worth knowing about.
+        // Best effort: a failed backup must not stop the write.
         if let Err(e) = std::fs::copy(path, &backup) {
             tracing::warn!(?backup, "could not back up Steam's shortcuts file: {e}");
         }
     }
 
-    // Written beside the target and renamed, so an interrupted write leaves the original
-    // intact rather than a half-file Steam will reject.
+    // Written beside the target and renamed, so an interruption leaves the original.
     let temporary = path.with_extension("vdf.gameyfin-tmp");
     std::fs::write(&temporary, serialize(document))?;
     std::fs::rename(&temporary, path)
-}
-
-/// CRC-32 (IEEE, reflected), which is how Steam derives a shortcut id. Twenty lines rather
-/// than a dependency, since nothing else in the app needs a CRC.
-struct Crc32(u32);
-
-impl Crc32 {
-    fn new() -> Self {
-        Self(0xFFFF_FFFF)
-    }
-
-    fn update(&mut self, bytes: &[u8]) {
-        for &byte in bytes {
-            let index = ((self.0 ^ u32::from(byte)) & 0xFF) as usize;
-            self.0 = (self.0 >> 8) ^ TABLE[index];
-        }
-    }
-
-    fn finish(self) -> u32 {
-        self.0 ^ 0xFFFF_FFFF
-    }
-}
-
-static TABLE: [u32; 256] = build_table();
-
-const fn build_table() -> [u32; 256] {
-    let mut table = [0u32; 256];
-    let mut i = 0;
-    while i < 256 {
-        let mut value = i as u32;
-        let mut bit = 0;
-        while bit < 8 {
-            value = if value & 1 == 1 {
-                0xEDB8_8320 ^ (value >> 1)
-            } else {
-                value >> 1
-            };
-            bit += 1;
-        }
-        table[i] = value;
-        i += 1;
-    }
-    table
 }
 
 #[cfg(test)]
@@ -633,14 +561,6 @@ mod tests {
             launch_options: String::new(),
             tags: vec![OWNER_TAG.to_string()],
         }
-    }
-
-    #[test]
-    fn crc32_matches_the_known_check_value() {
-        // The standard CRC-32 check value for "123456789".
-        let mut crc = Crc32::new();
-        crc.update(b"123456789");
-        assert_eq!(crc.finish(), 0xCBF4_3926);
     }
 
     #[test]
@@ -708,8 +628,7 @@ mod tests {
 
     #[test]
     fn steams_own_fields_are_not_reset_by_an_update() {
-        // Overwriting these would undo the user's per-game choices in Steam every time
-        // the app touched the file.
+        // Overwriting these would undo the user's choices in Steam every time.
         let mut document = Value::Map(Vec::new());
         upsert(&mut document, &a_shortcut("Celeste"));
 
@@ -769,8 +688,7 @@ mod tests {
 
     #[test]
     fn case_differences_in_steams_keys_do_not_create_duplicates() {
-        // Steam has shipped both `appid` and `AppID`; a case-sensitive match would give
-        // one entry two ids.
+        // Steam has shipped both `appid` and `AppID`.
         let shortcut = a_shortcut("Celeste");
         let mut document = Value::Map(vec![(
             "Shortcuts".to_string(),

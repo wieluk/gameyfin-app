@@ -1,5 +1,4 @@
-//! Turning the way a game dies into something a user can act on. A game that exits in four
-//! seconds says why in its output, and an exit code alone never does.
+//! Turns the way a game died into something a user can act on, read from its output.
 
 /// What to do when a 32-bit program that draws with OpenGL found no 32-bit driver.
 pub const MISSING_32BIT_GL: &str = "This program is 32-bit and draws with OpenGL, and there is no \
@@ -7,16 +6,14 @@ pub const MISSING_32BIT_GL: &str = "This program is 32-bit and draws with OpenGL
      32-bit support in Settings, Compatibility. Turning on WOW64 in the game's options also works: \
      it draws with the 64-bit driver.";
 
-/// Whether a 32-bit program died opening its window for want of a 32-bit Mesa driver. Read from
-/// the whole output, since the driver lines come well before the X error that ends it.
+/// Whether a 32-bit program died for want of a 32-bit Mesa driver. Needs the whole output.
 pub fn lacks_32bit_gl(output: &str) -> bool {
     let lower = output.to_lowercase();
     lower.contains("i386-linux-gnu/dri")
         && (lower.contains("failed to load driver") || lower.contains("glxbadcontext"))
 }
 
-/// Advice for a known failure. Most specific first: container and Vulkan failures also
-/// mention Direct3D, and those are the things to fix.
+/// Advice for a known failure, most specific first: other causes also mention Direct3D.
 pub fn explain(output: &str) -> Option<&'static str> {
     let lower = output.to_lowercase();
     let has = |needles: &[&str]| needles.iter().all(|n| lower.contains(n));
@@ -130,8 +127,7 @@ const LIBRARIES: &[(&[&str], &str)] = &[
     (&["xnafx40", "xnagame"], "xna40"),
 ];
 
-/// Winetricks verbs for the Windows libraries a failed start could not find, so the fix is a
-/// click rather than a search. Only the library that was missing counts, not whatever needed it.
+/// Winetricks verbs for the libraries a failed start could not find.
 pub fn winetricks_for(output: &str) -> Vec<&'static str> {
     let lower = output.to_lowercase();
     let mut verbs = Vec::new();
@@ -146,8 +142,7 @@ pub fn winetricks_for(output: &str) -> Vec<&'static str> {
     verbs
 }
 
-/// The library a line says is missing: Wine's `Library X.dll (which is needed by ...) not
-/// found`, or Windows' `X.dll is missing`.
+/// The library a line calls missing, in Wine's or Windows' wording.
 fn missing_library(line: &str) -> Option<&str> {
     if line.contains("not found") {
         if let Some((_, rest)) = line.split_once("library ") {

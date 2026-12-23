@@ -1,6 +1,6 @@
 //! Storage totals and moves between managed games folders.
 use crate::{
-    error::{blocking, CommandError, CommandResult, Context},
+    error::{blocking, off_thread, CommandError, CommandResult, Context},
     library_state::Activity,
     state::AppState,
 };
@@ -67,14 +67,9 @@ fn usage(roots: Vec<String>) -> Vec<DiskItem> {
                 if path.is_symlink() {
                     continue;
                 }
-                let measured = if path.is_dir() {
-                    gameyfin_core::extract::directory_size(&path)
-                } else {
-                    fs::metadata(&path).map(|meta| meta.len())
-                };
                 let game_id = InstallLayout::game_id_from_dir(&path)
                     .or_else(|| path.file_stem()?.to_str()?.parse().ok());
-                add(&path, game_id, measured);
+                add(&path, game_id, size_on_disk(&path));
             }
         }
     }
@@ -85,19 +80,21 @@ fn usage(roots: Vec<String>) -> Vec<DiskItem> {
 #[tauri::command]
 pub async fn disk_usage(state: State<'_, AppState>) -> CommandResult<Vec<DiskItem>> {
     let roots = state.settings().library_roots();
-    blocking("Could not measure the games folders", move || {
-        Ok::<_, std::convert::Infallible>(usage(roots))
-    })
-    .await
+    Ok(off_thread(move || usage(roots)).await)
 }
 
 type Paths = Vec<(PathBuf, PathBuf)>;
 
+fn size_on_disk(path: &Path) -> io::Result<u64> {
+    if path.is_dir() {
+        gameyfin_core::extract::directory_size(path)
+    } else {
+        Ok(path.metadata()?.len())
+    }
+}
+
 fn plan(state: &AppState, id: i64, root: String) -> CommandResult<Paths> {
-    let dest = state
-        .settings()
-        .require_root(Some(root))
-        .map_err(CommandError::Message)?;
+    let dest = state.settings().require_root(Some(root))?;
     if !Path::new(&dest).is_dir() {
         return Err(CommandError::msg("Connect the destination drive first."));
     }
@@ -150,16 +147,7 @@ fn copy(from: &Path, to: &Path, paths: &Paths) -> io::Result<()> {
         #[cfg(unix)]
         {
             let mut link = fs::read_link(from)?;
-            for (old, new) in paths {
-                if let Ok(tail) = link.strip_prefix(old) {
-                    link = if tail.as_os_str().is_empty() {
-                        new.clone()
-                    } else {
-                        new.join(tail)
-                    };
-                    break;
-                }
-            }
+            crate::library_state::remap(&mut link, paths);
             return std::os::unix::fs::symlink(link, to);
         }
         #[cfg(windows)]
@@ -254,12 +242,7 @@ async fn relocate(app: &AppHandle, state: &AppState, id: i64, root: String) -> C
         sources
             .iter()
             .try_fold(0u64, |sum, (from, _)| -> io::Result<u64> {
-                Ok(sum
-                    + if from.is_dir() {
-                        gameyfin_core::extract::directory_size(from)?
-                    } else {
-                        from.metadata()?.len()
-                    })
+                Ok(sum + size_on_disk(from)?)
             })
     })
     .await?;
@@ -295,10 +278,7 @@ pub async fn move_game(
     root: String,
 ) -> CommandResult<()> {
     let _account = state.account.read().await;
-    let claim = state
-        .library()
-        .claim(game_id, Activity::preparing("Moving game"))
-        .ok_or_else(|| CommandError::msg("Wait for the game to finish."))?;
+    let claim = super::claim(&state, game_id, Activity::preparing("Moving game"))?;
     super::notify_state(&app, game_id);
     let result = relocate(&app, &state, game_id, root).await;
     drop(claim);

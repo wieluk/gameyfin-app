@@ -2,13 +2,10 @@ import { Alert } from "@/components/Alert";
 import { Button } from "@/components/ui";
 import { formatBytes, formatRelative } from "@/lib/format";
 import { platformLabel } from "@/lib/saveState";
-import { Modal } from "./Modal";
+import { Modal, ModalFooter } from "./Modal";
 import type { ConflictChoice, SaveVersion } from "@/types";
 
-/**
- * Both machines played since the last sync, so one save has to lose. Shown side by side, since
- * timestamps alone cannot tell two recent saves apart.
- */
+/** Both machines played, so one save has to lose. Shown side by side to compare. */
 export function SaveConflictDialog({
   title,
   localAt,
@@ -28,7 +25,6 @@ export function SaveConflictDialog({
   onChoose: (choice: ConflictChoice) => void;
   onCancel: () => void;
 }) {
-
   return (
     <Modal label={`Save conflict for ${title}`} role="alertdialog" size="2xl" onDismiss={onCancel}>
       <div className="px-5 py-4">
@@ -53,7 +49,7 @@ export function SaveConflictDialog({
         {error && <Alert className="mt-3">{error}</Alert>}
       </div>
 
-      <div className="flex flex-wrap justify-end gap-2 border-t border-default-200/60 px-5 py-3">
+      <ModalFooter>
         <Button variant="ghost" onClick={onCancel} disabled={busy}>
           {cancelLabel}
         </Button>
@@ -66,7 +62,7 @@ export function SaveConflictDialog({
         <Button variant="primary" onClick={() => onChoose("keep-local")} disabled={busy}>
           Keep this PC's save
         </Button>
-      </div>
+      </ModalFooter>
     </Modal>
   );
 }
@@ -89,7 +85,7 @@ function SaveSummary({
       {sizeBytes !== undefined && (
         <p className="text-[0.6875rem] text-foreground/60">{formatBytes(sizeBytes)}</p>
       )}
-      {platform && <p className="text-[0.6875rem] text-foreground/40">{platformLabel(platform) || platform}</p>}
+      {platform && <p className="text-[0.6875rem] text-foreground/40">{platformLabel(platform)}</p>}
     </div>
   );
 }

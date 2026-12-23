@@ -1,5 +1,4 @@
-//! WebKitGTK's GPU renderer is far smoother but kills the process on some Wayland setups
-//! (Error 71), so a start that dies before the page draws leaves the next one in software.
+//! WebKitGTK's GPU renderer can crash on Wayland, so a failed start is followed by software.
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -11,8 +10,7 @@ use crate::error::CommandResult;
 /// WebKitGTK's own switch: any value but "0" turns the GPU renderer off.
 const ENV: &str = "WEBKIT_DISABLE_DMABUF_RENDERER";
 const PREFS_FILE: &str = "rendering.json";
-/// Written before the window draws and removed once it has: still there at the next start
-/// means the process died first.
+/// Written before the window draws and removed after: left over, the process died first.
 const PENDING_FILE: &str = "rendering-pending";
 /// NVIDIA's explicit sync makes KWin drop the GPU-drawn window with a protocol error (Error 71).
 const NV_SYNC: &str = "__NV_DISABLE_EXPLICIT_SYNC";
@@ -108,8 +106,7 @@ fn write_prefs(dir: &Path, prefs: Prefs) -> std::io::Result<()> {
     std::fs::write(dir.join(PREFS_FILE), json)
 }
 
-/// Picks this run's renderer. Before Tauri starts, since WebKit reads the variable once. Writes
-/// nothing: a second copy runs this too, then hands over and exits without its exit handlers.
+/// Picks the renderer before Tauri starts. Writes nothing, as a second copy runs this too.
 pub fn prepare(dir: PathBuf) {
     if !cfg!(target_os = "linux") {
         return;
@@ -168,8 +165,7 @@ fn start(
     }
 }
 
-/// Registered right after the single-instance plugin, so its setup runs only in the copy that
-/// keeps going, and before any window exists.
+/// After the single-instance plugin, so its setup runs only in the copy that stays.
 pub fn plugin<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
     tauri::plugin::Builder::new("rendering")
         .setup(|_, _| {

@@ -1,10 +1,10 @@
-import { MoveGame } from "@/components/MoveGame";
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import { Alert } from "@/components/Alert";
 import { ExecutablePicker } from "@/components/ExecutablePicker";
 import { FolderActions } from "@/components/FolderActions";
+import { MoveGame } from "@/components/MoveGame";
 import { LaunchOptions, SetupOptions } from "@/components/GameOptions";
 import { PrefixOptions } from "@/components/PrefixOptions";
 import { LaunchAtEndHint, SetupPicker } from "@/components/SetupList";
@@ -17,10 +17,12 @@ import { installedFiles, isInstalled } from "@/lib/actions";
 import { backend } from "@/lib/backend";
 import { formatBytes, formatInstallProgress, formatPlaytime } from "@/lib/format";
 import { messageOf } from "@/lib/errors";
-import { arranged, defaultSelection, remaining, runOrder, toggled } from "@/lib/setups";
+import { remaining } from "@/lib/setups";
+import { useAction } from "@/lib/useAction";
+import { useSetupSelection } from "@/lib/useSetupSelection";
 import type { LibraryEntry } from "@/types";
 import { Empty, NoMatch } from "@/components/Empty";
-import { keys, useEntries } from "@/lib/queries";
+import { keys, useEntries, useInvalidate } from "@/lib/queries";
 import { useRescanOnOpen } from "@/lib/rescan";
 import { GameListHeader, GameRow, ListFilters, type Tone } from "@/components/GameList";
 import { useLibraryRoots } from "@/components/RootChooser";
@@ -45,7 +47,7 @@ function matchesFilter(entry: LibraryEntry, filter: Filter) {
 /** Games actually present on this machine and ready to play. */
 export function InstalledView() {
   const entries = useEntries();
-  const [error, setError] = useState<string | null>(null);
+  const { run, error } = useAction();
   // Set by a game's settings button in Library, so that game's row opens unfolded.
   const [params] = useSearchParams();
   const focused = Number(params.get("game")) || null;
@@ -79,7 +81,7 @@ export function InstalledView() {
     <GameListHeader page="installed" query={query}
       onSearch={installed.length ? value => { setQuery(value); setFilter(null); } : undefined}
       error={error ?? (listError ? messageOf(listError) : null)}
-      actions={<FolderActions folder="installations" needle={needle} onError={setError} />}>
+      actions={<FolderActions folder="installations" needle={needle} run={run} />}>
       {installed.length > 0 && (
         <ListFilters label="Filter installed games" total={matches.length} counts={counts}
           active={active} onChange={setFilter}>
@@ -159,40 +161,26 @@ const InstalledRow = memo(function InstalledRow({
   useEffect(() => {
     if (focused) row.current?.scrollIntoView({ block: "start", behavior: "smooth" });
   }, [focused]);
-  const [error, setError] = useState<string | null>(null);
-  const queryClient = useQueryClient();
-
-  // Awaited, so a failure shows an error instead of looking like nothing happened.
-  async function run(work: () => Promise<unknown>) {
-    setError(null);
-    try {
-      await work();
-    } catch (e) {
-      setError(messageOf(e));
-    }
-  }
+  const { run, error } = useAction();
+  const invalidate = useInvalidate();
+  const gameId = entry.game.id;
 
   const uninstall = useUninstall(run);
-  const play = () => run(() => backend.launch(entry.game.id));
-  const runSetup = (setup: string) => run(() => backend.installSetups(entry.game.id, [setup]));
+  const runSetup = (setup: string) => run(() => backend.installSetups(gameId, [setup]));
+  /** For what changes the game's state without an event of its own. */
+  const runAndRefresh = (work: () => Promise<void>) =>
+    run(async () => {
+      await work();
+      await invalidate(keys.entries);
+    });
   // Rerun through the shell so Windows shows its consent dialog: the setup it refused, or the game.
   const runAsAdministrator = (stage: string) =>
-    run(async () => {
-      if (stage === "launch") await backend.launchElevated(entry.game.id);
-      else await backend.runSetupElevated(entry.game.id);
-      await queryClient.invalidateQueries({ queryKey: keys.entries });
-    });
+    runAndRefresh(() => (stage === "launch" ? backend.launchElevated(gameId) : backend.runSetupElevated(gameId)));
 
-  const stop = () =>
-    run(async () => {
-      await backend.stopGame(entry.game.id);
-      await queryClient.invalidateQueries({ queryKey: keys.entries });
-    });
   const running = entry.state.kind === "running";
   // While it runs, the row says what is running and what it is running through.
   const nowRunning = entry.state.kind === "running" ? entry.state : null;
-  // Read through the helper, so a game that failed to start keeps its Play button and its
-  // executable picker instead of greying out.
+  // Through the helper, so a game that failed to start keeps its Play button and picker.
   const { path, executable, setupCandidates: setups, stagingSetups, stagingPresent } =
     installedFiles(entry.state);
   // Offered dismissably, not done: deleting the leftover archive silently would be presumptuous.
@@ -240,25 +228,18 @@ const InstalledRow = memo(function InstalledRow({
         expanded={expanded} onToggle={() => setExpanded(!expanded)}
         toggleLabel={expanded ? "Hide options" : "Show options"}
         action={running ? (
-          <Button variant="destructive" onClick={() => void stop()}>Stop</Button>
+          <Button variant="destructive" onClick={() => void runAndRefresh(() => backend.stopGame(gameId))}>Stop</Button>
         ) : entry.state.kind === "failed" && entry.state.elevationRequired ? (
           <Button variant="primary" onClick={() => void runAsAdministrator("launch")}>Run as administrator</Button>
         ) : !executable ? (
           // While it installs, the progress below says all there is to say.
           !working && <Button variant="primary" onClick={setup}>Set up</Button>
         ) : (
-          <Button variant="primary" icon="play" iconFilled disabled={working} onClick={() => void play()}>Play</Button>
+          <Button variant="primary" icon="play" iconFilled disabled={working} onClick={() => void run(() => backend.launch(gameId))}>Play</Button>
         )}
       />
 
-      {launchFailure && (
-        <p
-          role="alert"
-          className="whitespace-pre-line wrap-break-word border-t border-danger/30 bg-danger/10 px-3 py-2 text-xs text-danger"
-        >
-          {launchFailure}
-        </p>
-      )}
+      {launchFailure && <RowAlert>{launchFailure}</RowAlert>}
 
       {expanded && needsSetup && (
         <div data-setup className="flex flex-wrap items-center gap-2 border-t border-warning/30 bg-warning/10 px-3 py-2">
@@ -281,16 +262,13 @@ const InstalledRow = memo(function InstalledRow({
           </span>
           <Button
             size="sm"
-            onClick={async () => {
-              try {
-                if (stagingPresent) await backend.deleteStaging(entry.game.id);
-                if (entry.archivePresent) await backend.deleteDownload(entry.game.id);
-                await queryClient.invalidateQueries({ queryKey: keys.entries });
-                await queryClient.invalidateQueries({ queryKey: keys.diskUsage });
-              } catch (e) {
-                setError(messageOf(e));
-              }
-            }}
+            onClick={() =>
+              void run(async () => {
+                if (stagingPresent) await backend.deleteStaging(gameId);
+                if (entry.archivePresent) await backend.deleteDownload(gameId);
+                await invalidate(keys.entries, keys.diskUsage);
+              })
+            }
           >
             Free up space
           </Button>
@@ -338,20 +316,13 @@ const InstalledRow = memo(function InstalledRow({
         </div>
       )}
 
-      {error && (
-        <p
-          role="alert"
-          className="border-t border-danger/30 bg-danger/10 px-3 py-2 text-xs text-danger"
-        >
-          {error}
-        </p>
-      )}
+      {error && <RowAlert>{error}</RowAlert>}
 
       {expanded && entry.localOnly && path && <div className="px-3 pb-3">
         <Button size="sm" disabled={!!busy || running} onClick={() => setLinking(true)}>Link to a server game</Button>
-        {linking && <AssignDialog relink folder={{ path, name: entry.game.title, folder: "installations", bytes: 0, gameId: entry.game.id }}
+        {linking && <AssignDialog relink folder={{ path, name: entry.game.title, folder: "installations", bytes: 0, gameId }}
           onClose={() => setLinking(false)}
-          onAssigned={() => { void queryClient.invalidateQueries({queryKey: keys.entries}); }} />}
+          onAssigned={() => void invalidate(keys.entries)} />}
       </div>}
       {expanded && running && <p className="px-4 pb-3 text-xs">{nowRunning?.executable && `Running ${nowRunning.executable}. `}Stop the game to change its settings.</p>}
       {expanded && !running && (
@@ -369,6 +340,18 @@ const InstalledRow = memo(function InstalledRow({
     </article>
   );
 });
+
+/** An error across the whole row, which can run to several lines. */
+function RowAlert({ children }: { children: string }) {
+  return (
+    <p
+      role="alert"
+      className="whitespace-pre-line wrap-break-word border-t border-danger/30 bg-danger/10 px-3 py-2 text-xs text-danger"
+    >
+      {children}
+    </p>
+  );
+}
 
 function Options({
   entry,
@@ -393,7 +376,7 @@ function Options({
   // A leftover download can hold programs no name gave away, listed under the setups.
   const downloadLeft = installedFiles(entry.state).stagingPresent;
   // Its own error line: the page-level error is far from this expanded row.
-  const [folderError, setFolderError] = useState<string | null>(null);
+  const folder = useAction();
 
   return (
     <div className="flex flex-col gap-3 border-t border-default-200/60 px-3 py-3">
@@ -423,20 +406,12 @@ function Options({
 
       {(extraSetups.length > 0 || downloadLeft) && <InstalledSetups gameId={gameId} />}
 
-      {folderError && <Alert inline>{folderError}</Alert>}
+      {folder.error && <Alert inline>{folder.error}</Alert>}
 
       <div className="flex gap-2">
         <Button
           icon="folder"
-          onClick={async () => {
-            // Awaited, so a rejection surfaces instead of the click doing nothing silently.
-            setFolderError(null);
-            try {
-              await backend.openGameFolder(gameId, "installations");
-            } catch (e) {
-              setFolderError(messageOf(e));
-            }
-          }}
+          onClick={() => void folder.run(() => backend.openGameFolder(gameId, "installations"))}
         >
           Open folder
         </Button>
@@ -448,47 +423,31 @@ function Options({
   );
 }
 
-/**
- * Folded away: once a game is installed, running a setup again is the DLC and patch case.
- * Loaded when the row opens, so the list is ready by the time it is unfolded.
- */
+/** Folded away: once a game is installed, running a setup again is the DLC and patch case. */
 function InstalledSetups({ gameId }: { gameId: number }) {
-  const queryClient = useQueryClient();
+  const invalidate = useInvalidate();
+  const { run, error } = useAction();
   const setups = useQuery({
     queryKey: keys.setups(gameId),
     queryFn: () => backend.listSetups(gameId),
   });
-  const [picked, setPicked] = useState<string[] | null>(null);
-  // Off until asked for: a wizard shows what it installs and where.
-  const [silent, setSilent] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  // Null until rearranged, so the plan's order stands.
-  const [order, setOrder] = useState<string[] | null>(null);
-  const list = arranged(setups.data ?? [], order);
-  const selected = picked ?? defaultSelection(list);
+  const selection = useSetupSelection(setups.data ?? []);
+  const { setups: list, silent, recognised } = selection;
   const left = remaining(list).length;
-  const recognised = list.filter((s) => s.matched);
-  const toggle = (path: string, on: boolean) => setPicked(toggled(list, selected, path, on));
 
-  async function install() {
-    setError(null);
-    try {
-      await backend.installSetups(gameId, runOrder(list, selected), silent);
-      setPicked(null);
-      await queryClient.invalidateQueries({ queryKey: keys.entries });
-      await queryClient.invalidateQueries({ queryKey: keys.setups(gameId) });
-    } catch (e) {
-      setError(messageOf(e));
-    }
-  }
+  const install = () =>
+    run(async () => {
+      await backend.installSetups(gameId, selection.paths, silent);
+      selection.reset();
+      await invalidate(keys.entries, keys.setups(gameId));
+    });
 
   if (setups.isLoading || list.length === 0) return null;
 
   return (
     <details className="rounded-lg border border-default-200/60 px-2.5 py-1.5">
       <summary className="cursor-pointer text-[0.6875rem] text-foreground/65">
-        Setup programs{recognised.length > 0 ? ` (${recognised.length})` : ""}
+        Setup programs{recognised > 0 ? ` (${recognised})` : ""}
         {left > 0 ? `, ${left} not installed` : ""}
       </summary>
       <p className="mt-2 text-[0.6875rem] leading-relaxed text-foreground/65">
@@ -496,23 +455,23 @@ function InstalledSetups({ gameId }: { gameId: number }) {
         folder, in the order shown.
       </p>
       <div className="mt-2">
-        <SetupPicker setups={list} selected={selected} onToggle={toggle} onOrder={setOrder} />
+        <SetupPicker {...selection.picker} />
       </div>
       <div className="mt-2 flex flex-wrap items-center gap-3">
         <Switch
           label="Install silently"
           checked={silent}
-          onChange={setSilent}
-          disabled={!list.some((s) => s.silent)}
+          onChange={selection.setSilent}
+          disabled={!selection.canBeSilent}
         />
         <Button
           size="sm"
           variant="primary"
           className="ml-auto"
-          disabled={selected.length === 0}
+          disabled={selection.selected.length === 0}
           onClick={() => void install()}
         >
-          {selected.length > 1 ? `Install ${selected.length} setups` : "Install"}
+          {selection.installLabel}
         </Button>
       </div>
       {!silent && (

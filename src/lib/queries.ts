@@ -13,6 +13,7 @@ export const keys = {
   settings: ["app-settings"] as const,
   libraryRoots: ["library-roots"] as const,
   diskUsage: ["disk-usage"] as const,
+  executables: (gameId: number) => ["executables", gameId] as const,
   installPlan: (gameId: number) => ["install-plan", gameId] as const,
   setups: (gameId: number) => ["setups", gameId] as const,
   untracked: ["untracked-folders"] as const,
@@ -25,6 +26,7 @@ export const keys = {
   saveOverview: (scope: string) => ["save-overview", scope] as const,
   saveOverviewAll: ["save-overview"] as const,
   saveVersions: (gameId: number) => ["save-versions", gameId] as const,
+  saveVersionsAll: ["save-versions"] as const,
   saveTool: ["save-tool-status"] as const,
   proton: ["proton-status"] as const,
   umu: ["umu-status"] as const,
@@ -60,10 +62,7 @@ export function useAppSettings() {
   return useQuery({ queryKey: keys.settings, queryFn: () => backend.getSettings() });
 }
 
-/**
- * Change some settings and pick up the result. The patch says what changed, so two
- * controls toggled in quick succession cannot write each other's stale value back.
- */
+/** Changes settings by patch, so two quick toggles cannot undo each other. */
 export function useSettingsUpdate() {
   const settings = useAppSettings();
   const invalidate = useInvalidate();
@@ -77,10 +76,7 @@ export function useSettingsUpdate() {
   };
 }
 
-/**
- * Whether a server is configured and signed in. Never cached, and polled while unreachable or
- * signed out, so the offline banner clears and a misread failure cannot strand the user.
- */
+/** Whether we are signed in. Polled while not, so the offline banner clears itself. */
 export function useStatus() {
   return useQuery({
     queryKey: keys.status,

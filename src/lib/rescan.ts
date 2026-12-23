@@ -2,10 +2,7 @@ import { useEffect } from "react";
 
 import { backend } from "./backend";
 
-/**
- * Adopt whatever is on disk when a view opens. Failures are swallowed, since the Rescan button
- * reports them, and the backend emits `library-changed` when it finds something.
- */
+/** Adopts what is on disk when a view opens. The Rescan button reports failures. */
 export function useRescanOnOpen() {
   useEffect(() => {
     void backend.rescanLibrary().catch(() => {});

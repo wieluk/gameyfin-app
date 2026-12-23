@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { ContinuePlaying } from "@/components/ContinuePlaying";
 import { CollectionActions } from "@/components/CollectionActions";
@@ -29,16 +29,16 @@ import {
   type SortKey,
 } from "@/state/libraryView";
 import type { LibraryEntry } from "@/types";
-import { useEntries, useStatus } from "@/lib/queries";
+import { keys, useEntries, useStatus } from "@/lib/queries";
+import { plural } from "@/lib/format";
+import { useAction } from "@/lib/useAction";
 import { useStableCallback } from "@/lib/useStableCallback";
 import { useCouch } from "@/state/couch";
 import { useRescanOnOpen } from "@/lib/rescan";
 import { SORT_KEYS, SORT_LABELS, directionLabel, sortEntries } from "@/lib/sort";
 import { PANEL_BODY } from "@/lib/ui";
 
-
-/** The grid's minimum column widths in styles.css. A column never reaches twice its minimum,
- * which bounds how large a cover is drawn. */
+/** The grid's minimum column widths in styles.css. A column stays under twice its minimum. */
 const CARD_MIN_WIDTH: Record<"desk" | "couch", Record<CardSize, number>> = {
   desk: { small: 118, medium: 160, large: 230 },
   couch: { small: 170, medium: 220, large: 330 },
@@ -70,7 +70,7 @@ export function LibraryView() {
   const [selected, setSelected] = useState<LibraryEntry | null>(null);
   // Inspecting the download first, so the dialog opens complete.
   const install = usePreloaded((entry: LibraryEntry) => backend.installOptions(entry.game.id));
-  const [actionError, setActionError] = useState<string | null>(null);
+  const { run, error: actionError, setError: setActionError } = useAction();
   // Set when a download needs a destination chosen; null the rest of the time.
   const [choosingRoot, setChoosingRoot] = useState<LibraryEntry | null>(null);
   const roots = useLibraryRoots();
@@ -87,58 +87,42 @@ export function LibraryView() {
   const [removing, setRemoving] = useState(false);
   const favorite = useStableCallback((entry: LibraryEntry) => void collections.toggle(entry));
   const offline = Boolean(useStatus().data?.offline);
-  const libraries = useQuery({ queryKey: ["libraries"], queryFn: () => backend.listLibraries() });
+  const libraries = useQuery({ queryKey: keys.libraries, queryFn: () => backend.listLibraries() });
 
   async function handlePrimaryAction(entry: LibraryEntry) {
     // Extracting and installing involve a choice; downloading and playing do not.
-    if (needsChooser(entry.state)) {
-      setActionError(null);
-      try {
-        await install.open(entry);
-      } catch (e) {
-        setActionError(messageOf(e));
-      }
-      return;
-    }
+    if (needsChooser(entry.state)) return run(() => install.open(entry));
     const action = primaryAction(entry.state);
     if (action.disabled) return;
-
     // Starting a download needs a destination, but only when there is more than one folder.
     if (entry.state.kind === "not-installed" && (roots.data?.length ?? 0) > 1) {
       setChoosingRoot(entry);
       return;
     }
-
-    setActionError(null);
-    try {
-      await action.run(entry.game.id);
-    } catch (e) {
-      setActionError(messageOf(e));
-    }
+    await run(() => action.run(entry.game.id));
   }
 
   const onPrimaryAction = useStableCallback((entry: LibraryEntry) => void handlePrimaryAction(entry));
 
-  async function downloadTo(entry: LibraryEntry, root: string) {
+  function downloadTo(entry: LibraryEntry, root: string) {
     setChoosingRoot(null);
-    setActionError(null);
-    try {
-      await backend.startDownload(entry.game.id, root);
-    } catch (e) {
-      setActionError(messageOf(e));
-    }
+    void run(() => backend.startDownload(entry.game.id, root));
   }
 
+  // The offline mirror still lists the whole catalogue, which cannot be downloaded from now.
+  const inScope = useCallback(
+    (e: LibraryEntry) =>
+      (!offline || isLocal(e)) &&
+      (libraryId === null || e.game.libraryId === libraryId) &&
+      (!installedOnly || isInstalled(e)),
+    [offline, libraryId, installedOnly],
+  );
+
   const visible = useMemo(() => {
-    const all = entries.data ?? [];
     const needle = search.trim().toLowerCase();
-    const filtered = all.filter((e) => {
-      // The catalogue is served from the offline mirror while the server is unreachable,
-      // so without this the list offers games that cannot be downloaded right now.
+    const filtered = (entries.data ?? []).filter((e) => {
       if (ids && !ids.has(e.game.id)) return false;
-      if (offline && !isLocal(e)) return false;
-      if (libraryId !== null && e.game.libraryId !== libraryId) return false;
-      if (installedOnly && !isInstalled(e)) return false;
+      if (!inScope(e)) return false;
       if (!matchesFacets(e, facets)) return false;
       if (minRating !== null && (ratingOf(e.game) ?? -1) < minRating) return false;
       if (!needle) return true;
@@ -148,18 +132,7 @@ export function LibraryView() {
       );
     });
     return sortEntries(filtered, sort, direction);
-  }, [
-    entries.data,
-    ids,
-    search,
-    sort,
-    direction,
-    libraryId,
-    installedOnly,
-    facets,
-    minRating,
-    offline,
-  ]);
+  }, [entries.data, ids, search, sort, direction, inScope, facets, minRating]);
 
   // Progress replaces entries without changing a game or where it lives, so the options key on those alone.
   const scope = useMemo(
@@ -168,19 +141,11 @@ export function LibraryView() {
   );
   const games = useSameItems((entries.data ?? []).map((e) => e.game));
 
-  // Built from the current library, and narrowed by the other filters, so no option ever matches nothing.
   const options = useMemo(() => {
-    const all = entries.data ?? [];
-    const inScope = all.filter(
-      (e) =>
-        (!offline || isLocal(e)) &&
-        (libraryId === null || e.game.libraryId === libraryId) &&
-        (!installedOnly || isInstalled(e)),
-    );
-    // Each list ignores its own filter, so choosing a value never empties the box it
-    // came from, and respects the others, so no option is offered that matches nothing.
+    const entriesInScope = (entries.data ?? []).filter(inScope);
+    // Each list ignores its own filter but respects the others, so none is a dead end.
     const collect = (key: FacetKey) => {
-      const matching = inScope.filter((e) => matchesFacets(e, facets, key));
+      const matching = entriesInScope.filter((e) => matchesFacets(e, facets, key));
       return [...new Set(matching.flatMap((e) => FACET_VALUES[key](e.game)))].sort((a, b) =>
         a.localeCompare(b),
       );
@@ -191,7 +156,7 @@ export function LibraryView() {
     >;
     // `entries.data` is read through `scope` and `games`, which change whenever the options could.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [scope, games, libraryId, installedOnly, facets, offline]);
+  }, [scope, games, inScope, facets]);
 
   const hiddenOffline = useMemo(
     () => (offline ? (entries.data ?? []).filter((e) => !isLocal(e)).length : 0),
@@ -236,7 +201,7 @@ export function LibraryView() {
             icon="reset"
             label="Reset filters"
             bordered
-            onClick={() => {resetFilters(); setFilter("");}}
+            onClick={() => { resetFilters(); setFilter(""); }}
             disabled={!filtered && !filter}
           />
 
@@ -338,7 +303,7 @@ export function LibraryView() {
             {collections.lists.map(c => <option key={c.id} value={c.id}>{c.name}{c.kind === "LOCAL" ? " (this PC)" : ""}</option>)}
           </Select>
           {collections.selected?.kind === "LOCAL" && <Button variant="ghost" onClick={() => setRemoving(true)}>Delete collection</Button>}
-          <span className="ml-auto text-xs text-foreground/65">{visible.length} {visible.length === 1 ? "game" : "games"}</span>
+          <span className="ml-auto text-xs text-foreground/65">{plural(visible.length, "game")}</span>
         </div>
         {removing && collections.selected && <ConfirmDialog title={`Delete ${collections.selected.name}?`}
           body="The games stay in your library." confirmLabel="Delete collection" onCancel={() => setRemoving(false)}
@@ -393,15 +358,14 @@ export function LibraryView() {
         <RootChooser
           title={choosingRoot.game.title}
           requiredBytes={choosingRoot.game.metadata.fileSize || undefined}
-          onChoose={(root) => void downloadTo(choosingRoot, root)}
+          onChoose={(root) => downloadTo(choosingRoot, root)}
           onCancel={() => setChoosingRoot(null)}
         />
       )}
 
       {selected && (
         <GameDetail
-          // Re-read from every entry, not the filtered list: installing a game from its
-          // dialog changes its state, and the "not installed" filter would drop it here.
+          // From every entry, since installing can filter the open game out of the list.
           entry={(entries.data ?? []).find((e) => e.game.id === selected.game.id) ?? selected}
           onClose={() => setSelected(null)}
           onPrimaryAction={handlePrimaryAction}
@@ -414,7 +378,6 @@ export function LibraryView() {
 }
 
 
-
 /** How large the covers are, drawn as three squares: the tiles are art, not text. */
 function CardSizes({
   value,
@@ -423,16 +386,8 @@ function CardSizes({
   value: CardSize;
   onChange: (size: CardSize) => void;
 }) {
-  const square: Record<CardSize, string> = {
-    small: "h-2 w-2",
-    medium: "h-3 w-3",
-    large: "h-4 w-4",
-  };
-  const label: Record<CardSize, string> = {
-    small: "Small covers",
-    medium: "Medium covers",
-    large: "Large covers",
-  };
+  const square: Record<CardSize, string> = { small: "h-2 w-2", medium: "h-3 w-3", large: "h-4 w-4" };
+  const label = (size: CardSize) => `${size[0].toUpperCase()}${size.slice(1)} covers`;
 
   return (
     <div
@@ -445,8 +400,8 @@ function CardSizes({
           key={size}
           type="button"
           onClick={() => onChange(size)}
-          title={label[size]}
-          aria-label={label[size]}
+          title={label(size)}
+          aria-label={label(size)}
           aria-pressed={value === size}
           className={`flex h-6 w-6 items-center justify-center rounded-full transition-colors ${
             value === size ? "text-primary" : "text-foreground/40 hover:text-foreground"
@@ -507,13 +462,12 @@ function SkeletonGrid() {
 }
 
 function EmptyState({ search, hiddenOffline }: { search: string; hiddenOffline: number }) {
-  // An empty library while offline is not an empty library, and saying so stops it looking
-  // like the catalogue was lost.
+  // Said, or being offline looks like the catalogue was lost.
   const offlineNote =
     hiddenOffline > 0
       ? search
         ? "Games only on your server are not searched while it is unreachable."
-        : `${hiddenOffline} ${hiddenOffline === 1 ? "game is" : "games are"} on your server, which is unreachable right now.`
+        : `${plural(hiddenOffline, "game")} ${hiddenOffline === 1 ? "is" : "are"} on your server, which is unreachable right now.`
       : null;
 
   return (

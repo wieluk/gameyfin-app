@@ -4,23 +4,20 @@ import { useQuery } from "@tanstack/react-query";
 import { Alert } from "@/components/Alert";
 import { Button, Checkbox } from "@/components/ui";
 import { backend } from "@/lib/backend";
-import { messageOf } from "@/lib/errors";
 import { formatBytes } from "@/lib/format";
 import { isWindows } from "@/lib/platform";
 import { keys } from "@/lib/queries";
+import { useAction } from "@/lib/useAction";
 import { HINT } from "@/lib/ui";
-import { Modal } from "./Modal";
+import { Modal, ModalFooter } from "./Modal";
 
-export type UninstallOptions = {
+type UninstallOptions = {
   runUninstaller: boolean;
   uninstaller: string | null;
   deletePrefix: boolean;
 };
 
-/**
- * Confirmation for removing an installed game. A detected uninstaller runs first to clear
- * registry entries and shortcuts; detection is guesswork, so the user can pick one.
- */
+/** Confirms removing a game. Finding its uninstaller is guesswork, so the user can pick one. */
 export function UninstallDialog({
   gameId,
   title,
@@ -39,7 +36,7 @@ export function UninstallDialog({
   onCancel: () => void;
 }) {
   const [chosen, setChosen] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const { run, error } = useAction();
   // Off by default: some Windows games keep their saves inside the prefix.
   const [deletePrefix, setDeletePrefix] = useState(false);
 
@@ -53,16 +50,12 @@ export function UninstallDialog({
   // What will actually run: a manual choice wins over detection.
   const uninstaller = chosen ?? detected;
 
-  async function choose() {
-    setError(null);
-    try {
-      // The game's folder: where an uninstaller is, and the only place the backend accepts one from.
+  const choose = () =>
+    run(async () => {
+      // The game's folder: the only place the backend accepts an uninstaller from.
       const picked = await backend.pickFile(installDir ?? undefined);
       if (picked) setChosen(picked);
-    } catch (e) {
-      setError(messageOf(e));
-    }
-  }
+    });
 
   return (
     <Modal label={`Uninstall ${title}`} role="alertdialog" onDismiss={onCancel}>
@@ -125,12 +118,11 @@ export function UninstallDialog({
         )}
       </div>
 
-      <div className="flex flex-wrap justify-end gap-2 border-t border-default-200/60 px-5 py-3">
+      <ModalFooter>
         <Button variant="ghost" onClick={onCancel}>
           Cancel
         </Button>
-        {/* Offered only when there is something to skip: an uninstaller that hangs or
-            refuses should not be the only way out of an uninstall. */}
+        {/* An uninstaller that hangs or refuses should not be the only way out. */}
         {uninstaller && (
           <Button
             onClick={() => onConfirm({ runUninstaller: false, uninstaller: null, deletePrefix })}
@@ -146,7 +138,7 @@ export function UninstallDialog({
         >
           {uninstaller ? "Run uninstaller" : "Uninstall"}
         </Button>
-      </div>
+      </ModalFooter>
     </Modal>
   );
 }

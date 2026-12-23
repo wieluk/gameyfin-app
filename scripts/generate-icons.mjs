@@ -1,8 +1,5 @@
 #!/usr/bin/env node
-/**
- * Renders the Gameyfin logo into the app's icon set. The logo's non-square viewBox is
- * widened to a padded square (artwork untouched), then `tauri icon` produces every size.
- */
+/** Renders the logo into the app's icon set, padded to a square for `tauri icon`. */
 
 import { execFileSync } from "node:child_process";
 import { readFileSync, writeFileSync, mkdirSync, readdirSync, rmSync } from "node:fs";

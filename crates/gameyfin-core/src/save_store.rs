@@ -1,15 +1,14 @@
-//! Where synced saves are kept: a Gameyfin server, a plain folder something else
-//! replicates, or a WebDAV share. The decisions in [`crate::save_sync`] do not care which.
+//! Where saves are kept: a server, a folder or a WebDAV share.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use gameyfin_api::saves::{SaveVersion, UploadMetadata, UploadOutcome};
 use gameyfin_api::{ApiError, GameyfinClient};
-use serde::{Deserialize, Serialize};
+use reqwest::{Method, Response, StatusCode};
 
-/// Failures are reported as [`ApiError`] so the whole save path keeps one error type; a
-/// store with no HTTP in it uses [`ApiError::Other`].
+/// Failures are [`ApiError`], so the whole save path has one error type.
 pub type StoreResult<T> = Result<T, ApiError>;
 
 #[async_trait]
@@ -51,8 +50,7 @@ pub trait SaveStore: Send + Sync {
     fn describe(&self) -> String;
 }
 
-/// A URL with embedded credentials removed: `describe()` reaches the log, and a log is what
-/// people attach to a bug report.
+/// A URL without credentials, since `describe()` reaches logs people attach to reports.
 fn redacted(url: &str) -> String {
     let Some((scheme, rest)) = url.split_once("://") else {
         return url.to_string();
@@ -64,8 +62,7 @@ fn redacted(url: &str) -> String {
     }
 }
 
-/// A version id reduced to something safe as a filename: ids we mint already are, but one
-/// that came back from a store must not be able to steer a local write.
+/// A version id as a safe filename: one from a store must not steer a local write.
 pub fn safe_id(id: &str) -> String {
     let cleaned: String = id
         .chars()
@@ -83,8 +80,7 @@ pub fn safe_id(id: &str) -> String {
     }
 }
 
-/// An id no existing version uses. Zero-padded epoch millis keep a lexical sort
-/// chronological, and the collision check is what stops one upload replacing another.
+/// An unused id. Padded epoch millis sort by time, and a collision must not overwrite.
 fn next_version_id(existing: &[SaveVersion], installation: Option<&str>) -> StoreResult<String> {
     let installation = installation.unwrap_or("unknown");
     let mut millis = std::time::SystemTime::now()
@@ -169,20 +165,10 @@ impl SaveStore for ServerStore {
     }
 }
 
-/// `<root>/<gameId>/<epochMillis>_<installationId>.zip` plus a `.json` sidecar. Append-only,
-/// so a replicated folder never has two machines writing one path.
+/// `<root>/<gameId>/<epochMillis>_<installationId>.zip` plus `.json`, one writer per path.
 pub struct FolderStore {
     root: PathBuf,
     max_versions: usize,
-}
-
-/// The sidecar written beside each archive. It is the whole version record, so listing a
-/// directory is enough to describe every version without opening an archive.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Sidecar {
-    #[serde(flatten)]
-    version: SaveVersion,
 }
 
 impl FolderStore {
@@ -197,34 +183,63 @@ impl FolderStore {
         self.root.join(game_id.to_string())
     }
 
-    fn archive_for(&self, game_id: i64, version_id: &str) -> PathBuf {
+    /// One of a version's files. The marker is its own, as an edited sidecar could be duplicated.
+    fn file(&self, game_id: i64, version_id: &str, extension: &str) -> PathBuf {
         self.game_dir(game_id)
-            .join(format!("{}.zip", safe_id(version_id)))
+            .join(format!("{}.{extension}", safe_id(version_id)))
     }
+}
 
-    fn sidecar_for(&self, game_id: i64, version_id: &str) -> PathBuf {
-        self.game_dir(game_id)
-            .join(format!("{}.json", safe_id(version_id)))
+/// What an upload comes to: nothing new, or a clash. The second writer is only told.
+fn settled(existing: &[SaveVersion], metadata: &UploadMetadata) -> Option<UploadOutcome> {
+    let newest = existing.first()?;
+    if newest
+        .content_hash
+        .eq_ignore_ascii_case(&metadata.content_hash)
+    {
+        return Some(UploadOutcome::Unchanged);
     }
-
-    /// Locking writes a companion file rather than editing the sidecar, which a replicating
-    /// tool could copy into a second file carrying the same id.
-    fn marker_for(&self, game_id: i64, version_id: &str) -> PathBuf {
-        self.game_dir(game_id)
-            .join(format!("{}.locked", safe_id(version_id)))
+    if metadata.force || Some(&newest.id) == metadata.base_save_id.as_ref() {
+        return None;
     }
+    Some(UploadOutcome::Conflict {
+        remote: Box::new(newest.clone()),
+        base_save_id: metadata.base_save_id.clone(),
+    })
+}
 
-    /// Removes the oldest unlocked versions past the limit. A locked one occupies no slot,
-    /// so pinning a save cannot squeeze the recent history out.
-    async fn prune(&self, game_id: i64) -> StoreResult<()> {
-        let versions = self.list(game_id).await?;
-        let unlocked: Vec<_> = versions.into_iter().filter(|v| !v.locked).collect();
+/// The record an upload writes, which is also its sidecar.
+fn new_version(
+    game_id: i64,
+    existing: &[SaveVersion],
+    size_bytes: u64,
+    metadata: &UploadMetadata,
+) -> StoreResult<SaveVersion> {
+    Ok(SaveVersion {
+        id: next_version_id(existing, metadata.installation_id.as_deref())?,
+        game_id,
+        game_title: None,
+        size_bytes,
+        content_hash: metadata.content_hash.clone(),
+        platform: metadata.platform.clone(),
+        installation_id: metadata.installation_id.clone(),
+        device_name: metadata.device_name.clone(),
+        ludusavi_title: metadata.ludusavi_title.clone(),
+        locked: false,
+        created_at: Some(iso8601_now()),
+        base_save_id: existing.first().map(|v| v.id.clone()),
+    })
+}
 
-        for stale in unlocked.into_iter().skip(self.max_versions) {
-            self.delete(game_id, &stale.id).await?;
+/// Removes the oldest unlocked versions past the limit. Failures are only logged.
+async fn prune(store: &dyn SaveStore, game_id: i64, keep: usize) -> StoreResult<()> {
+    let versions = store.list(game_id).await?;
+    for stale in versions.iter().filter(|v| !v.locked).skip(keep) {
+        if let Err(e) = store.delete(game_id, &stale.id).await {
+            tracing::warn!(game_id, version = %stale.id, error = %e, "an old save stays");
         }
-        Ok(())
     }
+    Ok(())
 }
 
 fn other(error: impl std::fmt::Display) -> ApiError {
@@ -241,7 +256,7 @@ impl SaveStore for FolderStore {
 
         let mut entries = tokio::fs::read_dir(&dir).await.map_err(other)?;
         let mut versions = Vec::new();
-        let mut locked = std::collections::HashSet::new();
+        let mut locked = HashSet::new();
 
         while let Some(entry) = entries.next_entry().await.map_err(other)? {
             let path = entry.path();
@@ -252,15 +267,9 @@ impl SaveStore for FolderStore {
                     }
                 }
                 Some("json") => {
-                    let text = match tokio::fs::read_to_string(&path).await {
-                        Ok(text) => text,
-                        // A sidecar half-written by another machine's sync is skipped
-                        // rather than failing the whole listing.
-                        Err(_) => continue,
-                    };
-                    if let Ok(sidecar) = serde_json::from_str::<Sidecar>(&text) {
-                        versions.push(sidecar.version);
-                    }
+                    // One half-written by another machine's sync must not fail the listing.
+                    let text = tokio::fs::read(&path).await.unwrap_or_default();
+                    versions.extend(serde_json::from_slice::<SaveVersion>(&text));
                 }
                 _ => {}
             }
@@ -276,60 +285,26 @@ impl SaveStore for FolderStore {
         metadata: &UploadMetadata,
     ) -> StoreResult<UploadOutcome> {
         let existing = self.list(game_id).await?;
-        let newest = existing.first();
-
-        if let Some(newest) = newest {
-            if newest
-                .content_hash
-                .eq_ignore_ascii_case(&metadata.content_hash)
-            {
-                return Ok(UploadOutcome::Unchanged);
-            }
-            // No compare-and-swap is possible on a plain folder, so the clash is detected
-            // rather than prevented: whoever writes second still writes, and both survive.
-            if !metadata.force && Some(newest.id.as_str()) != metadata.base_save_id.as_deref() {
-                return Ok(UploadOutcome::Conflict {
-                    remote: Box::new(newest.clone()),
-                    base_save_id: metadata.base_save_id.clone(),
-                });
-            }
+        if let Some(outcome) = settled(&existing, metadata) {
+            return Ok(outcome);
         }
 
-        let dir = self.game_dir(game_id);
-        tokio::fs::create_dir_all(&dir).await.map_err(other)?;
-
-        let id = next_version_id(&existing, metadata.installation_id.as_deref())?;
-
+        tokio::fs::create_dir_all(self.game_dir(game_id))
+            .await
+            .map_err(other)?;
         let size = tokio::fs::metadata(archive).await.map_err(other)?.len();
-        let version = SaveVersion {
-            id: id.clone(),
-            game_id,
-            game_title: None,
-            size_bytes: size,
-            content_hash: metadata.content_hash.clone(),
-            platform: metadata.platform.clone(),
-            installation_id: metadata.installation_id.clone(),
-            device_name: metadata.device_name.clone(),
-            ludusavi_title: metadata.ludusavi_title.clone(),
-            locked: false,
-            created_at: Some(iso8601_now()),
-            base_save_id: existing.first().map(|v| v.id.clone()),
-        };
+        let version = new_version(game_id, &existing, size, metadata)?;
 
-        tokio::fs::copy(archive, self.archive_for(game_id, &id))
+        tokio::fs::copy(archive, self.file(game_id, &version.id, "zip"))
             .await
             .map_err(other)?;
-        // The sidecar lands second: a listing skips an archive with no sidecar, so a
-        // half-finished upload is invisible rather than corrupt.
-        let sidecar = serde_json::to_string_pretty(&Sidecar {
-            version: version.clone(),
-        })
-        .map_err(other)?;
-        tokio::fs::write(self.sidecar_for(game_id, &id), sidecar)
+        // The sidecar lands second, so a listing skips a half-finished upload.
+        let sidecar = serde_json::to_vec_pretty(&version).map_err(other)?;
+        tokio::fs::write(self.file(game_id, &version.id, "json"), sidecar)
             .await
             .map_err(other)?;
 
-        self.prune(game_id).await?;
+        prune(self, game_id, self.max_versions).await?;
         Ok(UploadOutcome::Stored(Box::new(version)))
     }
 
@@ -337,21 +312,26 @@ impl SaveStore for FolderStore {
         if let Some(parent) = destination.parent() {
             tokio::fs::create_dir_all(parent).await.map_err(other)?;
         }
-        tokio::fs::copy(self.archive_for(game_id, version_id), destination)
+        tokio::fs::copy(self.file(game_id, version_id, "zip"), destination)
             .await
             .map_err(other)?;
         Ok(())
     }
 
     async fn delete(&self, game_id: i64, version_id: &str) -> StoreResult<()> {
-        let _ = tokio::fs::remove_file(self.archive_for(game_id, version_id)).await;
-        let _ = tokio::fs::remove_file(self.sidecar_for(game_id, version_id)).await;
-        let _ = tokio::fs::remove_file(self.marker_for(game_id, version_id)).await;
+        // The sidecar first: without it the rest is invisible, so only its failure matters.
+        match tokio::fs::remove_file(self.file(game_id, version_id, "json")).await {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(other(e)),
+            _ => {}
+        }
+        for extension in ["zip", "locked"] {
+            let _ = tokio::fs::remove_file(self.file(game_id, version_id, extension)).await;
+        }
         Ok(())
     }
 
     async fn set_locked(&self, game_id: i64, version_id: &str, locked: bool) -> StoreResult<()> {
-        let marker = self.marker_for(game_id, version_id);
+        let marker = self.file(game_id, version_id, "locked");
         if locked {
             tokio::fs::create_dir_all(self.game_dir(game_id))
                 .await
@@ -387,12 +367,8 @@ impl SaveStore for FolderStore {
     }
 }
 
-/// Applies lock markers, drops duplicate ids and orders newest first. A version listed
-/// twice would let the user delete something that appears to still be there.
-fn finish_listing(
-    mut versions: Vec<SaveVersion>,
-    locked: &std::collections::HashSet<String>,
-) -> Vec<SaveVersion> {
+/// Applies lock markers, drops duplicate ids and orders newest first.
+fn finish_listing(mut versions: Vec<SaveVersion>, locked: &HashSet<String>) -> Vec<SaveVersion> {
     for version in &mut versions {
         version.locked = version.locked || locked.contains(&version.id);
     }
@@ -408,8 +384,7 @@ fn iso8601_now() -> String {
         .unwrap_or_default()
 }
 
-/// [`FolderStore`]'s layout over WebDAV. Worth having even where the share could be
-/// mounted: a Flatpak reaches `$HOME` and removable media, but always has the network.
+/// [`FolderStore`]'s layout over WebDAV, which a Flatpak reaches without a mount.
 pub struct WebDavStore {
     base_url: String,
     username: Option<String>,
@@ -426,9 +401,8 @@ impl WebDavStore {
         http: reqwest::Client,
         max_versions: usize,
     ) -> Self {
-        let base = base_url.into().trim_end_matches('/').to_string();
         Self {
-            base_url: base,
+            base_url: base_url.into().trim_end_matches('/').to_string(),
             username,
             password,
             http,
@@ -440,83 +414,70 @@ impl WebDavStore {
         format!("{}/{}", self.base_url, path.trim_start_matches('/'))
     }
 
-    fn authorized(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        match &self.username {
-            Some(user) => req.basic_auth(user, self.password.clone()),
+    async fn send(&self, req: reqwest::RequestBuilder) -> StoreResult<Response> {
+        let req = match &self.username {
+            Some(user) => req.basic_auth(user, self.password.as_ref()),
             None => req,
-        }
+        };
+        req.send().await.map_err(ApiError::Transport)
     }
 
-    async fn request(&self, method: reqwest::Method, path: &str) -> StoreResult<reqwest::Response> {
-        let req = self.http.request(method, self.url(path));
-        self.authorized(req)
-            .send()
-            .await
-            .map_err(ApiError::Transport)
+    async fn request(&self, method: Method, path: &str) -> StoreResult<Response> {
+        self.send(self.http.request(method, self.url(path))).await
+    }
+
+    async fn put(&self, path: &str, body: Vec<u8>) -> StoreResult<Response> {
+        self.send(self.http.put(self.url(path)).body(body)).await
     }
 
     /// Names of the immediate children of a collection, or an empty list when it is absent.
     async fn children(&self, path: &str) -> StoreResult<Vec<String>> {
-        let method = reqwest::Method::from_bytes(b"PROPFIND").map_err(other)?;
+        let method = Method::from_bytes(b"PROPFIND").map_err(other)?;
         let req = self
             .http
             .request(method, self.url(path))
             .header("Depth", "1")
             .header(reqwest::header::CONTENT_TYPE, "application/xml");
 
-        let response = self
-            .authorized(req)
-            .send()
-            .await
-            .map_err(ApiError::Transport)?;
-
-        if response.status() == reqwest::StatusCode::NOT_FOUND {
-            return Ok(Vec::new());
-        }
-        if response.status() == reqwest::StatusCode::UNAUTHORIZED {
-            return Err(ApiError::Unauthenticated("webdav".into()));
-        }
-        if !response.status().is_success() {
-            return Err(ApiError::Status {
-                endpoint: "webdav propfind".into(),
-                status: response.status().as_u16(),
-                body: String::new(),
-            });
-        }
+        let response = match self.send(req).await? {
+            missing if missing.status() == StatusCode::NOT_FOUND => return Ok(Vec::new()),
+            refused if refused.status() == StatusCode::UNAUTHORIZED => {
+                return Err(ApiError::Unauthenticated("webdav".into()))
+            }
+            response => accepted(response, "webdav propfind")?,
+        };
 
         let body = response.text().await.map_err(ApiError::Transport)?;
         Ok(hrefs(&body)
-            .into_iter()
-            .filter_map(|href| last_segment(&href))
+            .iter()
+            .filter_map(|href| last_segment(href))
             .collect())
     }
 
     async fn ensure_collection(&self, path: &str) -> StoreResult<()> {
-        let method = reqwest::Method::from_bytes(b"MKCOL").map_err(other)?;
+        let method = Method::from_bytes(b"MKCOL").map_err(other)?;
         let response = self.request(method, path).await?;
         // 405 is "it already exists", which is exactly what we wanted.
-        if response.status().is_success() || response.status().as_u16() == 405 {
-            return Ok(());
-        }
-        Err(ApiError::Status {
-            endpoint: "webdav mkcol".into(),
-            status: response.status().as_u16(),
-            body: String::new(),
-        })
-    }
-
-    async fn prune(&self, game_id: i64) -> StoreResult<()> {
-        let versions = self.list(game_id).await?;
-        let unlocked: Vec<_> = versions.into_iter().filter(|v| !v.locked).collect();
-        for stale in unlocked.into_iter().skip(self.max_versions) {
-            self.delete(game_id, &stale.id).await?;
+        if response.status() != StatusCode::METHOD_NOT_ALLOWED {
+            accepted(response, "webdav mkcol")?;
         }
         Ok(())
     }
 }
 
-/// Pulls `href` values out of a PROPFIND body. Not a full XML parse: the element is always
-/// `href`, prefixed or not, and its payload is a path.
+/// The response, or an error naming the request the server refused.
+fn accepted(response: Response, endpoint: &str) -> StoreResult<Response> {
+    if response.status().is_success() {
+        return Ok(response);
+    }
+    Err(ApiError::Status {
+        endpoint: endpoint.into(),
+        status: response.status().as_u16(),
+        body: String::new(),
+    })
+}
+
+/// Pulls `href` values out of a PROPFIND body. Not a full XML parse.
 fn hrefs(xml: &str) -> Vec<String> {
     let mut found = Vec::new();
     let lowered = xml.to_ascii_lowercase();
@@ -543,13 +504,8 @@ fn hrefs(xml: &str) -> Vec<String> {
 
 /// The final path component of an href, ignoring any trailing slash on a collection.
 fn last_segment(href: &str) -> Option<String> {
-    let trimmed = href.trim_end_matches('/');
-    let segment = trimmed.rsplit('/').next()?;
-    if segment.is_empty() {
-        None
-    } else {
-        Some(segment.to_string())
-    }
+    let segment = href.trim_end_matches('/').rsplit('/').next()?;
+    (!segment.is_empty()).then(|| segment.to_string())
 }
 
 #[async_trait]
@@ -558,7 +514,7 @@ impl SaveStore for WebDavStore {
         let dir = game_id.to_string();
         let names = self.children(&dir).await?;
 
-        let locked: std::collections::HashSet<String> = names
+        let locked: HashSet<String> = names
             .iter()
             .filter_map(|name| name.strip_suffix(".locked"))
             .map(str::to_string)
@@ -566,16 +522,12 @@ impl SaveStore for WebDavStore {
 
         let mut versions = Vec::new();
         for name in names.iter().filter(|n| n.ends_with(".json")) {
-            let response = self
-                .request(reqwest::Method::GET, &format!("{dir}/{name}"))
-                .await?;
+            let response = self.request(Method::GET, &format!("{dir}/{name}")).await?;
             if !response.status().is_success() {
                 continue;
             }
             let text = response.text().await.map_err(ApiError::Transport)?;
-            if let Ok(sidecar) = serde_json::from_str::<Sidecar>(&text) {
-                versions.push(sidecar.version);
-            }
+            versions.extend(serde_json::from_str::<SaveVersion>(&text));
         }
 
         Ok(finish_listing(versions, &locked))
@@ -588,106 +540,47 @@ impl SaveStore for WebDavStore {
         metadata: &UploadMetadata,
     ) -> StoreResult<UploadOutcome> {
         let existing = self.list(game_id).await?;
-        if let Some(newest) = existing.first() {
-            if newest
-                .content_hash
-                .eq_ignore_ascii_case(&metadata.content_hash)
-            {
-                return Ok(UploadOutcome::Unchanged);
-            }
-            if !metadata.force && Some(newest.id.as_str()) != metadata.base_save_id.as_deref() {
-                return Ok(UploadOutcome::Conflict {
-                    remote: Box::new(newest.clone()),
-                    base_save_id: metadata.base_save_id.clone(),
-                });
-            }
+        if let Some(outcome) = settled(&existing, metadata) {
+            return Ok(outcome);
         }
 
-        let dir = game_id.to_string();
-        self.ensure_collection(&dir).await?;
-
-        let id = next_version_id(&existing, metadata.installation_id.as_deref())?;
-
+        self.ensure_collection(&game_id.to_string()).await?;
         let bytes = tokio::fs::read(archive).await.map_err(other)?;
-        let version = SaveVersion {
-            id: id.clone(),
-            game_id,
-            game_title: None,
-            size_bytes: bytes.len() as u64,
-            content_hash: metadata.content_hash.clone(),
-            platform: metadata.platform.clone(),
-            installation_id: metadata.installation_id.clone(),
-            device_name: metadata.device_name.clone(),
-            ludusavi_title: metadata.ludusavi_title.clone(),
-            locked: false,
-            created_at: Some(iso8601_now()),
-            base_save_id: existing.first().map(|v| v.id.clone()),
-        };
-
-        let put = |path: String, body: Vec<u8>| {
-            let req = self.http.put(self.url(&path)).body(body);
-            self.authorized(req).send()
-        };
-
-        let response = put(format!("{dir}/{id}.zip"), bytes)
-            .await
-            .map_err(ApiError::Transport)?;
-        if !response.status().is_success() {
-            return Err(ApiError::Status {
-                endpoint: "webdav put".into(),
-                status: response.status().as_u16(),
-                body: String::new(),
-            });
-        }
+        let version = new_version(game_id, &existing, bytes.len() as u64, metadata)?;
+        let sidecar = serde_json::to_vec(&version).map_err(other)?;
 
         // Sidecar second, so an interrupted upload leaves an archive nothing lists.
-        let sidecar = serde_json::to_vec(&Sidecar {
-            version: version.clone(),
-        })
-        .map_err(other)?;
-        let response = put(format!("{dir}/{id}.json"), sidecar)
-            .await
-            .map_err(ApiError::Transport)?;
-        if !response.status().is_success() {
-            return Err(ApiError::Status {
-                endpoint: "webdav put".into(),
-                status: response.status().as_u16(),
-                body: String::new(),
-            });
+        for (extension, body) in [("zip", bytes), ("json", sidecar)] {
+            let path = format!("{game_id}/{}.{extension}", version.id);
+            accepted(self.put(&path, body).await?, "webdav put")?;
         }
 
-        self.prune(game_id).await?;
+        prune(self, game_id, self.max_versions).await?;
         Ok(UploadOutcome::Stored(Box::new(version)))
     }
 
     async fn fetch(&self, game_id: i64, version_id: &str, destination: &Path) -> StoreResult<()> {
         let response = self
-            .request(reqwest::Method::GET, &format!("{game_id}/{version_id}.zip"))
+            .request(Method::GET, &format!("{game_id}/{version_id}.zip"))
             .await?;
-        if !response.status().is_success() {
-            return Err(ApiError::Status {
-                endpoint: "webdav get".into(),
-                status: response.status().as_u16(),
-                body: String::new(),
-            });
-        }
+        let response = accepted(response, "webdav get")?;
 
         if let Some(parent) = destination.parent() {
             tokio::fs::create_dir_all(parent).await.map_err(other)?;
         }
         let bytes = response.bytes().await.map_err(ApiError::Transport)?;
-        tokio::fs::write(destination, &bytes).await.map_err(other)?;
-        Ok(())
+        tokio::fs::write(destination, &bytes).await.map_err(other)
     }
 
     async fn delete(&self, game_id: i64, version_id: &str) -> StoreResult<()> {
-        for extension in ["zip", "json", "locked"] {
-            let _ = self
-                .request(
-                    reqwest::Method::DELETE,
-                    &format!("{game_id}/{version_id}.{extension}"),
-                )
-                .await;
+        let path = |extension| format!("{game_id}/{version_id}.{extension}");
+        // The sidecar first: without it the rest is invisible, so only its failure matters.
+        let response = self.request(Method::DELETE, &path("json")).await?;
+        if response.status() != StatusCode::NOT_FOUND {
+            accepted(response, "webdav delete")?;
+        }
+        for extension in ["zip", "locked"] {
+            let _ = self.request(Method::DELETE, &path(extension)).await;
         }
         Ok(())
     }
@@ -695,24 +588,15 @@ impl SaveStore for WebDavStore {
     async fn set_locked(&self, game_id: i64, version_id: &str, locked: bool) -> StoreResult<()> {
         let path = format!("{game_id}/{version_id}.locked");
         let response = if locked {
-            let req = self.http.put(self.url(&path)).body(Vec::new());
-            self.authorized(req)
-                .send()
-                .await
-                .map_err(ApiError::Transport)?
+            self.put(&path, Vec::new()).await?
         } else {
-            self.request(reqwest::Method::DELETE, &path).await?
+            self.request(Method::DELETE, &path).await?
         };
-
         // Unlocking something already unlocked is a 404, which is the state we wanted.
-        if response.status().is_success() || response.status() == reqwest::StatusCode::NOT_FOUND {
-            return Ok(());
+        if response.status() != StatusCode::NOT_FOUND {
+            accepted(response, "webdav lock")?;
         }
-        Err(ApiError::Status {
-            endpoint: "webdav lock".into(),
-            status: response.status().as_u16(),
-            body: String::new(),
-        })
+        Ok(())
     }
 
     async fn games(&self) -> StoreResult<Vec<i64>> {
@@ -920,8 +804,7 @@ mod folder_tests {
 
     #[tokio::test]
     async fn two_devices_never_write_the_same_file() {
-        // The whole point of the layout: a folder replicated by Dropbox or Syncthing must
-        // never see two machines touch one path, or it invents "conflicted copy" files.
+        // Two machines writing one path would leave "conflicted copy" files.
         let root = scratch("devices");
         let store = store_with(&root, 10).await;
         let file = archive(&root, b"PK\x03\x04one");
@@ -948,8 +831,7 @@ mod folder_tests {
 
     #[tokio::test]
     async fn retention_skips_a_locked_version() {
-        // Locking is written into the sidecar, so it is set up directly here rather than
-        // through upload, which never locks anything.
+        // Locked in the sidecar directly, since upload never locks.
         let root = scratch("locked");
         let store = store_with(&root, 1).await;
         let file = archive(&root, b"PK\x03\x04one");
@@ -975,7 +857,7 @@ mod folder_tests {
             };
             std::fs::write(
                 root.join(format!("42/{id}.json")),
-                serde_json::to_string(&Sidecar { version }).unwrap(),
+                serde_json::to_string(&version).unwrap(),
             )
             .unwrap();
             std::fs::write(root.join(format!("42/{id}.zip")), b"PK\x03\x04").unwrap();
@@ -1075,8 +957,7 @@ mod folder_tests {
 
     #[tokio::test]
     async fn an_archive_with_no_sidecar_is_invisible() {
-        // An upload interrupted midway leaves a zip with no sidecar. Listing must ignore
-        // it rather than offering a version whose metadata nobody knows.
+        // A zip without a sidecar is an interrupted upload, which listing must ignore.
         let root = scratch("halfwritten");
         let store = store_with(&root, 5).await;
         std::fs::create_dir_all(root.join("42")).unwrap();
@@ -1148,8 +1029,7 @@ mod folder_tests {
 
     #[tokio::test]
     async fn a_duplicated_sidecar_lists_the_version_once() {
-        // What a replicating tool leaves behind: the same record under a second name. Two
-        // entries for one id would let the user delete something that still appears present.
+        // A replicating tool's copy: the same id under a second name.
         let root = scratch("dupe");
         let store = store_with(&root, 5).await;
         let file = archive(&root, b"PK\x03\x04one");

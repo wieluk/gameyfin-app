@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Icon } from "@/components/Icon";
 import { Button, TextInput } from "@/components/ui";
@@ -11,11 +11,7 @@ import { messageOf } from "@/lib/errors";
 import { helpUrl } from "@/lib/help";
 import { keys, useAppSettings } from "@/lib/queries";
 
-/**
- * First-run setup: choose a server, sign in, choose where games live. Sign-in hands off
- * to a real browser window, so SSO, MFA and any OIDC provider work and the app never
- * touches the password.
- */
+/** First-run setup. Signing in happens in a browser window, so any provider works. */
 
 type Step = "server" | "signin" | "library";
 
@@ -146,28 +142,16 @@ function ServerStep({
   onDone: (url: string) => void;
 }) {
   const [value, setValue] = useState(initial);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const { run, busy, error } = useAction();
 
-  async function submit(e: React.FormEvent) {
+  function submit(e: React.FormEvent) {
     e.preventDefault();
     if (!value.trim() || busy) return;
-
-    setBusy(true);
-    setError(null);
-    try {
+    void run(async () => {
       const probe = await backend.probeServer(value);
-      if (!probe.reachable) {
-        setError(probe.message ?? "Could not reach that server.");
-        return;
-      }
-      const saved = await backend.setServerUrl(probe.url);
-      onDone(saved);
-    } catch (e) {
-      setError(messageOf(e));
-    } finally {
-      setBusy(false);
-    }
+      if (!probe.reachable) throw new Error(probe.message ?? "Could not reach that server.");
+      onDone(await backend.setServerUrl(probe.url));
+    });
   }
 
   return (
@@ -223,26 +207,15 @@ function SignInStep({
   const [cleared, setCleared] = useState(false);
   const clearing = useAction();
   const queryClient = useQueryClient();
-  const cancelled = useRef(false);
 
-  useEffect(() => {
-    cancelled.current = false;
-    return () => {
-      cancelled.current = true;
-      void backend.cancelLogin();
-    };
-  }, []);
+  useEffect(() => () => void backend.cancelLogin(), []);
 
-  // A login can cross server, identity provider and proxy; the origin is the only clue
-  // to where a stalled one is.
+  // A login can cross several hosts, so this is the clue to where a stalled one is.
   useTauriEvent<LoginProgress>("login-progress", (progress) => setHost(progress.host));
 
-  // Poll the backend: it reports success only once the harvested cookies actually
-  // authenticate, not merely once the provider has set some of its own.
   useEffect(() => {
     if (!waiting) return;
-    // Chained rather than an interval: a poll that takes longer than the gap would
-    // otherwise overlap itself, and a late answer could report on a cancelled login.
+    // Chained rather than an interval, so a slow poll cannot overlap the next.
     let stopped = false;
     let timer: ReturnType<typeof setTimeout>;
 
@@ -286,8 +259,6 @@ function SignInStep({
     }
   }
 
-  // Clearing closes the sign-in window and waits for the webview to let go of its files,
-  // which takes a moment on Windows.
   async function reset() {
     setError(null);
     setDetail(null);
@@ -391,45 +362,29 @@ function SignInStep({
 function LibraryStep({ onDone, onBack }: { onDone: () => void; onBack: () => void }) {
   const [path, setPath] = useState("");
   const [device, setDevice] = useState("");
-  const [error, setError] = useState<string | null>(null);
-  const action = useAction();
+  const { run, busy, error, setError } = useAction();
   const [previous, setPrevious] = useState<string[]>([]);
 
   useEffect(() => {
     backend.previousServers().then(setPrevious).catch(() => undefined);
-    // Only as a starting point: a suggestion that arrives late must not overwrite
-    // whatever the user has started typing. A folder chosen before comes first.
+    // A folder chosen before comes first. A late suggestion must not overwrite typing.
     backend
       .getSettings()
       .then(async (settings) => settings.libraryRoot || (await backend.suggestLibraryRoot()))
       .then((initial) => setPath((current) => current || initial))
       .catch((e) => setError(messageOf(e)));
-    // Prefilled with what the system calls itself, so the name is there to be changed
-    // rather than being a box whose purpose is not obvious.
     backend
       .getSettings()
       .then(async (settings) => settings.deviceName || (await backend.detectedDeviceName()))
       .then((name) => setDevice((current) => current || (name ?? "")))
       .catch(() => undefined);
-  }, []);
+  }, [setError]);
 
-  async function finish() {
-    setError(null);
-    const done = await action.run(async () => {
-      await backend.updateSettings({ libraryRoot: path, deviceName: device });
-      return true;
+  const finish = (work: () => Promise<void>) =>
+    void run(async () => {
+      await work();
+      onDone();
     });
-    if (done) onDone();
-  }
-
-  async function keep(server: string) {
-    setError(null);
-    const done = await action.run(async () => {
-      await backend.keepLibrary(server);
-      return true;
-    });
-    if (done) onDone();
-  }
 
   return (
     <div className="flex flex-col gap-3">
@@ -443,7 +398,7 @@ function LibraryStep({ onDone, onBack }: { onDone: () => void; onBack: () => voi
             it is the same server. Otherwise choose a new games folder below.
           </p>
           {previous.map((server) => (
-            <Button key={server} disabled={action.busy} onClick={() => void keep(server)}>
+            <Button key={server} disabled={busy} onClick={() => finish(() => backend.keepLibrary(server))}>
               <span className="min-w-0 truncate">Keep the library from {server}</span>
             </Button>
           ))}
@@ -463,14 +418,12 @@ function LibraryStep({ onDone, onBack }: { onDone: () => void; onBack: () => voi
         />
         <Button
           size="lg"
-          onClick={async () => {
-            try {
+          onClick={() =>
+            void run(async () => {
               const chosen = await backend.pickFolder(path || undefined);
               if (chosen) setPath(chosen);
-            } catch (e) {
-              setError(messageOf(e));
-            }
-          }}
+            })
+          }
         >
           Browse…
         </Button>
@@ -492,14 +445,14 @@ function LibraryStep({ onDone, onBack }: { onDone: () => void; onBack: () => voi
         Shown beside saves synced from this PC, so you can tell your machines apart.
       </p>
 
-      {(error ?? action.error) && <Alert>{error ?? action.error}</Alert>}
+      {error && <Alert>{error}</Alert>}
 
       <Button
         variant="primary"
         size="lg"
         className="mt-1"
-        onClick={finish}
-        disabled={!path.trim() || action.busy}
+        onClick={() => finish(() => backend.updateSettings({ libraryRoot: path, deviceName: device }))}
+        disabled={!path.trim() || busy}
       >
         Finish
       </Button>

@@ -1,5 +1,4 @@
-//! Desktop and menu shortcuts. Each runs the app with `--launch <id>`, not the game, so the
-//! prefix, runtime choice and playtime tracking still apply.
+//! Desktop and menu shortcuts. They run `--launch <id>`, so prefix and playtime still apply.
 
 use std::path::{Path, PathBuf};
 
@@ -21,26 +20,18 @@ pub struct Target {
     pub title: String,
     /// The Gameyfin executable the shortcut runs.
     pub launcher: PathBuf,
-    /// Arguments before `--launch`: empty for an ordinary install, `run <app-id>` inside a
-    /// Flatpak, where the launcher is `flatpak` itself.
+    /// Arguments before `--launch`: `run <app-id>` when the launcher is `flatpak`.
     pub launcher_args: Vec<String>,
     /// Absolute path to the game's icon file, written by the caller.
     pub icon: Option<PathBuf>,
 }
 
-/// A shortcut's file name. Windows shows it, so it is the title alone; elsewhere `Name=` is
-/// shown and the id goes in the file name, where it survives a rename.
+/// A shortcut's file name: the title on Windows, which shows it, with the id elsewhere.
 pub fn stem(game_id: i64, title: &str) -> String {
-    let cleaned: String = title
-        .chars()
-        .map(|c| {
-            if crate::prefix::is_illegal_filename_char(c) || c == '.' {
-                ' '
-            } else {
-                c
-            }
-        })
-        .collect();
+    let cleaned = title.replace(
+        |c| crate::prefix::is_illegal_filename_char(c) || c == '.',
+        " ",
+    );
     let trimmed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
     if trimmed.is_empty() {
         format!("gameyfin-{game_id}")
@@ -51,48 +42,48 @@ pub fn stem(game_id: i64, title: &str) -> String {
     }
 }
 
-/// Builds a freedesktop desktop entry. `Exec` is unquoted words with `%` escapes, so a path
-/// with a space or a percent has to be quoted rather than pasted in.
+/// Builds a desktop entry, quoting paths, since `Exec` has its own `%` escapes.
 pub fn desktop_entry(target: &Target) -> String {
-    let mut entry = String::from("[Desktop Entry]\n");
-    entry.push_str("Type=Application\n");
-    entry.push_str("Version=1.0\n");
-    entry.push_str(&format!("Name={}\n", desktop_value(&target.title)));
-    entry.push_str(&format!(
-        "Comment={}\n",
-        desktop_value(&format!("Play {} with Gameyfin", target.title))
-    ));
-    entry.push_str(&format!("Exec={}\n", exec_line(target)));
-    if let Some(icon) = &target.icon {
-        entry.push_str(&format!(
-            "Icon={}\n",
-            desktop_value(&icon.to_string_lossy())
-        ));
-    } else {
+    let icon = match &target.icon {
+        Some(icon) => desktop_value(&icon.to_string_lossy()),
         // The name the deb and rpm install the app's icon under, for when no file was written.
-        entry.push_str("Icon=gameyfin-app\n");
-    }
-    entry.push_str("Terminal=false\n");
-    entry.push_str("Categories=Game;\n");
-    // Read back by `installed_for` to tell our shortcuts from the user's own.
-    entry.push_str(&format!("X-Gameyfin-Game-Id={}\n", target.game_id));
-    entry
+        None => "gameyfin-app".to_string(),
+    };
+    // The id is read back by `installed_for` to tell our shortcuts from the user's own.
+    format!(
+        "[Desktop Entry]\n\
+         Type=Application\n\
+         Version=1.0\n\
+         Name={name}\n\
+         Comment={comment}\n\
+         Exec={exec}\n\
+         Icon={icon}\n\
+         Terminal=false\n\
+         Categories=Game;\n\
+         X-Gameyfin-Game-Id={id}\n",
+        name = desktop_value(&target.title),
+        comment = desktop_value(&description(target)),
+        exec = exec_line(target),
+        id = target.game_id,
+    )
+}
+
+fn description(target: &Target) -> String {
+    format!("Play {} with Gameyfin", target.title)
 }
 
 /// The whole `Exec` value: the launcher, anything it needs first, then the game.
 fn exec_line(target: &Target) -> String {
-    let mut parts = vec![exec_argument(&target.launcher.to_string_lossy())];
-    parts.extend(target.launcher_args.iter().map(|arg| exec_argument(arg)));
-    parts.push("--launch".to_string());
-    parts.push(target.game_id.to_string());
-    parts.join(" ")
+    let launcher = target.launcher.to_string_lossy();
+    let words = std::iter::once(&*launcher).chain(target.launcher_args.iter().map(String::as_str));
+    let words: Vec<String> = words.map(exec_argument).collect();
+    format!("{} --launch {}", words.join(" "), target.game_id)
 }
 
 /// The arguments a `.lnk` carries, in the same order.
 fn launch_arguments(target: &Target) -> String {
     let mut parts = target.launcher_args.clone();
-    parts.push("--launch".to_string());
-    parts.push(target.game_id.to_string());
+    parts.push(format!("--launch {}", target.game_id));
     parts.join(" ")
 }
 
@@ -111,8 +102,7 @@ fn desktop_value(text: &str) -> String {
     out
 }
 
-/// Quotes one `Exec` argument: backslash, quote, backtick and dollar are reserved, and `%`
-/// doubles because a single one introduces a field code.
+/// Quotes one `Exec` argument. `%` doubles, since a single one starts a field code.
 fn exec_argument(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 2);
     out.push('"');
@@ -130,13 +120,10 @@ fn exec_argument(text: &str) -> String {
     out
 }
 
-/// PowerShell that writes a `.lnk`, since a `.url` cannot carry arguments. Returned, not run,
-/// so its quoting can be tested.
+/// PowerShell that writes a `.lnk`. Returned, not run, so its quoting can be tested.
 pub fn windows_shortcut_script(target: &Target, destination: &Path) -> String {
-    let icon = target
-        .icon
-        .clone()
-        .unwrap_or_else(|| target.launcher.clone());
+    let icon = target.icon.as_ref().unwrap_or(&target.launcher);
+    let folder = target.launcher.parent().unwrap_or(Path::new(""));
     format!(
         "$ErrorActionPreference='Stop'; \
          $s=(New-Object -ComObject WScript.Shell).CreateShortcut({lnk}); \
@@ -149,21 +136,11 @@ pub fn windows_shortcut_script(target: &Target, destination: &Path) -> String {
         lnk = ps_quote(&destination.to_string_lossy()),
         exe = ps_quote(&target.launcher.to_string_lossy()),
         args = ps_quote(&launch_arguments(target)),
-        cwd = ps_quote(
-            &target
-                .launcher
-                .parent()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default()
-        ),
+        cwd = ps_quote(&folder.to_string_lossy()),
         icon = ps_quote(&icon.to_string_lossy()),
-        description = ps_quote(&format!("Play {} with Gameyfin", target.title)),
+        description = ps_quote(&description(target)),
     )
 }
-
-/// Windows' flag for "start this process without a console window".
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub fn extension() -> &'static str {
     if cfg!(windows) {
@@ -173,43 +150,28 @@ pub fn extension() -> &'static str {
     }
 }
 
-/// Where shortcuts of a kind belong. `None` rather than a guess: scattering files into an
-/// invented directory is worse than making no shortcut.
-pub fn directory_for(home: &Path, location: Location) -> Option<PathBuf> {
-    #[cfg(windows)]
-    {
-        match location {
-            Location::Desktop => Some(home.join("Desktop")),
-            // The per-user Start menu, which needs no administrator rights.
-            Location::Menu => Some(
-                home.join("AppData")
-                    .join("Roaming")
-                    .join("Microsoft")
-                    .join("Windows")
-                    .join("Start Menu")
-                    .join("Programs")
-                    .join("Gameyfin"),
-            ),
+/// Where shortcuts of a kind belong.
+pub fn directory_for(home: &Path, location: Location) -> PathBuf {
+    match location {
+        #[cfg(windows)]
+        Location::Desktop => home.join("Desktop"),
+        // The per-user Start menu, which needs no administrator rights.
+        #[cfg(windows)]
+        Location::Menu => {
+            home.join(r"AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Gameyfin")
         }
-    }
-    #[cfg(not(windows))]
-    {
-        match location {
-            Location::Desktop => Some(desktop_dir(home)),
-            Location::Menu => Some(home.join(".local").join("share").join("applications")),
-        }
+        #[cfg(not(windows))]
+        Location::Desktop => desktop_dir(home),
+        #[cfg(not(windows))]
+        Location::Menu => home.join(".local/share/applications"),
     }
 }
 
-/// The user's desktop directory, which is localised: `XDG_DESKTOP_DIR`, then
-/// `user-dirs.dirs`, then the English default.
+/// The desktop folder, whose name is localised: `XDG_DESKTOP_DIR`, `user-dirs.dirs`, `Desktop`.
 #[cfg(not(windows))]
 fn desktop_dir(home: &Path) -> PathBuf {
-    if let Some(from_env) = std::env::var_os("XDG_DESKTOP_DIR") {
-        let path = PathBuf::from(from_env);
-        if !path.as_os_str().is_empty() {
-            return path;
-        }
+    if let Some(path) = std::env::var_os("XDG_DESKTOP_DIR").filter(|path| !path.is_empty()) {
+        return path.into();
     }
 
     let config = std::env::var_os("XDG_CONFIG_HOME")
@@ -222,44 +184,26 @@ fn desktop_dir(home: &Path) -> PathBuf {
         .unwrap_or_else(|| home.join("Desktop"))
 }
 
-/// Reads one directory out of `user-dirs.dirs`, whose shell-style values are written
-/// relative to `$HOME` and have to be expanded.
+/// Reads one folder from `user-dirs.dirs`, whose values are relative to `$HOME`.
 #[cfg(not(windows))]
 fn parse_user_dir(contents: &str, key: &str, home: &Path) -> Option<PathBuf> {
-    for line in contents.lines() {
-        let line = line.trim();
-        if line.starts_with('#') {
-            continue;
-        }
-        let Some((name, value)) = line.split_once('=') else {
-            continue;
-        };
-        if name.trim() != key {
-            continue;
-        }
-
-        let value = value.trim().trim_matches('"');
-        if value.is_empty() {
-            return None;
-        }
-        return Some(match value.strip_prefix("$HOME/") {
-            Some(relative) => home.join(relative),
-            // A bare `$HOME` means the desktop *is* the home directory, which is how the
-            // spec says to disable the folder.
-            None if value == "$HOME" => home.to_path_buf(),
-            None => PathBuf::from(value),
-        });
-    }
-    None
+    // A comment's name starts with `#`, so it never matches.
+    let value = contents
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .find(|(name, _)| name.trim() == key)
+        .map(|(_, value)| value.trim().trim_matches('"'))
+        .filter(|value| !value.is_empty())?;
+    Some(match value.strip_prefix("$HOME/") {
+        Some(relative) => home.join(relative),
+        // A bare `$HOME` is how the spec says to have no separate folder.
+        None if value == "$HOME" => home.to_path_buf(),
+        None => PathBuf::from(value),
+    })
 }
 
 pub fn create(home: &Path, location: Location, target: &Target) -> std::io::Result<PathBuf> {
-    let directory = directory_for(home, location).ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "there is no shortcut folder for this location on this system",
-        )
-    })?;
+    let directory = directory_for(home, location);
     std::fs::create_dir_all(&directory)?;
 
     // A renamed game gets a renamed shortcut, so the one under the old name goes.
@@ -280,7 +224,7 @@ pub fn create(home: &Path, location: Location, target: &Target) -> std::io::Resu
         let output = std::process::Command::new("powershell")
             .args(["-NoProfile", "-NonInteractive", "-Command", &script])
             // Without this a console window flashes up while the shortcut is written.
-            .creation_flags(CREATE_NO_WINDOW)
+            .creation_flags(crate::process::CREATE_NO_WINDOW)
             .output()?;
         if !output.status.success() {
             return Err(std::io::Error::other(format!(
@@ -296,16 +240,13 @@ pub fn create(home: &Path, location: Location, target: &Target) -> std::io::Resu
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mut permissions = std::fs::metadata(&path)?.permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&path, permissions)?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
     }
 
     Ok(path)
 }
 
-/// Where to write, never over a file that belongs to something else: a game the user
-/// already has their own shortcut for keeps it, and ours goes beside it.
+/// Where to write. A file that is not ours is kept, and ours goes beside it.
 fn destination(directory: &Path, stem: &str, game_id: i64) -> PathBuf {
     let plain = directory.join(format!("{stem}.{}", extension()));
     if !plain.exists() || is_shortcut_for(&plain, game_id) {
@@ -314,8 +255,7 @@ fn destination(directory: &Path, stem: &str, game_id: i64) -> PathBuf {
     directory.join(format!("{stem} (Gameyfin).{}", extension()))
 }
 
-/// This game's shortcut in a directory, if it has one. Found by id, so a game renamed on
-/// the server is still recognised.
+/// This game's shortcut in a folder, found by id since the title can change.
 fn existing_shortcut(directory: &Path, game_id: i64) -> Option<PathBuf> {
     std::fs::read_dir(directory)
         .ok()?
@@ -328,8 +268,7 @@ fn existing_shortcut(directory: &Path, game_id: i64) -> Option<PathBuf> {
         })
 }
 
-/// Whether one file is this game's shortcut: on Windows from the `--launch` argument inside
-/// it, since its name is only the title; elsewhere from the id its name carries.
+/// Whether a file is this game's shortcut, by the `--launch` in it or the id in its name.
 fn is_shortcut_for(path: &Path, game_id: i64) -> bool {
     #[cfg(windows)]
     {
@@ -343,8 +282,7 @@ fn is_shortcut_for(path: &Path, game_id: i64) -> bool {
     }
 }
 
-/// Whether a `.lnk`'s bytes carry `--launch <id>`, searched as UTF-16 and plain text rather
-/// than parsing the format.
+/// Whether a `.lnk` carries `--launch <id>`, searched as UTF-16 and plain text.
 // Windows-only in use, compiled everywhere so its tests run on every platform.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn carries_launch_id(bytes: &[u8], game_id: i64) -> bool {
@@ -353,8 +291,7 @@ fn carries_launch_id(bytes: &[u8], game_id: i64) -> bool {
     whole_match(bytes, needle.as_bytes(), 1) || whole_match(bytes, &utf16, 2)
 }
 
-/// Finds `needle` where the next character is not another digit, so the shortcut for game 1
-/// is not found in the one for game 12. `stride` is one character's width in the encoding.
+/// Finds `needle` not followed by a digit, so 1 does not match 12. `stride` is a char's width.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn whole_match(haystack: &[u8], needle: &[u8], stride: usize) -> bool {
     haystack
@@ -374,19 +311,14 @@ fn whole_match(haystack: &[u8], needle: &[u8], stride: usize) -> bool {
 
 /// Remove a game's shortcut from one location. True when there was one.
 pub fn remove(home: &Path, location: Location, game_id: i64) -> bool {
-    directory_for(home, location)
-        .and_then(|directory| existing_shortcut(&directory, game_id))
+    existing_shortcut(&directory_for(home, location), game_id)
         .is_some_and(|path| std::fs::remove_file(path).is_ok())
 }
 
 pub fn installed_for(home: &Path, game_id: i64) -> Vec<Location> {
     [Location::Desktop, Location::Menu]
         .into_iter()
-        .filter(|&location| {
-            directory_for(home, location)
-                .and_then(|directory| existing_shortcut(&directory, game_id))
-                .is_some()
-        })
+        .filter(|&location| existing_shortcut(&directory_for(home, location), game_id).is_some())
         .collect()
 }
 
@@ -404,8 +336,7 @@ mod tests {
         }
     }
 
-    /// The same with a launcher that exists here: Windows validates the path for a `.lnk`,
-    /// so the Unix one above suits only tests that stop at building the script.
+    /// With a launcher that exists, since Windows validates the path for a `.lnk`.
     fn a_local_target() -> Target {
         Target {
             launcher: std::env::current_exe().expect("the test binary knows its own path"),
@@ -481,8 +412,7 @@ mod tests {
 
     #[test]
     fn a_launcher_reached_indirectly_keeps_its_own_arguments_first() {
-        // The Flatpak case. `flatpak --launch 12` is not a command flatpak has, so the
-        // shortcut has to read `flatpak run <app-id> --launch 12`.
+        // `flatpak --launch 12` is not a command, so it needs `run <app-id>`.
         let mut target = a_target();
         target.launcher = PathBuf::from("/usr/bin/flatpak");
         target.launcher_args = vec!["run".into(), "org.gameyfin.gameyfin-app".into()];
@@ -564,8 +494,7 @@ mod tests {
 
     #[test]
     fn a_title_cannot_break_out_of_the_ps_quote() {
-        // Single quotes suppress expansion, so the remaining risk is a quote in the title
-        // closing the string early and leaving the rest as code.
+        // A quote in the title could close the string and leave the rest as code.
         let mut target = a_target();
         target.title = "Don't Starve'; Remove-Item C:\\ #".to_string();
         let script = windows_shortcut_script(&target, Path::new("C:\\x\\y.lnk"));
@@ -634,8 +563,7 @@ mod tests {
     #[cfg(not(windows))]
     #[test]
     fn a_localised_desktop_folder_is_honoured() {
-        // Writing to a hard-coded ~/Desktop on a German system creates a folder the
-        // desktop does not show, so the shortcut silently goes nowhere visible.
+        // On a German system a hard-coded ~/Desktop is a folder nobody sees.
         let home = Path::new("/home/ana");
         let contents = "# generated\nXDG_DOWNLOAD_DIR=\"$HOME/Downloads\"\nXDG_DESKTOP_DIR=\"$HOME/Skrivebord\"\n";
         assert_eq!(

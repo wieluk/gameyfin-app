@@ -1,5 +1,4 @@
-//! gameyfin-app shell: the window, the IPC surface and process-wide setup.
-//! Everything testable lives in the `gameyfin-*` crates, which build without a GUI toolchain.
+//! The app shell: window, IPC and setup. What is testable lives in the `gameyfin-*` crates.
 
 mod auth_flow;
 mod cli;
@@ -33,6 +32,9 @@ use tauri::{Emitter, Manager};
 
 use state::AppState;
 
+/// The bundle identifier, which names the app's folders.
+const APP_ID: &str = "org.gameyfin.gameyfin-app";
+
 /// Lets the log level change once the user's setting is known.
 static LOG_RELOAD: std::sync::OnceLock<
     tracing_subscriber::reload::Handle<tracing_subscriber::EnvFilter, tracing_subscriber::Registry>,
@@ -49,48 +51,36 @@ pub fn set_log_level(level: settings::LogLevel) -> Result<(), String> {
     Ok(())
 }
 
-pub fn log_directory() -> std::path::PathBuf {
-    dirs_log_dir().unwrap_or_else(std::env::temp_dir)
-}
-
 /// Mirrors Tauri's own resolution without an AppHandle, so logging starts before the app.
-fn dirs_log_dir() -> Option<std::path::PathBuf> {
-    #[cfg(target_os = "linux")]
-    {
-        std::env::var_os("XDG_DATA_HOME")
-            .map(std::path::PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/share"))
-            })
-            .map(|base| base.join("org.gameyfin.gameyfin-app/logs"))
-    }
-    #[cfg(target_os = "windows")]
-    {
-        std::env::var_os("APPDATA")
-            .map(|base| std::path::PathBuf::from(base).join("org.gameyfin.gameyfin-app/logs"))
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-    {
-        std::env::var_os("HOME")
-            .map(|h| std::path::PathBuf::from(h).join("Library/Logs/org.gameyfin.gameyfin-app"))
-    }
+pub fn log_directory() -> std::path::PathBuf {
+    let (base, logs) = if cfg!(windows) {
+        (env_dir("APPDATA"), "logs")
+    } else if cfg!(target_os = "macos") {
+        let logs = env_dir("HOME").map(|home| home.join("Library/Logs"));
+        return logs.map_or_else(std::env::temp_dir, |dir| dir.join(APP_ID));
+    } else {
+        let home = || Some(env_dir("HOME")?.join(".local/share"));
+        (env_dir("XDG_DATA_HOME").or_else(home), "logs")
+    };
+    base.map_or_else(std::env::temp_dir, |dir| dir.join(APP_ID).join(logs))
 }
 
-/// Tauri's `app_config_dir`, for what must be read before the app exists.
-/// Only Linux reads it, so elsewhere it is never resolved.
+fn env_dir(name: &str) -> Option<std::path::PathBuf> {
+    std::env::var_os(name).map(std::path::PathBuf::from)
+}
+
+/// Tauri's `app_config_dir`, for what is read before the app exists. Only used on Linux.
 fn early_config_dir() -> std::path::PathBuf {
     #[cfg(target_os = "linux")]
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(std::path::PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")))
+    let base = env_dir("XDG_CONFIG_HOME")
+        .or_else(|| Some(env_dir("HOME")?.join(".config")))
         .unwrap_or_else(std::env::temp_dir);
     #[cfg(not(target_os = "linux"))]
     let base = std::env::temp_dir();
-    base.join("org.gameyfin.gameyfin-app")
+    base.join(APP_ID)
 }
 
-/// Console and rolling file logging. The guard must live for the process, or buffered lines
-/// are lost.
+/// Console and rolling file logs. The guard must live as long as the process, or lines are lost.
 fn init_logging() -> Option<tracing_appender::non_blocking::WorkerGuard> {
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
@@ -103,42 +93,25 @@ fn init_logging() -> Option<tracing_appender::non_blocking::WorkerGuard> {
     let _ = LOG_RELOAD.set(reload_handle);
 
     let dir = log_directory();
-    let file_layer = match std::fs::create_dir_all(&dir) {
-        Ok(()) => {
-            let (writer, guard) = tracing_appender::non_blocking(tracing_appender::rolling::daily(
-                &dir,
-                "gameyfin.log",
-            ));
-            Some((
-                tracing_subscriber::fmt::layer()
-                    .with_ansi(false)
-                    .with_writer(writer),
-                guard,
-            ))
-        }
-        Err(e) => {
-            eprintln!("could not create log directory {dir:?}: {e}");
-            None
-        }
-    };
     let registry = tracing_subscriber::registry()
         .with(filter)
         .with(tracing_subscriber::fmt::layer());
-    match file_layer {
-        Some((layer, guard)) => {
-            registry.with(layer).init();
-            tracing::info!("logging to {dir:?}");
-            Some(guard)
-        }
-        None => {
-            registry.init();
-            None
-        }
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        eprintln!("could not create log directory {dir:?}: {e}");
+        registry.init();
+        return None;
     }
+    let daily = tracing_appender::rolling::daily(&dir, "gameyfin.log");
+    let (writer, guard) = tracing_appender::non_blocking(daily);
+    let to_file = tracing_subscriber::fmt::layer()
+        .with_ansi(false)
+        .with_writer(writer);
+    registry.with(to_file).init();
+    tracing::info!("logging to {dir:?}");
+    Some(guard)
 }
 
-/// Refreshes the umu database when the cached copy is a day old, so an app left running for
-/// days still picks up new fixes.
+/// Refreshes the umu database daily, also in an app left running.
 async fn keep_umu_database_fresh(app: tauri::AppHandle) {
     const CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(60 * 60);
     let state = app.state::<AppState>();
@@ -155,9 +128,7 @@ async fn keep_umu_database_fresh(app: tauri::AppHandle) {
     }
 }
 
-/// glibc serves a large block from the heap once one that size was freed, and then keeps it.
-/// Decoding a cover or a download chunk would leave the process holding each peak; a fixed
-/// threshold sends them to mmap, which returns them on free.
+/// Sends large blocks to mmap: glibc's heap would keep every cover's and chunk's peak.
 fn limit_retained_memory() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     // SAFETY: called before any other thread exists, and only changes an allocator tunable.
@@ -172,12 +143,11 @@ async fn start_up(app: tauri::AppHandle, launched_hidden: bool) {
     let config_dir = app
         .path()
         .app_config_dir()
-        .unwrap_or_else(|_| std::env::temp_dir().join("org.gameyfin.gameyfin-app"));
+        .unwrap_or_else(|_| std::env::temp_dir().join(APP_ID));
     let restored = state.restore(config_dir.clone()).await;
     tracing::info!(restored, "stored session restored");
 
-    // A sign-in profile that was locked when it was cleared can be deleted now, before
-    // anything has it open.
+    // A sign-in profile that was locked when cleared can go now.
     auth_flow::sweep_stale_profiles(&app).await;
 
     // From cache first, so an early launch is not delayed by a fetch.
@@ -207,8 +177,7 @@ async fn start_up(app: tauri::AppHandle, launched_hidden: bool) {
     // Runs whatever the setting is now, since sync can be switched on later.
     tauri::async_runtime::spawn(saves::retry_pending_uploads(app.clone()));
 
-    // Only a login start hides: one by hand, or the restart after an update, must show the window.
-    // Hiding needs somewhere to be hidden to, which only the tray provides.
+    // Only a start at login hides, and only when the tray is there to hide in.
     if launched_hidden && settings.autostart_hidden && tray::has_tray() {
         tray::hide(&app);
     }
@@ -217,8 +186,7 @@ async fn start_up(app: tauri::AppHandle, launched_hidden: bool) {
     // The UI waits for this before deciding what to show.
     let _ = app.emit("connection-restored", restored);
 
-    // Last, once the library is readable. A shortcut that reached a running copy goes
-    // through the single-instance hook instead.
+    // Last, once the library is readable. A running copy gets it by the plugin hook.
     let args = std::env::args().collect::<Vec<_>>();
     if let Some(game_id) = cli::launch_target(&args) {
         cli::handle_launch(&app, game_id, None, &args).await;
@@ -227,8 +195,7 @@ async fn start_up(app: tauri::AppHandle, launched_hidden: bool) {
 
 pub fn run() {
     limit_retained_memory();
-    // Before logging and before the single-instance plugin, which would hand the argument
-    // over and leave this process printing nothing.
+    // Before the single-instance plugin, which would swallow the argument.
     let args: Vec<String> = std::env::args().collect();
     if cli::is_vulkan_probe(&args) {
         cli::run_vulkan_probe();
@@ -259,8 +226,7 @@ pub fn run() {
                 }
             });
         });
-    // A sandbox may only own D-Bus names under its app id, and the plugin ignores being
-    // refused the default one, so every Flatpak launch would start another copy.
+    // A sandbox may only own D-Bus names under its app id, or every launch starts a copy.
     if let Ok(app_id) = std::env::var("FLATPAK_ID") {
         single_instance = single_instance.dbus_id(app_id);
     }

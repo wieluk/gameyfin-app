@@ -1,7 +1,4 @@
-/**
- * Answers for `vite dev` in a plain browser, where no Tauri command exists. Loaded only
- * when there is no Tauri, so none of this reaches the packaged app.
- */
+/** Answers for `vite dev` in a plain browser. Never loaded in the packaged app. */
 
 import type { LibraryEntry } from "@/bindings/LibraryEntry";
 import type { PublicSettings } from "@/bindings/PublicSettings";

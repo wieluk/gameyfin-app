@@ -1,8 +1,8 @@
 import { useState } from "react";
-import { useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "react-router-dom";
 import type { LibraryEntry } from "@/types";
 import { backend } from "@/lib/backend";
+import { keys, useInvalidate } from "@/lib/queries";
 import { useAction } from "@/lib/useAction";
 import { formatBytes } from "@/lib/format";
 import { useLibraryRoots } from "./RootChooser";
@@ -14,7 +14,7 @@ export function MoveGame({ entry }: { entry: LibraryEntry }) {
   const [open, setOpen] = useState(false);
   const [root, setRoot] = useState("");
   const roots = useLibraryRoots();
-  const client = useQueryClient();
+  const invalidate = useInvalidate();
   const navigate = useNavigate();
   const action = useAction();
   const { state, game } = entry;
@@ -29,8 +29,7 @@ export function MoveGame({ entry }: { entry: LibraryEntry }) {
         await backend.moveGame(game.id, root);
         setOpen(false);
       } finally {
-        await Promise.all(["entries", "library-roots", "disk-usage", "prefix-list", "game-options", "untracked-folders"].map(
-          key => client.invalidateQueries({ queryKey: [key] })));
+        await invalidate(keys.entries, keys.libraryRoots, keys.diskUsage, keys.prefixes, keys.gameOptionsAll, keys.untracked);
       }
     });
   }

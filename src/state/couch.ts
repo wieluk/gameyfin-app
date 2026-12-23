@@ -1,7 +1,6 @@
 import { create } from "zustand";
 
-/** Whether a controller is driving the app and whether the big-format layout is on. In a
- * store because the overlay, sidebar and grid all read it. */
+/** Whether a controller drives the app and the large layout is on. */
 interface CouchState {
   /** A controller is attached and being read. */
   connected: boolean;
@@ -30,8 +29,7 @@ export const useCouch = create<CouchState>((set) => ({
     set((state) => ({
       connected,
       name,
-      // Unplugging a pad returns the app to its normal size; leaving it in couch mode
-      // would strand a mouse user in a layout built to be read from a sofa.
+      // Without a pad, couch mode would strand a mouse user.
       couch: connected ? state.couch : false,
       helpOpen: connected ? state.helpOpen : false,
       picking: connected ? state.picking : null,

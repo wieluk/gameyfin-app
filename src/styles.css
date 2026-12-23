@@ -22,8 +22,7 @@
   --color-success-600: rgb(var(--gf-success-600));
 }
 
-/* Whole-rem line heights as in Tailwind 3: v4's ratios give 15.99px, which WebKitGTK rounds
-   down, so every row ends a pixel short. */
+/* Whole-rem line heights: WebKitGTK rounds v4's 15.99px down, a pixel short. */
 @theme {
   --text-xs--line-height: 1rem;
   --text-sm--line-height: 1.25rem;
@@ -34,8 +33,7 @@
 }
 
 @layer base {
-  /* The palette as `<r> <g> <b>` channels. `.dark` is toggled on the root element from the
-     theme setting. */
+  /* The palette as `<r> <g> <b>` channels. `.dark` comes from the theme setting. */
   :root {
     --gf-background: 250 250 250;
     --gf-foreground: 24 24 27;
@@ -74,13 +72,11 @@
     --gf-success-600: 34 197 94;
   }
 
-  /* Native controls otherwise follow the desktop theme: a light GTK theme gives white-on-white
-     dropdowns. */
+  /* Else a light GTK theme gives white-on-white dropdowns. */
   :root { color-scheme: light; }
   .dark { color-scheme: dark; }
 
-  /* And the popup's own colours, since WebKitGTK paints the list from the page rather
-     than from `color-scheme` alone. */
+  /* WebKitGTK paints the popup from the page, not from `color-scheme`. */
   select option,
   select optgroup {
     background-color: rgb(var(--gf-content1));
@@ -102,21 +98,17 @@
   }
 }
 
-/* Dragging comes from Tauri's `data-tauri-drag-region`; `-webkit-app-region` is Electron's
-   and does nothing here. */
+/* Dragging comes from `data-tauri-drag-region`, not `-webkit-app-region`. */
 [data-tauri-drag-region] { cursor: default; }
 
-/* With no pointer and no caret, the focus ring is all a controller user has to go by, and
-   Tailwind's reset drops the browser's. `data-pad-focus` says a pad is driving outright,
-   since `:focus-visible` reads programmatic focus as invisible after a mouse click. */
+/* The focus ring is all a pad user has. `:focus-visible` misses focus set after a mouse click. */
 :focus-visible,
 html[data-pad-focus="true"] :focus {
   @apply outline-solid outline-2 outline-offset-2 outline-primary;
   border-radius: 0.5rem;
 }
 
-/* The large-format layout, scaled from the root font size: every size in the app is in
-   rem, so one change carries text, padding and spacing together with nothing missed. */
+/* The large layout: every size is in rem, so the root font size scales it all. */
 html[data-couch="true"] {
   font-size: 20px;
 }
@@ -157,8 +149,7 @@ html[data-couch="true"][data-pad-focus="true"] :focus {
   outline-offset: 3px;
 }
 
-/* Cover art, so the tile size is in px rather than rem: it is an image, not text.
-   The minimums are mirrored in CARD_MIN_WIDTH (LibraryView.tsx), which sizes the covers. */
+/* Cover tile sizes, in px as they are images. Mirrored in CARD_MIN_WIDTH (LibraryView.tsx). */
 [data-library-grid] {
   grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
 }
@@ -169,8 +160,7 @@ html[data-couch="true"][data-pad-focus="true"] :focus {
   grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
 }
 
-/* Fewer, larger tiles per row: across the room a readable tile is larger than a useful one at
-   a desk. Small enough that a whole row fits a 1280x800 handheld. */
+/* Fewer, larger tiles to read from afar. A whole row still fits 1280x800. */
 html[data-couch="true"] [data-library-grid] {
   grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
 }

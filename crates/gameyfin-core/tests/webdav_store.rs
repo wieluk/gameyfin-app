@@ -1,5 +1,4 @@
-//! The WebDAV store against a real HTTP server, since its correctness is mostly about
-//! which verbs go where and how a multi-status body is read.
+//! The WebDAV store against a real HTTP server: which verbs go where, how 207 is read.
 
 use std::path::PathBuf;
 

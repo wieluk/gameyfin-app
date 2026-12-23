@@ -21,6 +21,13 @@ impl CommandError {
     }
 }
 
+/// Errors kept as strings are already worded for the user.
+impl From<String> for CommandError {
+    fn from(message: String) -> Self {
+        Self::Message(message)
+    }
+}
+
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 enum Wire {
@@ -52,6 +59,11 @@ impl<T, E: std::fmt::Display> Context<T> for Result<T, E> {
     fn context(self, what: impl std::fmt::Display) -> CommandResult<T> {
         self.map_err(|e| CommandError::Message(format!("{what}: {e}")))
     }
+}
+
+/// Runs blocking work off the async runtime, with a panic read as the empty answer.
+pub async fn off_thread<T: Default + Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    tokio::task::spawn_blocking(f).await.unwrap_or_default()
 }
 
 /// Runs blocking work off the async runtime, folding a panic into the same error.

@@ -15,7 +15,8 @@ use gameyfin_core::InstallLayout;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 
-use crate::error::{CommandError, CommandResult};
+use crate::error::{off_thread, CommandError, CommandResult, Context};
+use crate::library_state::{Activity, Claim, GameRecord};
 use crate::state::AppState;
 
 /// Asks the UI for a full refresh. For structural changes, not progress.
@@ -56,7 +57,7 @@ pub fn root_for_game(state: &AppState, game_id: i64) -> CommandResult<String> {
                 .cloned()
         })
         .map_or_else(|| settings.require_root(None), Ok)
-        .map_err(CommandError::Message)
+        .map_err(Into::into)
 }
 
 pub fn layout_for(state: &AppState, game_id: i64) -> CommandResult<InstallLayout> {
@@ -69,8 +70,7 @@ pub async fn install_dir_for(state: &AppState, game_id: i64) -> CommandResult<Pa
     Ok(layout.install_dir(game_id, &state.title(game_id).await))
 }
 
-/// Where a setup program installs: the folder the game is already in, so a patch or DLC finds
-/// a game installed elsewhere, else the default one.
+/// Where a setup installs: the folder the game is in, else the default one.
 pub async fn setup_dir_for(state: &AppState, game_id: i64) -> CommandResult<PathBuf> {
     let record = state.library().record(game_id);
     if record.is_installed() {
@@ -93,12 +93,48 @@ pub fn now_iso8601() -> String {
         .unwrap_or_default()
 }
 
-/// An unreadable directory counts as non-empty, so nothing is deleted on a failed read.
-pub async fn dir_is_empty(dir: &Path) -> bool {
-    match tokio::fs::read_dir(dir).await {
-        Ok(mut entries) => entries.next_entry().await.ok().flatten().is_none(),
-        Err(_) => false,
+/// Marks a game busy for a command, or says why it cannot run now.
+fn claim(state: &AppState, game_id: i64, activity: Activity) -> CommandResult<Claim> {
+    state
+        .library()
+        .claim(game_id, activity)
+        .ok_or_else(|| CommandError::msg("Wait for what this game is doing to finish."))
+}
+
+fn ensure_can_elevate() -> CommandResult<()> {
+    if cfg!(windows) {
+        return Ok(());
     }
+    Err(CommandError::msg(
+        "Running as administrator only applies on Windows.",
+    ))
+}
+
+fn downloaded(record: &GameRecord) -> CommandResult<PathBuf> {
+    record
+        .existing_archive()
+        .ok_or_else(|| CommandError::msg("This game has not been downloaded yet."))
+}
+
+async fn create_folder(dir: &Path) -> CommandResult<()> {
+    tokio::fs::create_dir_all(dir)
+        .await
+        .context(format!("could not create {}", dir.display()))
+}
+
+/// Forgets a game's unpacked files, and removes the download folder if that emptied it.
+async fn forget_staging(state: &AppState, game_id: i64, staging: Option<&Path>) {
+    if let Some(folder) = staging.and_then(Path::parent) {
+        // Only succeeds when empty, which is the point.
+        let _ = tokio::fs::remove_dir(folder).await;
+    }
+    state
+        .library()
+        .update_record(game_id, |r| {
+            r.extracted_dir = None;
+            r.staging_setups.clear();
+        })
+        .await;
 }
 
 pub fn file_label(path: &Path) -> String {
@@ -129,10 +165,7 @@ pub(super) async fn gog_task(
     executable: &Path,
 ) -> Option<gameyfin_core::gog::PlayTask> {
     let (root, program) = (install_dir.to_path_buf(), executable.to_path_buf());
-    tokio::task::spawn_blocking(move || gameyfin_core::gog::task_for(&root, &program))
-        .await
-        .ok()
-        .flatten()
+    off_thread(move || gameyfin_core::gog::task_for(&root, &program)).await
 }
 
 /// Whether a folder may be adopted as, or deleted as, a game's install folder.
@@ -179,8 +212,19 @@ pub fn ensure_windows_program(program: &Path, what: &str) -> CommandResult<()> {
     Ok(())
 }
 
+/// The game's compatibility prefix, which a first run creates.
+pub fn existing_prefix(state: &AppState, game_id: i64) -> CommandResult<PathBuf> {
+    let prefix = layout_for(state, game_id)?.prefix_dir(game_id);
+    if prefix.is_dir() {
+        return Ok(prefix);
+    }
+    Err(CommandError::msg(
+        "This game has no compatibility prefix yet. Run it once first.",
+    ))
+}
+
 /// Which of a games folder's two subfolders.
-#[derive(Debug, Clone, Copy, serde::Deserialize, Serialize, ts_rs::TS)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Deserialize, Serialize, ts_rs::TS)]
 #[serde(rename_all = "kebab-case")]
 #[ts(export)]
 pub enum LibraryFolder {

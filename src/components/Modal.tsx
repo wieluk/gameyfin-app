@@ -1,7 +1,4 @@
-/**
- * The overlay and panel every dialog shares: a dimmed backdrop, Escape and backdrop-click
- * dismissal, and the focus scope the controller navigator reads.
- */
+/** The overlay and panel every dialog shares, with dismissal and the controller's focus scope. */
 
 import { useRef } from "react";
 
@@ -98,7 +95,7 @@ export function ModalHeader({
 /** The row of actions at the bottom of a dialog. */
 export function ModalFooter({ children }: { children: React.ReactNode }) {
   return (
-    <div className="flex justify-end gap-2 border-t border-default-200/60 px-5 py-3">
+    <div className="flex flex-wrap justify-end gap-2 border-t border-default-200/60 px-5 py-3">
       {children}
     </div>
   );

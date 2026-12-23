@@ -59,7 +59,7 @@ export function VersionSection({ tool, children }: { tool: VersionTool; children
   const info = tool.info;
 
   // Subscribed only while a download is running.
-  useTauriEvent<Transfer>(tool.progressEvent, setProgress, busy === "install");
+  useTauriEvent<Transfer>(tool.progressEvent, setProgress, { enabled: busy === "install" });
 
   async function run(action: "install" | "remove", version?: string) {
     setBusy(action);

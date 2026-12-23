@@ -1,8 +1,5 @@
 #!/usr/bin/env node
-/**
- * Checks the updater signing setup before a release build starts: Tauri signs at the very
- * end, and its own failure names neither the variable nor the fix.
- */
+/** Checks the updater signing setup first: Tauri signs last and does not say what is wrong. */
 
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -14,15 +11,13 @@ const CONFIG = join(ROOT, "src-tauri", "tauri.conf.json");
 /** Strict base64 decode: `Buffer.from` skips junk, so a key with text appended looks valid. */
 function decode(value) {
   const trimmed = value.trim();
-  // Characters outside the alphabet mean this is not base64 at all, usually the decoded
-  // key file pasted in place of the one line the generator prints.
+  // Not base64 at all, usually the decoded key file pasted in place of the one line.
   if (!/^[A-Za-z0-9+/=]+$/.test(trimmed)) return { error: "not-base64" };
   // Padding anywhere but the end means the value continues past a complete key.
   if (!/^[A-Za-z0-9+/]+={0,2}$/.test(trimmed)) return { error: "appended" };
 
   const decoded = Buffer.from(trimmed, "base64");
-  // A round trip is what proves nothing was skipped; the padding is normalised because a
-  // correctly padded value and its stripped form decode identically.
+  // A round trip proves nothing was skipped. Padding may differ, so it is normalised.
   const unpadded = (text) => text.replace(/=+$/, "");
   if (unpadded(decoded.toString("base64")) !== unpadded(trimmed)) return { error: "appended" };
 

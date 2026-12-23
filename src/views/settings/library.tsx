@@ -1,6 +1,4 @@
-import { useState } from "react";
-
-import { FormField, SwitchField, TextArea, TextInput } from "@/components/ui";
+import { DraftArea, DraftInput, FormField, SwitchField } from "@/components/ui";
 import { isWindows } from "@/lib/platform";
 import { useAppSettings } from "@/lib/queries";
 import { Section, useSettingSaver } from "./controls";
@@ -8,17 +6,7 @@ import { Section, useSettingSaver } from "./controls";
 export function AutomationSection() {
   const settings = useAppSettings();
   const save = useSettingSaver();
-  const [password, setPassword] = useState<string | null>(null);
-  const [ignored, setIgnored] = useState<string | null>(null);
-
-  const savedIgnored = (settings.data?.ignoredExecutables ?? []).join("\n");
   const autoInstall = settings.data?.autoInstall ?? false;
-
-  // Saved when the field is left, not per keystroke. The draft is then dropped so the
-  // field shows what the backend kept, with blank lines and stray spaces trimmed.
-  function commit(patch: Parameters<typeof save>[0], clearDraft: () => void) {
-    void save(patch).then(clearDraft);
-  }
 
   return (
     <Section title="Automation" help="downloads">
@@ -40,17 +28,13 @@ export function AutomationSection() {
         htmlFor="extraction-password"
         hint="Tried on encrypted archives and kept in your settings file."
       >
-        <TextInput
+        {/* Nothing stored to compare with, so emptying the box clears the password. */}
+        <DraftInput
           id="extraction-password"
           type="password"
           mono
-          value={password ?? ""}
-          onChange={(e) => setPassword(e.target.value)}
-          onBlur={() => {
-            if (password !== null) commit({ extractionPassword: password }, () => setPassword(null));
-          }}
-          onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()}
-          spellCheck={false}
+          stored={undefined}
+          onCommit={(extractionPassword) => save({ extractionPassword })}
           placeholder={settings.data?.hasExtractionPassword ? "Saved, type to replace" : "None"}
         />
       </FormField>
@@ -77,70 +61,43 @@ export function AutomationSection() {
         checked={settings.data?.deleteDownloadAfterInstall ?? false}
         onChange={(next) => save({ deleteDownloadAfterInstall: next })}
       />
-      <SetupSwitches
-        id="inno-setup-arguments"
+      <FormField
         label="Inno Setup options"
+        htmlFor="inno-setup-arguments"
         hint="Silent install switches for Inno Setup, used by automatic installs and by Install silently. Empty for the default."
-        saved={settings.data?.innoSetupArguments}
-        onCommit={(value, clearDraft) => commit({ innoSetupArguments: value }, clearDraft)}
-      />
-      <SetupSwitches
-        id="nsis-arguments"
+      >
+        <DraftInput
+          id="inno-setup-arguments"
+          mono
+          stored={settings.data?.innoSetupArguments}
+          onCommit={(innoSetupArguments) => save({ innoSetupArguments })}
+        />
+      </FormField>
+      <FormField
         label="NSIS options"
+        htmlFor="nsis-arguments"
         hint="Silent install switches for NSIS, used by automatic installs and by Install silently. Empty for the default."
-        saved={settings.data?.nsisArguments}
-        onCommit={(value, clearDraft) => commit({ nsisArguments: value }, clearDraft)}
-      />
+      >
+        <DraftInput
+          id="nsis-arguments"
+          mono
+          stored={settings.data?.nsisArguments}
+          onCommit={(nsisArguments) => save({ nsisArguments })}
+        />
+      </FormField>
       <FormField
         label="Never offer these executables"
         htmlFor="ignored-executables"
         hint="File names never picked as the game, one per line."
       >
-        <TextArea
+        <DraftArea
           id="ignored-executables"
           rows={6}
           mono
-          value={ignored ?? savedIgnored}
-          onChange={(e) => setIgnored(e.target.value)}
-          onBlur={() => {
-            if (ignored !== null && ignored !== savedIgnored) {
-              commit({ ignoredExecutables: ignored.split("\n") }, () => setIgnored(null));
-            }
-          }}
-          spellCheck={false}
+          stored={(settings.data?.ignoredExecutables ?? []).join("\n")}
+          onCommit={(names) => save({ ignoredExecutables: names.split("\n") })}
         />
       </FormField>
     </Section>
-  );
-}
-
-function SetupSwitches({
-  id,
-  label,
-  hint,
-  saved,
-  onCommit,
-}: {
-  id: string;
-  label: string;
-  hint: string;
-  saved: string | undefined;
-  onCommit: (value: string, clearDraft: () => void) => void;
-}) {
-  const [draft, setDraft] = useState<string | null>(null);
-  return (
-    <FormField label={label} htmlFor={id} hint={hint}>
-      <TextInput
-        id={id}
-        mono
-        value={draft ?? saved ?? ""}
-        onChange={(e) => setDraft(e.target.value)}
-        onBlur={() => {
-          if (draft !== null && draft !== saved) onCommit(draft, () => setDraft(null));
-        }}
-        onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()}
-        spellCheck={false}
-      />
-    </FormField>
   );
 }

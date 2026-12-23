@@ -1,7 +1,6 @@
 import { Alert } from "@/components/Alert";
 import { Trailers } from "@/components/Trailers";
 import { useRef, useState } from "react";
-import { useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "react-router-dom";
 import { ExecutablePicker } from "./ExecutablePicker";
 import { GameSaves } from "./GameSaves";
@@ -9,8 +8,8 @@ import { Icon } from "./Icon";
 import { ShortcutOptions } from "./ShortcutOptions";
 import { installedFiles, isInstalled, primaryAction } from "@/lib/actions";
 import { backend } from "@/lib/backend";
-import { messageOf } from "@/lib/errors";
-import { keys } from "@/lib/queries";
+import { keys, useInvalidate } from "@/lib/queries";
+import { useAction } from "@/lib/useAction";
 import { formatBytes, formatPlaytime, formatRelative } from "@/lib/format";
 import { useLibraryView, type FacetKey } from "@/state/libraryView";
 import type { LibraryEntry } from "@/types";
@@ -37,35 +36,24 @@ export function GameDetail({
   const { game, state } = entry;
   // No path while the game runs, which hides the picker until it can be changed again.
   const { path, executable } = installedFiles(state);
-  const [stopError, setStopError] = useState<string | null>(null);
+  const stop = useAction();
+  const invalidate = useInvalidate();
 
   // Through the shared stack, so Escape closes this dialog rather than every open one.
   useDismissOnEscape(onClose);
   const scope = useRef<HTMLDivElement>(null);
   usePadScope(scope);
 
-  const facts: [string, string][] = [
+  const facts: [string, string | null][] = [
     ["Size", formatBytes(game.metadata.fileSize)],
     ["Playtime", formatPlaytime(entry.minutesPlayed)],
-    ...(entry.lastPlayedAt
-      ? ([["Last played", formatRelative(entry.lastPlayedAt)]] as [string, string][])
-      : []),
-    ...(game.userRating !== null
-      ? ([["Player rating", score(game.userRating)]] as [string, string][])
-      : []),
-    ...(game.criticRating !== null
-      ? ([["Critic rating", score(game.criticRating)]] as [string, string][])
-      : []),
-    ...(game.release ? ([["Released", game.release]] as [string, string][]) : []),
-    ...(game.developers.length
-      ? ([["Developer", game.developers.join(", ")]] as [string, string][])
-      : []),
-    ...(game.publishers.length
-      ? ([["Publisher", game.publishers.join(", ")]] as [string, string][])
-      : []),
-    ...(game.platforms.length
-      ? ([["Platforms", game.platforms.join(", ")]] as [string, string][])
-      : []),
+    ["Last played", entry.lastPlayedAt && formatRelative(entry.lastPlayedAt)],
+    ["Player rating", score(game.userRating)],
+    ["Critic rating", score(game.criticRating)],
+    ["Released", game.release],
+    ["Developer", game.developers.join(", ")],
+    ["Publisher", game.publishers.join(", ")],
+    ["Platforms", game.platforms.join(", ")],
   ];
 
   return (
@@ -87,7 +75,22 @@ export function GameDetail({
         <div className={PANEL_BODY}>
           <div className="mb-5 flex flex-wrap items-center gap-x-5 gap-y-3">
             {state.kind === "running" ? (
-              <StopButton gameId={game.id} onError={setStopError} />
+              // A game that will not close would otherwise stay Running for good.
+              <Button
+                variant="destructive"
+                size="lg"
+                icon="close"
+                data-nav-entry
+                disabled={stop.busy}
+                onClick={() =>
+                  void stop.run(async () => {
+                    await backend.stopGame(game.id);
+                    await invalidate(keys.entries);
+                  })
+                }
+              >
+                {stop.busy ? "Stopping…" : "Stop"}
+              </Button>
             ) : (
               <PrimaryButton entry={entry} onClick={() => onPrimaryAction(entry)} />
             )}
@@ -98,7 +101,7 @@ export function GameDetail({
           {state.kind === "failed" && (
             <Alert className="mb-5">{state.message}</Alert>
           )}
-          {stopError && <Alert className="mb-5">{stopError}</Alert>}
+          {stop.error && <Alert className="mb-5">{stop.error}</Alert>}
 
           {game.comment?.trim() && <Note text={game.comment} />}
 
@@ -112,7 +115,7 @@ export function GameDetail({
             )}
 
             <dl className="grid shrink-0 grid-cols-[auto_1fr] gap-x-6 gap-y-2 text-sm lg:max-w-xs">
-              {facts.map(([label, value]) => (
+              {facts.map(([label, value]) => value && (
                 <div key={label} className="contents">
                   <dt className="text-foreground/45">{label}</dt>
                   <dd className="text-foreground/80">{value}</dd>
@@ -142,8 +145,8 @@ export function GameDetail({
 }
 
 /** Ratings arrive on a 0 to 100 scale, sometimes with decimals. */
-function score(rating: number): string {
-  return `${Math.round(rating)} / 100`;
+function score(rating: number | null): string | null {
+  return rating === null ? null : `${Math.round(rating)} / 100`;
 }
 
 const HEADER_BUTTON =
@@ -212,48 +215,7 @@ function PrimaryButton({
   );
 }
 
-/** As on the Installed row: a game that will not close would otherwise stay Running for good. */
-function StopButton({
-  gameId,
-  onError,
-}: {
-  gameId: number;
-  onError: (message: string | null) => void;
-}) {
-  const queryClient = useQueryClient();
-  const [stopping, setStopping] = useState(false);
-
-  async function stop() {
-    setStopping(true);
-    onError(null);
-    try {
-      await backend.stopGame(gameId);
-      await queryClient.invalidateQueries({ queryKey: keys.entries });
-    } catch (e) {
-      onError(messageOf(e));
-    } finally {
-      setStopping(false);
-    }
-  }
-
-  return (
-    <Button
-      variant="destructive"
-      size="lg"
-      icon="close"
-      data-nav-entry
-      disabled={stopping}
-      onClick={() => void stop()}
-    >
-      {stopping ? "Stopping…" : "Stop"}
-    </Button>
-  );
-}
-
-/**
- * Series, genres, themes and features, each a filter: pressing one narrows the library to it,
- * the way the same tags do on the web interface.
- */
+/** Series, genres, themes and features. Pressing one narrows the library to it, as on the web. */
 function Tags({ game, onFilter }: { game: LibraryEntry["game"]; onFilter: () => void }) {
   const { setFacet, setAdvanced } = useLibraryView();
 

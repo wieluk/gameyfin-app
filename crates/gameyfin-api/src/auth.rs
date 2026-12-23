@@ -1,11 +1,10 @@
-//! [`CookieSessionAuth`] reuses a webview's session cookies and derives CSRF like Hilla's client.
-//! Tokens outlive that session: the fork's [`DeviceTokenAuth`], or 2.6's [`ApiKeyAuth`] for `/v1`.
+//! Ways to sign requests: session cookies with Hilla's CSRF, or a token that outlives the session.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use async_trait::async_trait;
 use regex::Regex;
+use reqwest::header::COOKIE;
 use reqwest::RequestBuilder;
 use tokio::sync::RwLock;
 
@@ -31,25 +30,20 @@ pub trait AuthStrategy: Send + Sync + std::fmt::Debug {
 /// Bearer-token auth against the device-token endpoints.
 #[derive(Debug, Clone)]
 pub struct DeviceTokenAuth {
-    token: Arc<RwLock<String>>,
-    /// A reverse proxy in front of Gameyfin, such as Pangolin or Authelia, authenticates
-    /// separately and by cookie, so its cookies ride along with the token.
-    cookies: Arc<RwLock<HashMap<String, String>>>,
+    token: String,
+    /// Cookies of a reverse proxy such as Authelia, which signs in separately from the token.
+    cookies: HashMap<String, String>,
 }
 
 impl DeviceTokenAuth {
     pub fn new(token: impl Into<String>) -> Self {
-        Self {
-            token: Arc::new(RwLock::new(token.into())),
-            cookies: Arc::new(RwLock::new(HashMap::new())),
-        }
+        Self::with_cookies(token, HashMap::new())
     }
 
-    /// With the cookies a reverse proxy in front of Gameyfin needs to let the request through.
     pub fn with_cookies(token: impl Into<String>, cookies: HashMap<String, String>) -> Self {
         Self {
-            token: Arc::new(RwLock::new(token.into())),
-            cookies: Arc::new(RwLock::new(cookies)),
+            token: token.into(),
+            cookies,
         }
     }
 }
@@ -57,14 +51,10 @@ impl DeviceTokenAuth {
 #[async_trait]
 impl AuthStrategy for DeviceTokenAuth {
     async fn apply(&self, req: RequestBuilder) -> ApiResult<RequestBuilder> {
-        let token = self.token.read().await;
-        let req = req.bearer_auth(token.as_str());
-        let cookies = cookie_header(&*self.cookies.read().await);
-        Ok(if cookies.is_empty() {
-            req
-        } else {
-            req.header(reqwest::header::COOKIE, cookies)
-        })
+        Ok(with_proxy_cookies(
+            req.bearer_auth(&self.token),
+            &self.cookies,
+        ))
     }
 
     fn describe(&self) -> &'static str {
@@ -96,13 +86,10 @@ impl ApiKeyAuth {
 #[async_trait]
 impl AuthStrategy for ApiKeyAuth {
     async fn apply(&self, req: RequestBuilder) -> ApiResult<RequestBuilder> {
-        let req = req.header(API_KEY_HEADER, &self.key);
-        let cookies = cookie_header(&self.cookies);
-        Ok(if cookies.is_empty() {
-            req
-        } else {
-            req.header(reqwest::header::COOKIE, cookies)
-        })
+        Ok(with_proxy_cookies(
+            req.header(API_KEY_HEADER, &self.key),
+            &self.cookies,
+        ))
     }
 
     fn describe(&self) -> &'static str {
@@ -112,6 +99,13 @@ impl AuthStrategy for ApiKeyAuth {
     fn rest_only(&self) -> bool {
         true
     }
+}
+
+fn with_proxy_cookies(req: RequestBuilder, cookies: &HashMap<String, String>) -> RequestBuilder {
+    if cookies.is_empty() {
+        return req;
+    }
+    req.header(COOKIE, cookie_header(cookies))
 }
 
 pub const API_KEY_HEADER: &str = "X-API-Key";
@@ -128,8 +122,7 @@ const SPRING_CSRF_HEADER: &str = "X-XSRF-TOKEN";
 const VAADIN_CSRF_COOKIE: &str = "csrfToken";
 const VAADIN_CSRF_HEADER: &str = "X-CSRF-Token";
 
-/// CSRF details scraped from the served page. Spring's two repositories put the token in
-/// different places, so the header name and the token are looked up independently.
+/// CSRF details from the served page. Spring puts the token in two places, so each is looked up.
 #[derive(Debug, Default, Clone)]
 struct PageCsrf {
     spring_header: Option<String>,
@@ -143,15 +136,13 @@ pub struct CookieSessionAuth {
     base_url: String,
     http: reqwest::Client,
     cookies: RwLock<HashMap<String, String>>,
-    /// Cached page scrape. `Some(_)` even when empty, so the index page is fetched at most
-    /// once per reset rather than once per call.
+    /// Cached page scrape. `Some(_)` even when empty, so the page is fetched once per reset.
     page_csrf: RwLock<Option<PageCsrf>>,
 }
 
 impl CookieSessionAuth {
     pub fn new(base_url: impl Into<String>, http: reqwest::Client) -> Self {
-        // A client that never follows redirects, so the CSRF probe cannot be led into
-        // starting an authentication flow.
+        // Never follows redirects, so the CSRF probe cannot start an authentication flow.
         let http = crate::http_client()
             .user_agent(concat!("Gameyfin-App/", env!("CARGO_PKG_VERSION")))
             .redirect(reqwest::redirect::Policy::none())
@@ -188,23 +179,20 @@ impl CookieSessionAuth {
             return cached;
         }
 
-        let mut info = PageCsrf::default();
-        let cookies = self.cookies.read().await.clone();
-
-        // `/login`, not `/`: on an SSO server a GET to `/` restarts the authorization the user is
-        // part-way through. Redirects are not followed for the same reason.
-        let req = self
+        let cookies = cookie_header(&*self.cookies.read().await);
+        // `/login`, not `/`: on an SSO server a GET to `/` restarts a sign-in under way.
+        let request = self
             .http
             .get(format!("{}/login", self.base_url))
-            .header(reqwest::header::COOKIE, cookie_header(&cookies));
-
-        match req.send().await {
-            Ok(resp) => match resp.text().await {
-                Ok(body) => info = parse_page_csrf(&body),
-                Err(e) => tracing::debug!("could not read index page body for CSRF: {e}"),
-            },
-            Err(e) => tracing::debug!("could not fetch index page for CSRF: {e}"),
-        }
+            .header(COOKIE, cookies);
+        let page = async { request.send().await?.text().await };
+        let info = match page.await {
+            Ok(body) => parse_page_csrf(&body),
+            Err(e) => {
+                tracing::debug!("could not read the login page for CSRF: {e}");
+                PageCsrf::default()
+            }
+        };
 
         *self.page_csrf.write().await = Some(info.clone());
         info
@@ -212,27 +200,19 @@ impl CookieSessionAuth {
 
     /// Follows Hilla's resolution order: a Spring token wins over Vaadin's.
     pub async fn csrf_token(&self) -> Option<CsrfToken> {
-        let cookies = self.cookies.read().await.clone();
+        let cookies = self.cookies().await;
         let page = self.page_csrf().await;
+        let cookie = |name: &str| cookies.get(name).cloned();
 
-        let spring = cookies
-            .get(SPRING_CSRF_COOKIE)
-            .cloned()
-            .or(page.spring_token.clone());
-        if let Some(value) = spring {
+        if let Some(value) = cookie(SPRING_CSRF_COOKIE).or(page.spring_token) {
+            let header = page.spring_header;
             return Some(CsrfToken {
-                header: page
-                    .spring_header
-                    .unwrap_or_else(|| SPRING_CSRF_HEADER.to_string()),
+                header: header.unwrap_or_else(|| SPRING_CSRF_HEADER.to_string()),
                 value,
             });
         }
-
-        let vaadin = cookies
-            .get(VAADIN_CSRF_COOKIE)
-            .cloned()
-            .or(page.vaadin_token);
-        vaadin.map(|value| CsrfToken {
+        let value = cookie(VAADIN_CSRF_COOKIE).or(page.vaadin_token)?;
+        Some(CsrfToken {
             header: VAADIN_CSRF_HEADER.to_string(),
             value,
         })
@@ -250,14 +230,14 @@ pub fn cookie_header(cookies: &HashMap<String, String>) -> String {
 #[async_trait]
 impl AuthStrategy for CookieSessionAuth {
     async fn apply(&self, req: RequestBuilder) -> ApiResult<RequestBuilder> {
-        let cookies = self.cookies.read().await.clone();
+        let cookies = self.cookies().await;
         if cookies.is_empty() {
             return Err(ApiError::Unauthenticated(
                 "no session cookies; log in first".into(),
             ));
         }
 
-        let mut req = req.header(reqwest::header::COOKIE, cookie_header(&cookies));
+        let mut req = req.header(COOKIE, cookie_header(&cookies));
         if let Some(csrf) = self.csrf_token().await {
             req = req.header(csrf.header, csrf.value);
         }
@@ -265,8 +245,7 @@ impl AuthStrategy for CookieSessionAuth {
     }
 
     async fn on_rejected(&self) -> ApiResult<bool> {
-        // A rejected call is usually a stale CSRF token, which is worth re-reading once
-        // before reporting the session as dead.
+        // Usually a stale CSRF token, so re-read it once before calling the session dead.
         self.reset_csrf().await;
         Ok(true)
     }
@@ -278,22 +257,20 @@ impl AuthStrategy for CookieSessionAuth {
 
 fn parse_page_csrf(body: &str) -> PageCsrf {
     // Compiled per call rather than cached: this runs at most once per session reset.
-    let header_re =
-        Regex::new(r#"(?i)<meta\s+name=["']_csrf_header["']\s+content=["']([^"']+)["']"#);
-    let token_re = Regex::new(r#"(?i)<meta\s+name=["']_csrf["']\s+content=["']([^"']+)["']"#);
-    let vaadin_re = Regex::new(r#"["']csrfToken["']\s*:\s*["']([^"']+)["']"#);
-
-    let first_group = |re: Result<Regex, regex::Error>| -> Option<String> {
-        re.ok()?
-            .captures(body)
-            .and_then(|c| c.get(1))
-            .map(|m| m.as_str().to_string())
+    let first_group = |pattern: &str| {
+        let found = Regex::new(pattern).ok()?.captures(body)?;
+        Some(found.get(1)?.as_str().to_string())
+    };
+    let meta = |name: &str| {
+        first_group(&format!(
+            r#"(?i)<meta\s+name=["']{name}["']\s+content=["']([^"']+)["']"#
+        ))
     };
 
     PageCsrf {
-        spring_header: first_group(header_re),
-        spring_token: first_group(token_re),
-        vaadin_token: first_group(vaadin_re),
+        spring_header: meta("_csrf_header"),
+        spring_token: meta("_csrf"),
+        vaadin_token: first_group(r#"["']csrfToken["']\s*:\s*["']([^"']+)["']"#),
     }
 }
 

@@ -1,5 +1,4 @@
-//! Opening folders and links in front of Gameyfin. Started without an activation token, as
-//! `xdg-open` and the Flatpak portal start them, a Wayland compositor keeps the window behind.
+//! Opens folders and links in front: Wayland keeps a window without a token behind.
 
 use std::path::Path;
 
@@ -37,8 +36,7 @@ mod gtk_launch {
 
     use tauri::{AppHandle, Manager};
 
-    /// With our window as parent, GTK's launch context asks the compositor for the token and
-    /// hands it on, portal included. False when it could not, for the plain opener to try.
+    /// GTK gets the token through our window. False when it could not, for the plain opener.
     pub fn show(app: &AppHandle, uri: &str) -> bool {
         let Some(window) = app.get_webview_window("main") else {
             return false;

@@ -1,13 +1,11 @@
-//! Where Gameyfin reaches outside its own window: desktop and menu entries, Steam
-//! shortcuts, per-game prefixes, the umu fix database. Each touches something another
-//! program owns, so each reports what it did.
+//! Where Gameyfin touches what other programs own: shortcuts, Steam, prefixes, umu fixes.
 
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use tauri::State;
 
-use crate::error::{CommandError, CommandResult, Context};
+use crate::error::{blocking, off_thread, CommandError, CommandResult, Context};
 use crate::state::AppState;
 
 /// Everything here writes relative to it, so it fails loudly rather than scattering files.
@@ -23,8 +21,7 @@ pub fn home() -> CommandResult<PathBuf> {
         .ok_or_else(|| CommandError::msg("could not find your home directory"))
 }
 
-/// Inside a Flatpak the binary path means nothing on the host, and an AppImage's binary
-/// lives in a mount that disappears, so a shortcut has to run the image file itself.
+/// What a shortcut runs: neither a Flatpak's nor an AppImage's own binary path would last.
 fn launcher_for(
     flatpak_id: Option<String>,
     appimage: Option<PathBuf>,
@@ -126,18 +123,17 @@ pub async fn set_shortcut(
 
 async fn write_shortcut_icon(state: &AppState, game_id: i64, path: PathBuf) -> Option<PathBuf> {
     let (image, source) = shortcut_icon(state, game_id).await?;
-    let written = path.clone();
-    match tokio::task::spawn_blocking(move || gameyfin_core::icon::write(&image, &written)).await {
-        Ok(Ok(())) => {
-            tracing::info!(game_id, source, ?path, "wrote a shortcut icon");
-            Some(path)
-        }
-        Ok(Err(e)) => {
-            tracing::warn!(game_id, ?path, error = %e, "could not write a shortcut icon");
-            None
-        }
-        Err(_) => None,
+    let target = path.clone();
+    let written = blocking("could not write a shortcut icon", move || {
+        gameyfin_core::icon::write(&image, &target)
+    })
+    .await;
+    if let Err(e) = written {
+        tracing::warn!(game_id, ?path, "{e}");
+        return None;
     }
+    tracing::info!(game_id, source, ?path, "wrote a shortcut icon");
+    Some(path)
 }
 
 /// The icon the executable carries, else the game's cover, else Gameyfin's own.
@@ -152,37 +148,23 @@ async fn shortcut_icon(
         .map(|(dir, executable)| dir.join(executable));
 
     // Reading an executable is disk work; decoding and scaling are CPU work.
-    let from_executable = match executable {
-        Some(executable) => {
-            tokio::task::spawn_blocking(move || gameyfin_core::icon::from_executable(&executable))
-                .await
-                .ok()
-                .flatten()
-        }
+    let from_executable =
+        off_thread(move || gameyfin_core::icon::from_executable(&executable?)).await;
+    if let Some(image) = from_executable {
+        return Some((image, "executable"));
+    }
+    // Usually already cached, since the library grid shows it.
+    let cover = match state.game(game_id).await.ok().and_then(|game| game.cover) {
+        Some(image) => crate::images::artwork(state, &image.path()).await.ok(),
         None => None,
     };
-    let (image, source) = match from_executable {
-        Some(image) => (image, "executable"),
-        None => {
-            // Usually already cached, since the library grid shows it.
-            let cover = match state.game(game_id).await.ok().and_then(|game| game.cover) {
-                Some(image) => crate::images::artwork(state, &image.path()).await.ok(),
-                None => None,
-            };
-            tokio::task::spawn_blocking(move || {
-                cover
-                    .and_then(|(bytes, _)| gameyfin_core::icon::from_artwork(&bytes))
-                    .map(|image| (image, "cover"))
-                    .or_else(|| {
-                        gameyfin_core::icon::from_artwork(APP_ICON).map(|image| (image, "app"))
-                    })
-            })
-            .await
-            .ok()
-            .flatten()?
-        }
-    };
-    Some((image, source))
+    off_thread(move || {
+        cover
+            .and_then(|(bytes, _)| gameyfin_core::icon::from_artwork(&bytes))
+            .map(|image| (image, "cover"))
+            .or_else(|| gameyfin_core::icon::from_artwork(APP_ICON).map(|image| (image, "app")))
+    })
+    .await
 }
 
 /// Steam stores the program quoted and runs it with the arguments that follow.
@@ -264,13 +246,10 @@ pub async fn set_steam_shortcut(
         if enabled {
             write_steam_artwork(&grid, app_id, &artwork);
             let icon = gameyfin_core::steam::Artwork::Icon.path(&grid, app_id);
-            let shortcut = gameyfin_core::steam::Shortcut {
-                icon: if icon.is_file() {
-                    icon.display().to_string()
-                } else {
-                    String::new()
-                },
-                ..shortcut.clone()
+            shortcut.icon = if icon.is_file() {
+                icon.display().to_string()
+            } else {
+                String::new()
             };
             gameyfin_core::steam::upsert(&mut document, &shortcut);
         } else {
@@ -303,8 +282,7 @@ pub async fn set_steam_shortcut(
     })
 }
 
-/// PNGs for Steam's artwork slots: the cover as the grid tile, the header or else a
-/// screenshot for both wide ones.
+/// PNGs for Steam's artwork slots: the cover, and the header or a screenshot for the wide ones.
 async fn steam_artwork(
     state: &AppState,
     game: &gameyfin_api::models::Game,
@@ -329,7 +307,7 @@ async fn steam_artwork(
     let icon = shortcut_icon(state, game.id).await.map(|(image, _)| image);
 
     // Decoding and encoding are CPU work.
-    tokio::task::spawn_blocking(move || {
+    off_thread(move || {
         let mut out = Vec::new();
         for (bytes, kinds) in sources {
             let Some(png) = decode_artwork(&bytes).as_ref().and_then(encode_artwork) else {
@@ -343,7 +321,6 @@ async fn steam_artwork(
         out
     })
     .await
-    .unwrap_or_default()
 }
 
 /// Best effort per slot: a missing banner should not cost the game its shortcut.
@@ -384,7 +361,7 @@ pub async fn list_prefixes(state: State<'_, AppState>) -> CommandResult<Vec<Pref
         .map(|g| (g.id, g.title))
         .collect();
 
-    let mut entries = tokio::task::spawn_blocking(move || {
+    let mut entries = off_thread(move || {
         roots
             .iter()
             .map(|root| gameyfin_core::InstallLayout::new(root).prefixes_root())
@@ -401,7 +378,6 @@ pub async fn list_prefixes(state: State<'_, AppState>) -> CommandResult<Vec<Pref
             .collect::<Vec<_>>()
     })
     .await
-    .unwrap_or_default()
     .into_iter()
     .map(|(game_id, path, bytes)| PrefixEntry {
         game_id,
@@ -416,14 +392,18 @@ pub async fn list_prefixes(state: State<'_, AppState>) -> CommandResult<Vec<Pref
     Ok(entries)
 }
 
-/// Rebuilt on the next launch, but anything the game wrote inside goes too; the UI warns.
-/// `path` picks one from [`list_prefixes`], since each games folder can hold one per game.
+/// Deletes a prefix with all the game wrote in it. `path` picks one from [`list_prefixes`].
 #[tauri::command]
 pub async fn delete_prefix(
     state: State<'_, AppState>,
     game_id: i64,
     path: Option<String>,
 ) -> CommandResult<()> {
+    if state.library().is_busy(game_id) {
+        return Err(CommandError::msg(
+            "This game is busy. Try again once it has finished.",
+        ));
+    }
     let dir = match path {
         Some(path) => listed_prefix(&state.settings().library_roots(), game_id, &path)
             .ok_or_else(|| CommandError::msg("That is not one of this game's prefixes."))?,
@@ -468,20 +448,14 @@ impl PrefixTool {
     }
 }
 
-/// Most advice for a misbehaving Windows game is a winecfg or registry change, so a broken
-/// prefix should be fixable rather than only deletable.
+/// Opens a Wine tool on a prefix, so a broken one can be fixed rather than deleted.
 #[tauri::command]
 pub async fn open_prefix_tool(
     state: State<'_, AppState>,
     game_id: i64,
     tool: PrefixTool,
 ) -> CommandResult<()> {
-    let prefix = crate::ipc::layout_for(&state, game_id)?.prefix_dir(game_id);
-    if !prefix.is_dir() {
-        return Err(CommandError::msg(
-            "This game has no compatibility prefix yet. Run it once first.",
-        ));
-    }
+    let prefix = crate::ipc::existing_prefix(&state, game_id)?;
     // The game's own runtime, so a tool opens the prefix the way the game will use it.
     let runtime = crate::proton::runtime_for_game(&state, game_id, None).await?;
     let program = tool.program();
@@ -501,8 +475,7 @@ pub async fn open_prefix_tool(
     Ok(())
 }
 
-/// Installs winetricks verbs into a game's prefix, the other half of most ProtonDB fixes.
-/// Waits for the run: a verb can download for minutes, and the result is worth showing.
+/// Installs winetricks verbs into a prefix. Waits, since the result is worth showing.
 #[tauri::command]
 pub async fn run_winetricks(
     state: State<'_, AppState>,
@@ -510,12 +483,7 @@ pub async fn run_winetricks(
     verbs: String,
 ) -> CommandResult<String> {
     let verbs = gameyfin_core::prefix::winetricks_verbs(&verbs).map_err(CommandError::msg)?;
-    let prefix = crate::ipc::layout_for(&state, game_id)?.prefix_dir(game_id);
-    if !prefix.is_dir() {
-        return Err(CommandError::msg(
-            "This game has no compatibility prefix yet. Run it once first.",
-        ));
-    }
+    let prefix = crate::ipc::existing_prefix(&state, game_id)?;
     let runtime = crate::proton::runtime_for_game(&state, game_id, None).await?;
     let winetricks = runtime
         .is_wine()

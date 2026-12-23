@@ -7,14 +7,10 @@ import { SaveVersionList } from "@/components/SaveVersionList";
 import { Button } from "@/components/ui";
 import { backend } from "@/lib/backend";
 import { messageOf } from "@/lib/errors";
+import { plural } from "@/lib/format";
 import { keys } from "@/lib/queries";
-import {
-  describe,
-  isRestoreReport,
-  isSaveState,
-  outcomeOf,
-  restoredOutcome,
-} from "@/lib/saveState";
+import { describe, outcomeFor, type Outcome } from "@/lib/saveState";
+import { useAction } from "@/lib/useAction";
 import { useTauriEvent } from "@/lib/useTauriEvent";
 import type { LibraryEntry, SaveSyncState } from "@/types";
 
@@ -33,9 +29,9 @@ export function GameSaves({ entry }: { entry: LibraryEntry }) {
   const gameId = entry.game.id;
   const queryClient = useQueryClient();
   const [state, setState] = useState<SaveSyncState | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [outcome, setOutcome] = useState<{ text: string; ok: boolean } | null>(null);
+  const { run, busy, error } = useAction();
+  // What the last press achieved, which the state does not tell apart from finding nothing.
+  const [outcome, setOutcome] = useState<Outcome | null>(null);
   const [open, setOpen] = useState(false);
   // The same query the list runs, read here only for the count on the toggle.
   const versions = useQuery({
@@ -61,30 +57,18 @@ export function GameSaves({ entry }: { entry: LibraryEntry }) {
     void load();
   }, [load]);
 
-  // The launch hooks back up and restore on their own, so the panel would otherwise go
-  // stale while it is open.
+  // The launch hooks back up and restore on their own.
   useTauriEvent("save-state", () => void load());
 
-  async function act(action: () => Promise<unknown>) {
-    setBusy(true);
-    setError(null);
+  function act(action: () => Promise<unknown>) {
     setOutcome(null);
-    try {
-      const next = await action();
-      // Say what the press achieved: the row's own state does not distinguish "backed up"
-      // from "looked and found nothing".
-      if (isRestoreReport(next)) setOutcome(restoredOutcome(next));
-      else if (isSaveState(next)) setOutcome(outcomeOf(next));
+    void run(async () => {
+      setOutcome(outcomeFor(await action()));
       await load();
-    } catch (e) {
-      setError(messageOf(e));
-    } finally {
-      setBusy(false);
-    }
+    });
   }
 
-  // Nothing to say when saves cannot sync or none are stored: a first backup starts in the
-  // Saves tab, and a line on every page would be noise.
+  // A first backup starts in the Saves tab: a line about none on every page would be noise.
   if (!state || !SHOWN_STATES.includes(state.kind)) return null;
 
   const summary = describe(state);
@@ -105,7 +89,7 @@ export function GameSaves({ entry }: { entry: LibraryEntry }) {
             aria-controls={`save-versions-${gameId}`}
             onClick={() => setOpen(!open)}
           >
-            {count === undefined ? "Versions" : count === 1 ? "1 version" : `${count} versions`}
+            {count === undefined ? "Versions" : plural(count, "version")}
             <Icon
               name="chevron"
               className={`h-3.5 w-3.5 transition-transform ${open ? "-rotate-90" : "rotate-90"}`}

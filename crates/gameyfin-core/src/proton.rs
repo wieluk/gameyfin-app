@@ -1,15 +1,11 @@
-//! Proton builds Gameyfin downloads and hands to umu by path. Managed here rather than left
-//! to umu, so a first launch shows a download instead of stalling silently for minutes.
+//! Proton builds, downloaded here rather than by umu, so a first launch shows progress.
 
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, CoreResult};
-
-/// Where a download unpacks before it is renamed into place; a dot name keeps it out of
-/// every listing, so a half-extracted build never looks installed.
-const UNPACKING: &str = ".unpacking";
+use crate::github;
 
 /// GitHub page size. Each project releases a few times a month, so this reaches months back.
 const FEED_PAGE: usize = 30;
@@ -44,12 +40,9 @@ impl ProtonFamily {
     }
 
     pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "umu-proton" => Some(ProtonFamily::UmuProton),
-            "ge-proton" => Some(ProtonFamily::GeProton),
-            "proton-cachyos" => Some(ProtonFamily::ProtonCachyos),
-            _ => None,
-        }
+        [Self::UmuProton, Self::GeProton, Self::ProtonCachyos]
+            .into_iter()
+            .find(|family| family.as_str() == value)
     }
 
     fn releases_api(self) -> &'static str {
@@ -66,8 +59,7 @@ impl ProtonFamily {
         }
     }
 
-    /// The family a build belongs to, from its tag or the directory it unpacks as. The
-    /// umu-proton feed still carries its `ULWGL-Proton` predecessors, which match none.
+    /// The family of a tag or folder. The feed still carries `ULWGL-Proton`, which match none.
     pub fn of_name(name: &str) -> Option<Self> {
         if name.starts_with("UMU-Proton-") {
             Some(ProtonFamily::UmuProton)
@@ -81,8 +73,7 @@ impl ProtonFamily {
         }
     }
 
-    /// Asset names a release may use, preferred first. GE-Proton added an architecture
-    /// suffix once it published aarch64 builds; its older releases are x86_64 without one.
+    /// Asset names to try, preferred first. GE-Proton added an architecture suffix later on.
     fn asset_candidates(self, tag: &str, v3: bool) -> Vec<String> {
         match self {
             ProtonFamily::UmuProton => vec![format!("{tag}.tar.gz")],
@@ -90,14 +81,11 @@ impl ProtonFamily {
                 vec![format!("{tag}-x86_64.tar.gz"), format!("{tag}.tar.gz")]
             }
             // Only the `slr` builds run in the Steam Runtime container umu starts.
-            ProtonFamily::ProtonCachyos if tag.ends_with("-slr") => {
-                let baseline = format!("proton-{tag}-x86_64.tar.xz");
-                if v3 {
-                    vec![format!("proton-{tag}-x86_64_v3.tar.xz"), baseline]
-                } else {
-                    vec![baseline]
-                }
-            }
+            ProtonFamily::ProtonCachyos if tag.ends_with("-slr") => ["x86_64_v3", "x86_64"]
+                .into_iter()
+                .filter(|arch| v3 || *arch == "x86_64")
+                .map(|arch| format!("proton-{tag}-{arch}.tar.xz"))
+                .collect(),
             ProtonFamily::ProtonCachyos => Vec::new(),
         }
     }
@@ -143,8 +131,7 @@ pub struct ProtonRelease {
     pub tag: String,
     pub asset: String,
     pub url: String,
-    /// The sibling `.sha512sum`. `None` when a release omits it, which is logged rather
-    /// than silently accepted.
+    /// The sibling `.sha512sum`. `None` when a release omits it, which is logged.
     pub sums_url: Option<String>,
     pub size_bytes: u64,
 }
@@ -187,8 +174,7 @@ pub fn installed(config_dir: &Path) -> Vec<InstalledProton> {
     builds
 }
 
-/// The build a game runs. A pin to a replaced build follows the newest of its family, and no
-/// pin means the newest UMU-Proton.
+/// The build a game runs. A replaced pin follows its family, no pin means UMU-Proton.
 pub fn pick(all: &[InstalledProton], wanted: Option<&str>) -> Option<InstalledProton> {
     let newest_of = |family| all.iter().find(|b| b.family == Some(family));
     wanted
@@ -206,14 +192,12 @@ fn sort_newest_first(builds: &mut [InstalledProton]) {
     builds.sort_by_key(|b| std::cmp::Reverse(version_key(&b.name)));
 }
 
-/// Whether a release tag is newer than a build on disk, whose folder name may carry a prefix
-/// or an architecture suffix the tag lacks.
+/// Whether a tag is newer than a build on disk, whose name may have a prefix or suffix.
 pub fn is_newer(tag: &str, build_name: &str) -> bool {
     !build_name.contains(tag) && version_key(tag) > version_key(build_name)
 }
 
-/// Digit groups of a build name, so `GE-Proton11-6` sorts above `GE-Proton10-34`. The
-/// architecture suffix is dropped first, or its `86` and `64` would count as versions.
+/// Digit groups of a build name, so 11-6 sorts above 10-34. The architecture is dropped first.
 fn version_key(name: &str) -> Vec<u64> {
     name.trim_end_matches("_v3")
         .trim_end_matches("-x86_64")
@@ -227,16 +211,7 @@ pub async fn releases(
     http: &reqwest::Client,
     family: ProtonFamily,
 ) -> CoreResult<Vec<ProtonRelease>> {
-    // GitHub answers 403 without a user agent, which reads as a permissions problem.
-    let feed: Vec<serde_json::Value> = http
-        .get(format!("{}?per_page={FEED_PAGE}", family.releases_api()))
-        .header(reqwest::header::USER_AGENT, "Gameyfin-App")
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
-
+    let feed = github::releases(http, family.releases_api(), FEED_PAGE).await?;
     let v3 = cpu_supports_v3();
     Ok(feed
         .iter()
@@ -256,51 +231,26 @@ pub async fn latest_release(
         .ok_or_else(|| CoreError::Other(format!("no {} release was found", family.label())))
 }
 
-/// One feed entry, if it is a release of this family with an x86_64 build. `v3` allows the
-/// build for newer CPUs where a family publishes one.
-fn release_from(
-    family: ProtonFamily,
-    entry: &serde_json::Value,
-    v3: bool,
-) -> Option<ProtonRelease> {
-    if entry.get("prerelease").and_then(serde_json::Value::as_bool) == Some(true) {
+/// A feed entry of this family with an x86_64 build. `v3` allows the one for newer CPUs.
+fn release_from(family: ProtonFamily, entry: &github::Release, v3: bool) -> Option<ProtonRelease> {
+    let tag = &entry.tag_name;
+    if entry.prerelease || ProtonFamily::of_name(tag) != Some(family) {
         return None;
     }
-    let tag = entry.get("tag_name")?.as_str()?;
-    if ProtonFamily::of_name(tag) != Some(family) {
-        return None;
-    }
-
-    let assets = entry.get("assets")?.as_array()?;
-    let named = |wanted: &str| {
-        assets
-            .iter()
-            .find(|a| a.get("name").and_then(serde_json::Value::as_str) == Some(wanted))
-    };
-
     // Matched on exact names, so an aarch64-only release is skipped rather than downloaded.
-    let (asset_name, asset) = family
+    let asset = family
         .asset_candidates(tag, v3)
-        .into_iter()
-        .find_map(|wanted| named(&wanted).map(|asset| (wanted, asset)))?;
-
-    let sums_name = format!("{}.sha512sum", archive_stem(&asset_name));
-    let url_of = |a: &serde_json::Value| {
-        a.get("browser_download_url")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string)
-    };
+        .iter()
+        .find_map(|wanted| entry.asset(wanted))?;
+    let sums = entry.asset(&format!("{}.sha512sum", archive_stem(&asset.name)));
 
     Some(ProtonRelease {
         family,
-        tag: tag.to_string(),
-        url: url_of(asset)?,
-        sums_url: named(&sums_name).and_then(url_of),
-        size_bytes: asset
-            .get("size")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0),
-        asset: asset_name,
+        tag: tag.clone(),
+        asset: asset.name.clone(),
+        url: asset.url.clone(),
+        sums_url: sums.map(|sums| sums.url.clone()),
+        size_bytes: asset.size,
     })
 }
 
@@ -315,73 +265,46 @@ pub async fn install<F>(
 where
     F: FnMut(crate::download::Progress) + Send,
 {
-    let root = proton_root(config_dir);
-    std::fs::create_dir_all(&root)?;
-
-    let archive = root.join(&release.asset);
-    downloader
-        .download(&release.url, &archive, |r| r, on_progress)
-        .await?;
-
-    match &release.sums_url {
+    // Read first, so a build that cannot be checked is never downloaded.
+    let checksum = match &release.sums_url {
         Some(url) => {
-            let sums = http
-                .get(url)
-                .header(reqwest::header::USER_AGENT, "Gameyfin-App")
-                .send()
-                .await?
-                .error_for_status()?
-                .text()
-                .await?;
+            let sums = github::text(http, url).await?;
             let expected = crate::wine::sha_for(&sums, &release.asset).ok_or_else(|| {
                 CoreError::Other(format!("the checksum file does not name {}", release.asset))
             })?;
-            let actual = crate::checksum::file_hex::<sha2::Sha512>(&archive).await?;
-            if !actual.eq_ignore_ascii_case(&expected) {
-                // A kept partial would be resumed onto by the next attempt.
-                let _ = std::fs::remove_file(&archive);
-                return Err(CoreError::Other(format!(
-                    "the downloaded {} did not match its checksum, so it was discarded",
-                    release.tag
-                )));
-            }
+            Some(github::Checksum::Sha512(expected))
         }
-        None => tracing::warn!(tag = %release.tag, "no checksum published; not verified"),
-    }
-
-    let staging = root.join(UNPACKING);
-    let _ = std::fs::remove_dir_all(&staging);
-    std::fs::create_dir_all(&staging)?;
-
-    let unpack_from = archive.clone();
-    let unpack_to = staging.clone();
-    let build = tokio::task::spawn_blocking(move || {
-        crate::extract::extract(&unpack_from, &unpack_to, |_| {})?;
-        find_build(&unpack_to)
-            .ok_or_else(|| CoreError::Other("the archive held no proton script".into()))
-    })
-    .await
-    .map_err(|e| CoreError::Other(format!("unpacking did not finish: {e}")))??;
-
-    let name = build
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| release.tag.clone());
-    let destination = root.join(&name);
-    let _ = std::fs::remove_dir_all(&destination);
-    std::fs::rename(&build, &destination)?;
-    let _ = std::fs::remove_dir_all(&staging);
-    let _ = std::fs::remove_file(&archive);
+        None => None,
+    };
+    let root = proton_root(config_dir);
+    let package = github::Package {
+        root: &root,
+        url: &release.url,
+        asset: &release.asset,
+        label: &release.tag,
+        checksum,
+    };
+    let unpack = |archive: &Path, into: &Path| {
+        crate::extract::extract(archive, into, |_| {})?;
+        find_build(into).ok_or_else(|| CoreError::Other("the archive held no proton script".into()))
+    };
+    // Named as it unpacks, which is the name a game pins.
+    let place = |build: &Path| root.join(build.file_name().unwrap_or(release.tag.as_ref()));
+    let path = package
+        .install(downloader, on_progress, unpack, place)
+        .await?;
 
     Ok(InstalledProton {
         family: Some(release.family),
-        name,
-        path: destination,
+        name: path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        path,
     })
 }
 
-/// Keeps one build per family, the newest: games pinned to an older one follow it there. One a
-/// game still runs on stays until a later call.
+/// Keeps the newest build per family. One a game still runs on stays for now.
 pub fn remove_replaced(config_dir: &Path, in_use: &[PathBuf]) {
     let mut kept = Vec::new();
     for build in installed(config_dir) {
@@ -400,14 +323,7 @@ pub fn remove_replaced(config_dir: &Path, in_use: &[PathBuf]) {
 
 /// The unpacked build: the directory holding the `proton` script, at the top or one down.
 fn find_build(root: &Path) -> Option<PathBuf> {
-    if root.join("proton").is_file() {
-        return Some(root.to_path_buf());
-    }
-    std::fs::read_dir(root)
-        .ok()?
-        .flatten()
-        .map(|entry| entry.path())
-        .find(|path| path.join("proton").is_file())
+    github::at_top_or_one_down(root, |dir| dir.join("proton").is_file())
 }
 
 /// Delete one managed build. Prefixes that used it switch to the default on next launch.
@@ -435,8 +351,8 @@ mod tests {
         dir
     }
 
-    fn entry(tag: &str, assets: &[&str]) -> serde_json::Value {
-        serde_json::json!({
+    fn entry(tag: &str, assets: &[&str]) -> github::Release {
+        let entry = serde_json::json!({
             "tag_name": tag,
             "prerelease": false,
             "assets": assets.iter().map(|name| serde_json::json!({
@@ -444,7 +360,8 @@ mod tests {
                 "browser_download_url": format!("https://example.test/{name}"),
                 "size": 1024,
             })).collect::<Vec<_>>(),
-        })
+        });
+        serde_json::from_value(entry).unwrap()
     }
 
     fn build(name: &str) -> InstalledProton {
@@ -653,7 +570,11 @@ mod tests {
     fn only_directories_holding_a_proton_script_count_as_installed() {
         let dir = scratch("installed");
         let root = proton_root(&dir);
-        for name in ["UMU-Proton-10.0-4", "GE-Proton11-6-x86_64", UNPACKING] {
+        for name in [
+            "UMU-Proton-10.0-4",
+            "GE-Proton11-6-x86_64",
+            crate::github::UNPACKING,
+        ] {
             std::fs::create_dir_all(root.join(name)).unwrap();
             std::fs::write(root.join(name).join("proton"), "#!/usr/bin/env python3").unwrap();
         }

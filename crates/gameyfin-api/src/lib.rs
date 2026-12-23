@@ -2,6 +2,7 @@
 
 pub mod auth;
 pub mod catalog;
+pub mod checksum;
 pub mod client;
 pub mod error;
 pub mod models;

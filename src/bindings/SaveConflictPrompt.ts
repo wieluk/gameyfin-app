@@ -3,7 +3,6 @@ import type { SaveVersion } from "./SaveVersion";
 import type { SyncMoment } from "./SyncMoment";
 
 /**
- * Both PCs moved since they last synced, put to the user where the sync ran into it. At launch
- * the dialog starts the game once answered.
+ * Both PCs moved since the last sync, so the user is asked. The dialog then starts the game.
  */
 export type SaveConflictPrompt = { gameId: number, title: string, moment: SyncMoment, localAt: string | null, remote: SaveVersion, };

@@ -22,13 +22,22 @@ export function formatPlaytime(minutes: number): string {
   return rest === 0 ? `${hours} h` : `${hours} h ${rest} min`;
 }
 
+type Transferred = { receivedBytes: number; totalBytes: number };
+
+/** How much of a transfer is done, from 0 to 100. Undefined while its total is unknown. */
+export function percentOf(progress?: Transferred | null): number | undefined {
+  return progress && progress.totalBytes > 0
+    ? (progress.receivedBytes / progress.totalBytes) * 100
+    : undefined;
+}
+
 /** A percentage when the total is known, else bytes written. */
-export function formatInstallProgress(progress?: { receivedBytes: number; totalBytes: number }): string {
+export function formatInstallProgress(progress?: Transferred): string {
   if (!progress) return "Working…";
-  if (progress.totalBytes > 0) {
-    return `${Math.round((progress.receivedBytes / progress.totalBytes) * 100)}%`;
-  }
-  return `${formatBytes(progress.receivedBytes)} written`;
+  const percent = percentOf(progress);
+  return percent === undefined
+    ? `${formatBytes(progress.receivedBytes)} written`
+    : `${Math.round(percent)}%`;
 }
 
 /** Remaining time for a transfer, or null when it cannot be estimated yet. */
@@ -54,6 +63,7 @@ export function formatRelative(iso?: string | null): string {
   return new Date(iso).toLocaleDateString();
 }
 
-function plural(count: number, unit: string): string {
+/** "1 game", "2 games". */
+export function plural(count: number, unit: string): string {
   return `${count} ${unit}${count === 1 ? "" : "s"}`;
 }

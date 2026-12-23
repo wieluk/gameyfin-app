@@ -1,5 +1,4 @@
-//! Ordering the setup programs in one download: the game, then its patches, then DLC. Names
-//! are all there is to go on, so a plan only counts as confident when every file is accounted for.
+//! Orders setups: game, patches, DLC. Confident only when every file is accounted for.
 
 use std::cmp::Ordering;
 use std::path::Path;
@@ -84,23 +83,19 @@ pub fn plan(setups: &[String], title: &str) -> SetupPlan {
     let parsed: Vec<Parsed> = setups.iter().map(|path| parse(path)).collect();
     let title_key: String = words(title).concat();
 
-    let mut roles: Vec<Option<SetupRole>> = vec![None; parsed.len()];
-    // Unclaimed by any rule, which is what keeps a plan from being confident.
-    let mut unexplained = vec![false; parsed.len()];
-
-    // The title is the strongest signal: `setup_wall_world_1.2` is the game, and
-    // `setup_wall_world_deep_threat_1.2` is something for it, whatever else it says.
-    for (i, p) in parsed.iter().enumerate() {
-        if let Some(rest) = after_title(&p.words, &title_key) {
-            roles[i] = Some(match (slug(rest).is_empty(), p.marker) {
-                (true, None) => SetupRole::Game,
-                (_, Some(marker)) => marker,
-                (false, None) => SetupRole::Dlc,
-            });
-        } else if let Some(marker) = p.marker {
-            roles[i] = Some(marker);
-        }
-    }
+    // The title is the strongest signal: what adds words to it is something for the game.
+    let mut roles: Vec<Option<SetupRole>> = parsed
+        .iter()
+        .map(|p| {
+            p.marker.or_else(|| {
+                let rest = after_title(&p.words, &title_key)?;
+                Some(match slug(rest).is_empty() {
+                    true => SetupRole::Game,
+                    false => SetupRole::Dlc,
+                })
+            })
+        })
+        .collect();
 
     // Without a title match, the game is the plain setup every other plain name extends.
     if !roles.contains(&Some(SetupRole::Game)) {
@@ -108,65 +103,53 @@ pub fn plan(setups: &[String], title: &str) -> SetupPlan {
             .filter(|&i| roles[i].is_none() && !parsed[i].autorun)
             .collect();
         let slugs: Vec<Vec<String>> = plain.iter().map(|&i| slug(&parsed[i].words)).collect();
-        if let Some(base) = base_of(&plain, &slugs, &parsed) {
-            let base_slug = slugs[plain.iter().position(|&i| i == base).unwrap_or(0)].clone();
-            for (&i, slug) in plain.iter().zip(&slugs) {
-                roles[i] = Some(if i == base {
-                    SetupRole::Game
-                } else if !base_slug.is_empty() && slug.starts_with(&base_slug) {
-                    SetupRole::Dlc
-                } else {
-                    unexplained[i] = true;
-                    SetupRole::Other
-                });
-            }
-        } else {
-            // Several equally likely games: all offered as such, none chosen.
-            for &i in &plain {
-                roles[i] = Some(SetupRole::Game);
-            }
+        let base = base_of(&plain, &slugs, &parsed);
+        for (k, &i) in plain.iter().enumerate() {
+            roles[i] = match base {
+                Some(base) if k != base => {
+                    let extends = !slugs[base].is_empty() && slugs[k].starts_with(&slugs[base]);
+                    extends.then_some(SetupRole::Dlc)
+                }
+                // Several equally likely games are all offered as such, none chosen.
+                _ => Some(SetupRole::Game),
+            };
         }
     }
+
+    // An autorun beside a real setup is a disc menu, not a second installer.
+    let explained = parsed
+        .iter()
+        .zip(&roles)
+        .all(|(p, role)| role.is_some() || p.autorun);
+    let games: Vec<&Parsed> = parsed
+        .iter()
+        .zip(&roles)
+        .filter_map(|(p, role)| (*role == Some(SetupRole::Game)).then_some(p))
+        .collect();
+    let installed = match games.as_slice() {
+        [game] => versions(&game.stem).into_iter().next(),
+        _ => None,
+    };
 
     let mut planned: Vec<(PlannedSetup, &Parsed)> = parsed
         .iter()
-        .zip(roles)
-        .enumerate()
-        .map(|(i, (p, role))| {
-            let role = role.unwrap_or_else(|| {
-                // An autorun beside a real setup is a disc menu, not a second installer.
-                unexplained[i] = !p.autorun;
-                SetupRole::Other
-            });
-            (
-                PlannedSetup {
-                    path: p.path.to_string(),
-                    role,
-                    superseded: false,
-                },
-                p,
-            )
+        .zip(&roles)
+        .map(|(p, role)| {
+            let role = role.unwrap_or(SetupRole::Other);
+            let superseded = role == SetupRole::Patch
+                && installed
+                    .as_ref()
+                    .zip(patch_version(p))
+                    .is_some_and(|(installed, to)| compare(&to, installed).is_le());
+            let path = p.path.to_string();
+            let setup = PlannedSetup {
+                path,
+                role,
+                superseded,
+            };
+            (setup, p)
         })
         .collect();
-
-    let games = planned
-        .iter()
-        .filter(|(s, _)| s.role == SetupRole::Game)
-        .count();
-    if games == 1 {
-        let base = planned
-            .iter()
-            .find(|(s, _)| s.role == SetupRole::Game)
-            .and_then(|(_, p)| versions(&p.stem).into_iter().next());
-        if let Some(base) = base {
-            for (setup, p) in planned.iter_mut() {
-                if setup.role == SetupRole::Patch {
-                    setup.superseded =
-                        patch_version(p).is_some_and(|to| compare(&to, &base).is_le());
-                }
-            }
-        }
-    }
 
     planned.sort_by(|(a, pa), (b, pb)| {
         a.role
@@ -183,17 +166,14 @@ pub fn plan(setups: &[String], title: &str) -> SetupPlan {
     });
 
     SetupPlan {
-        confident: games == 1 && !unexplained.contains(&true),
+        confident: games.len() == 1 && explained,
         setups: planned.into_iter().map(|(s, _)| s).collect(),
     }
 }
 
 fn parse(path: &str) -> Parsed<'_> {
     let as_path = Path::new(path);
-    let stem = as_path
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
+    let stem = as_path.file_stem().unwrap_or_default().to_string_lossy();
     let all = words(&stem);
     let folders: Vec<Vec<String>> = as_path
         .parent()
@@ -202,14 +182,20 @@ fn parse(path: &str) -> Parsed<'_> {
         .map(|c| words(&c.as_os_str().to_string_lossy()))
         .collect();
 
-    let has = |list: &[&str], words: &[String]| {
-        words.iter().any(|w| list.contains(&w.as_str()))
-            || (list == DLC_WORDS && words.windows(2).any(|w| w[0] == "add" && w[1] == "on"))
+    let anywhere = |list: &[&str]| {
+        std::iter::once(&all)
+            .chain(&folders)
+            .any(|words| words.iter().any(|w| list.contains(&w.as_str())))
+    };
+    let add_on = || {
+        std::iter::once(&all)
+            .chain(&folders)
+            .any(|words| words.windows(2).any(|w| w == ["add", "on"]))
     };
     // A patch marker wins: a DLC's own update is still an update.
-    let marker = if has(PATCH_WORDS, &all) || folders.iter().any(|f| has(PATCH_WORDS, f)) {
+    let marker = if anywhere(PATCH_WORDS) {
         Some(SetupRole::Patch)
-    } else if has(DLC_WORDS, &all) || folders.iter().any(|f| has(DLC_WORDS, f)) {
+    } else if anywhere(DLC_WORDS) || add_on() {
         Some(SetupRole::Dlc)
     } else {
         None
@@ -258,8 +244,7 @@ pub(crate) fn words(text: &str) -> Vec<String> {
     out
 }
 
-/// The words after a prefix spelling the title, compared without spaces so `tom_clancys`
-/// still matches "Tom Clancy's".
+/// The words after the title, compared without spaces: `tom_clancys` is "Tom Clancy's".
 fn after_title<'w>(words: &'w [String], title_key: &str) -> Option<&'w [String]> {
     if title_key.is_empty() {
         return None;
@@ -286,14 +271,14 @@ fn slug(words: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// The plain setup whose name all the others extend, or the shallowest nameless `setup.exe`.
+/// The setup whose name the others extend, or the shallowest `setup.exe`, as an index.
 fn base_of(plain: &[usize], slugs: &[Vec<String>], parsed: &[Parsed]) -> Option<usize> {
     let shortest = slugs.iter().map(Vec::len).min()?;
     let shortest_slugs: Vec<usize> = (0..plain.len())
         .filter(|&k| slugs[k].len() == shortest)
         .collect();
-    let chosen = match shortest_slugs.as_slice() {
-        [only] => *only,
+    match shortest_slugs.as_slice() {
+        [only] => Some(*only),
         several => {
             // Same name at different depths: the top-level one is the game.
             let depth = |k: usize| parsed[plain[k]].depth;
@@ -304,12 +289,11 @@ fn base_of(plain: &[usize], slugs: &[Vec<String>], parsed: &[Parsed]) -> Option<
                 .filter(|&k| depth(k) == top)
                 .collect();
             match at_top.as_slice() {
-                [only] if slugs[*only].is_empty() => *only,
-                _ => return None,
+                [only] if slugs[*only].is_empty() => Some(*only),
+                _ => None,
             }
         }
-    };
-    Some(plain[chosen])
+    }
 }
 
 /// Dotted version numbers in a name, in order. A bare number is a build or a bitness.
@@ -340,23 +324,18 @@ fn patch_target(stem: &str) -> Option<Vec<u64>> {
     versions(&stem[at..]).into_iter().next()
 }
 
-/// The version a patch brings the game to: named after `to` in its file, else the last version
-/// anywhere in its path, as in `Game.Update.v1.3.10/PATCH.exe`.
+/// The version a patch leads to: after `to` in its file name, else the last in its path.
 fn patch_version(parsed: &Parsed) -> Option<Vec<u64>> {
     patch_target(&parsed.stem).or_else(|| versions(&parsed.lower).pop())
 }
 
 fn compare(a: &[u64], b: &[u64]) -> Ordering {
     let len = a.len().max(b.len());
-    (0..len)
-        .map(|i| {
-            a.get(i)
-                .copied()
-                .unwrap_or(0)
-                .cmp(&b.get(i).copied().unwrap_or(0))
-        })
-        .find(|o| o.is_ne())
-        .unwrap_or(Ordering::Equal)
+    let padded = |version: &[u64]| -> Vec<u64> {
+        let zeros = std::iter::repeat(0);
+        version.iter().copied().chain(zeros).take(len).collect()
+    };
+    padded(a).cmp(&padded(b))
 }
 
 /// Sorts `dlc_2` before `dlc_10`.

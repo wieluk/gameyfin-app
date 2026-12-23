@@ -1,11 +1,10 @@
-/**
- * Run a backend call with the busy flag and error line every control needs. Without it a
- * dropped promise is a button that silently does nothing.
- */
+/** Runs a backend call with the busy flag and error line that every control needs. */
 
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { messageOf } from "@/lib/errors";
+
+export type Run = <T>(work: () => Promise<T>) => Promise<T | undefined>;
 
 export function useAction() {
   const [busy, setBusy] = useState(false);
@@ -18,7 +17,7 @@ export function useAction() {
     };
   }, []);
 
-  const run = useCallback(async <T,>(work: () => Promise<T>): Promise<T | undefined> => {
+  const run: Run = useCallback(async (work) => {
     setBusy(true);
     setError(null);
     try {

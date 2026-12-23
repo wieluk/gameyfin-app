@@ -1,15 +1,13 @@
-import { useQueryClient } from "@tanstack/react-query";
-
 import { UninstallDialog } from "@/components/UninstallDialog";
 import { installedFiles } from "@/lib/actions";
 import { backend } from "@/lib/backend";
-import { keys } from "@/lib/queries";
+import { keys, useInvalidate } from "@/lib/queries";
 import { usePreloaded } from "@/lib/usePreloaded";
 import type { LibraryEntry } from "@/types";
 
 /** Asks before uninstalling. `run` is the caller's own way of reporting a failure. */
 export function useUninstall(run: (work: () => Promise<unknown>) => Promise<unknown>) {
-  const client = useQueryClient();
+  const invalidate = useInvalidate();
   // The uninstaller is looked for first, so the dialog opens knowing what it will run.
   const prompt = usePreloaded((entry: LibraryEntry) => backend.findUninstaller(entry.game.id));
   const entry = prompt.opened?.target;
@@ -20,19 +18,15 @@ export function useUninstall(run: (work: () => Promise<unknown>) => Promise<unkn
       title={entry.game.title}
       detected={prompt.opened.data}
       installDir={installedFiles(entry.state).path}
-      onConfirm={(options) => {
+      onConfirm={({ runUninstaller, uninstaller, deletePrefix }) => {
         prompt.close();
         // The uninstaller (chosen in the dialog) runs first to clear registry entries and shortcuts.
         void run(async () => {
           try {
-            await backend.uninstall(entry.game.id, options.runUninstaller, options.uninstaller, options.deletePrefix);
+            await backend.uninstall(entry.game.id, runUninstaller, uninstaller, deletePrefix);
           } finally {
             // Also on failure: the game can be gone while its prefix could not be deleted.
-            await Promise.all(
-              [keys.entries, keys.prefixes, keys.diskUsage, keys.libraryRoots].map((queryKey) =>
-                client.invalidateQueries({ queryKey }),
-              ),
-            );
+            await invalidate(keys.entries, keys.prefixes, keys.diskUsage, keys.libraryRoots);
           }
         });
       }}

@@ -41,8 +41,7 @@ describe("pickInDirection", () => {
   });
 
   it("treats a vertical overlap as being in the same row", () => {
-    // A tall sidebar item beside a short button: comparing centres alone would make
-    // the short one unreachable in both directions.
+    // By centres alone the short button would be unreachable both ways.
     const tall = { left: 0, top: 0, right: 60, bottom: 200 };
     const short = { left: 80, top: 90, right: 180, bottom: 120 };
     expect(pickInDirection(tall, [tall, short], "right")).toBe(1);

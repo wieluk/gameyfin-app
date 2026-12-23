@@ -1,5 +1,4 @@
-//! Recognising installer toolkits by markers inside the executable, so the destination can be
-//! passed on the command line and the game lands where the app can find it.
+//! Recognises installer toolkits by markers, so the destination can be passed along.
 
 use std::io::Read;
 use std::path::Path;
@@ -11,8 +10,7 @@ pub enum InstallerKind {
     /// Inno Setup, GOG's installers, and most repacks.
     InnoSetup,
     Nsis,
-    /// InstallShield. Its destination switch varies by version, so it is recognised but
-    /// not driven.
+    /// InstallShield. Recognised but not driven, since its switch varies by version.
     InstallShield,
     Unknown,
 }
@@ -44,13 +42,11 @@ impl InstallerKind {
     /// Arguments that point this installer at `destination`. Empty when the toolkit is unknown.
     pub fn destination_args(self, destination: &str) -> Vec<String> {
         match self {
-            // `/DIR` sets the target; `/SP-` skips the "This will install…" prompt that
-            // otherwise appears before the destination page is even reached.
+            // `/DIR` sets the target; `/SP-` skips the "This will install…" prompt.
             InstallerKind::InnoSetup => {
                 vec!["/SP-".to_string(), format!("/DIR={destination}")]
             }
-            // NSIS requires `/D=` to be the final argument, unquoted, and without a
-            // trailing separator. Quoting it makes the path part of the directory name.
+            // NSIS wants `/D=` last, unquoted and without a trailing separator.
             InstallerKind::Nsis => vec![format!("/D={}", destination.trim_end_matches('\\'))],
             InstallerKind::InstallShield | InstallerKind::Unknown => Vec::new(),
         }
@@ -62,34 +58,22 @@ pub fn identify(path: &Path) -> CoreResult<InstallerKind> {
     if crate::launch::is_msi(path) {
         return Ok(InstallerKind::Unknown);
     }
-    // The markers sit in the stub near the start, but repacks can push them further in,
-    // so a few megabytes are scanned rather than a fixed header.
-    const SCAN_LIMIT: usize = 4 * 1024 * 1024;
+    // Repacks can push the markers past the header, so a few megabytes are scanned.
+    const SCAN_LIMIT: u64 = 4 * 1024 * 1024;
 
-    let mut file = std::fs::File::open(path)?;
-    let mut buffer = vec![0u8; SCAN_LIMIT];
-    let read = read_up_to(&mut file, &mut buffer)?;
-    Ok(identify_bytes(&buffer[..read]))
-}
-
-fn read_up_to(file: &mut std::fs::File, buffer: &mut [u8]) -> std::io::Result<usize> {
-    let mut filled = 0;
-    while filled < buffer.len() {
-        match file.read(&mut buffer[filled..])? {
-            0 => break,
-            n => filled += n,
-        }
-    }
-    Ok(filled)
+    let mut start = Vec::new();
+    std::fs::File::open(path)?
+        .take(SCAN_LIMIT)
+        .read_to_end(&mut start)?;
+    Ok(identify_bytes(&start))
 }
 
 fn identify_bytes(bytes: &[u8]) -> InstallerKind {
-    // Checked before NSIS: an Inno installer can mention NSIS in bundled data, but not
-    // the other way round.
+    // Before NSIS: an Inno installer can mention NSIS, but not the other way round.
     if contains(bytes, b"Inno Setup") || contains(bytes, b"JR.Inno.Setup") {
         return InstallerKind::InnoSetup;
     }
-    if contains(bytes, b"Nullsoft") || contains(bytes, b"NullsoftInst") {
+    if contains(bytes, b"Nullsoft") {
         return InstallerKind::Nsis;
     }
     if contains(bytes, b"InstallShield") {
@@ -99,9 +83,6 @@ fn identify_bytes(bytes: &[u8]) -> InstallerKind {
 }
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() || haystack.len() < needle.len() {
-        return false;
-    }
     haystack
         .windows(needle.len())
         .any(|window| window == needle)

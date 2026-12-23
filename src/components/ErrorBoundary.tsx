@@ -2,10 +2,7 @@ import React from "react";
 import { Button } from "@/components/ui";
 import { backend, isMockBackend } from "@/lib/backend";
 
-/**
- * Catches a render error so it does not leave a blank window: a packaged app has no console
- * and no obvious way to reload.
- */
+/** Catches render errors, as a packaged app has no console and no reload. */
 export class ErrorBoundary extends React.Component<
   { children: React.ReactNode },
   { error: Error | null }

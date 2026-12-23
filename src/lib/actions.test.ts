@@ -21,8 +21,7 @@ describe("isLocal", () => {
   });
 
   it("excludes transfers with nothing usable on disk yet", () => {
-    // These appear in Downloads, but offering them in an offline library would promise
-    // something the user cannot finish without the server.
+    // Listed in Downloads, but not finishable without the server.
     expect(
       isLocal(
         entry({ kind: "downloading", receivedBytes: 1, totalBytes: 9, bytesPerSecond: 1, resumable: true }),
@@ -81,8 +80,7 @@ describe("a game that fails to start", () => {
   const failedLaunch = fixture.failed({ stage: "launch" });
 
   it("stays in Installed, because it is", () => {
-    // Downloads would be neither true nor useful: the files are on disk, and
-    // re-downloading them was never the fix.
+    // The files are on disk, so re-downloading was never the fix.
     expect(isInstalled(entry(failedLaunch))).toBe(true);
     expect(isInDownloads(entry(failedLaunch))).toBe(false);
     expect(isLocal(entry(failedLaunch))).toBe(true);

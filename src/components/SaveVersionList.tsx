@@ -1,13 +1,14 @@
 import { useState } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 
 import { Alert } from "@/components/Alert";
 import { Button } from "@/components/ui";
 import { backend } from "@/lib/backend";
 import { messageOf } from "@/lib/errors";
-import { formatBytes, formatRelative } from "@/lib/format";
-import { keys } from "@/lib/queries";
-import { platformLabel } from "@/lib/saveState";
+import { formatBytes, formatRelative, plural } from "@/lib/format";
+import { keys, useInvalidate } from "@/lib/queries";
+import { offeredFrom } from "@/lib/saveState";
+import { useAction } from "@/lib/useAction";
 
 /** Every stored version of a game's saves, newest first, shared by the game dialog and Saves tab. */
 export function SaveVersionList({
@@ -25,32 +26,20 @@ export function SaveVersionList({
   /** After a delete or a keep, for a caller showing state the list does not own. */
   onChanged?: () => void;
 }) {
-  const queryClient = useQueryClient();
+  const invalidate = useInvalidate();
   const versions = useQuery({
     queryKey: keys.saveVersions(gameId),
     queryFn: () => backend.listSaveVersions(gameId),
   });
   // The versions a delete is waiting on a yes for: one row, or all of them.
   const [confirming, setConfirming] = useState<{ ids: string[]; all: boolean } | null>(null);
-  const [working, setWorking] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const { run, busy: working, error } = useAction();
 
   async function change(action: () => Promise<void>) {
-    setWorking(true);
-    setError(null);
-    try {
-      await action();
-    } catch (e) {
-      setError(messageOf(e));
-    } finally {
-      setWorking(false);
-      setConfirming(null);
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: keys.saveVersions(gameId) }),
-        queryClient.invalidateQueries({ queryKey: keys.saveOverviewAll }),
-      ]);
-      onChanged?.();
-    }
+    await run(action);
+    setConfirming(null);
+    await invalidate(keys.saveVersions(gameId), keys.saveOverviewAll);
+    onChanged?.();
   }
 
   if (versions.isLoading) {
@@ -77,9 +66,7 @@ export function SaveVersionList({
               {version.deviceName ? ` from ${version.deviceName}` : ""}
             </span>
             <span className="shrink-0 text-foreground/40">
-              {restorable
-                ? platformLabel(version.platform)
-                : `${platformLabel(version.platform) || version.platform}, does not restore here`}
+              {offeredFrom({ version, restorable })}
             </span>
             <span className="shrink-0 text-foreground/40">{formatBytes(version.sizeBytes)}</span>
 
@@ -151,42 +138,40 @@ export function SaveVersionList({
 
       {error && <Alert inline>{error}</Alert>}
 
-      {list.length > 0 && (
-        <div className="flex items-center justify-end gap-2 text-[0.6875rem]">
-          {deletingAll ? (
-            <>
-              <span className="text-danger">
-                Delete all {list.length === 1 ? "1 save" : `${list.length} saves`} for this game?
-                They cannot be recovered.
-              </span>
-              <Button
-                size="sm"
-                variant="danger"
-                disabled={disabled}
-                onClick={() =>
-                  void change(() => backend.deleteSaveVersions(gameId, confirming?.ids ?? []))
-                }
-              >
-                Delete all
-              </Button>
-              <Button size="sm" variant="ghost" onClick={() => setConfirming(null)}>
-                Cancel
-              </Button>
-            </>
-          ) : (
+      <div className="flex items-center justify-end gap-2 text-[0.6875rem]">
+        {deletingAll ? (
+          <>
+            <span className="text-danger">
+              Delete all {plural(list.length, "save")} for this game?
+              They cannot be recovered.
+            </span>
             <Button
               size="sm"
-              variant="destructive"
+              variant="danger"
               disabled={disabled}
               onClick={() =>
-                setConfirming({ ids: list.map(({ version }) => version.id), all: true })
+                void change(() => backend.deleteSaveVersions(gameId, confirming?.ids ?? []))
               }
             >
-              Delete all saves for this game
+              Delete all
             </Button>
-          )}
-        </div>
-      )}
+            <Button size="sm" variant="ghost" onClick={() => setConfirming(null)}>
+              Cancel
+            </Button>
+          </>
+        ) : (
+          <Button
+            size="sm"
+            variant="destructive"
+            disabled={disabled}
+            onClick={() =>
+              setConfirming({ ids: list.map(({ version }) => version.id), all: true })
+            }
+          >
+            Delete all saves for this game
+          </Button>
+        )}
+      </div>
     </div>
   );
 }

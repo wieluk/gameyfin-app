@@ -1,5 +1,4 @@
-//! Notifications: a desktop popup filtered per category, and an in-app list that keeps every one,
-//! so turning the popups off loses nothing.
+//! Notifications: popups filtered per category, and an in-app list that keeps all.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -8,6 +7,7 @@ use std::sync::Mutex;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 
+use crate::library_state::Stage;
 use crate::settings::Settings;
 use crate::state::AppState;
 
@@ -81,6 +81,28 @@ pub struct Note {
     pub route: Option<String>,
     /// Whose cover the desktop popup shows.
     pub game_id: Option<i64>,
+}
+
+impl Note {
+    pub fn new(category: Category, title: impl Into<String>, body: impl Into<String>) -> Self {
+        Self {
+            category,
+            title: title.into(),
+            body: body.into(),
+            route: None,
+            game_id: None,
+        }
+    }
+
+    pub fn route(mut self, route: impl Into<String>) -> Self {
+        self.route = Some(route.into());
+        self
+    }
+
+    pub fn game(mut self, game_id: i64) -> Self {
+        self.game_id = Some(game_id);
+        self
+    }
 }
 
 /// Enough to scroll back through without growing for as long as the app runs.
@@ -348,8 +370,8 @@ fn identity(flatpak_id: Option<&str>) -> (String, Option<String>) {
 }
 
 /// Launch failures and trouble with an installed game are dealt with under Installed.
-fn failure_route(stage: &str, installed: bool) -> &'static str {
-    if stage == "Launch" || (stage == "Install" && installed) {
+fn failure_route(stage: Stage, installed: bool) -> &'static str {
+    if stage == Stage::Launch || (stage == Stage::Install && installed) {
         "/installed"
     } else {
         "/downloads"
@@ -357,167 +379,87 @@ fn failure_route(stage: &str, installed: bool) -> &'static str {
 }
 
 pub async fn download_finished(app: &AppHandle, game_id: i64, title: &str) {
-    send(
-        app,
-        Note {
-            category: Category::Transfer,
-            title: "Download finished".into(),
-            body: format!("{title} is ready to install."),
-            route: Some("/downloads".into()),
-            game_id: Some(game_id),
-        },
-    )
-    .await;
+    let body = format!("{title} is ready to install.");
+    let note = Note::new(Category::Transfer, "Download finished", body);
+    send(app, note.route("/downloads").game(game_id)).await;
 }
 
 /// `route` is where the waiting setup is run from.
-pub async fn setup_needed(app: &AppHandle, game_id: i64, route: &'static str, body: &str) {
-    send(
-        app,
-        Note {
-            category: Category::Action,
-            title: "Setup needed".into(),
-            body: body.to_string(),
-            route: Some(route.into()),
-            game_id: Some(game_id),
-        },
-    )
-    .await;
+pub async fn setup_needed(app: &AppHandle, game_id: i64, route: &str, body: &str) {
+    let note = Note::new(Category::Action, "Setup needed", body);
+    send(app, note.route(route).game(game_id)).await;
 }
 
 pub async fn install_finished(app: &AppHandle, game_id: i64, title: &str) {
-    send(
-        app,
-        Note {
-            category: Category::Transfer,
-            title: "Ready to play".into(),
-            body: format!("{title} is installed."),
-            route: Some("/installed".into()),
-            game_id: Some(game_id),
-        },
-    )
-    .await;
+    let body = format!("{title} is installed.");
+    let note = Note::new(Category::Transfer, "Ready to play", body);
+    send(app, note.route("/installed").game(game_id)).await;
 }
 
 /// The stage goes in the title: a notification is often read as one line.
-pub async fn failed(app: &AppHandle, game_id: i64, stage: &str, title: &str, reason: &str) {
-    let installed = app
-        .state::<AppState>()
-        .library()
-        .record(game_id)
-        .is_installed();
-    send(
-        app,
-        Note {
-            category: Category::Failure,
-            title: format!("{stage} failed"),
-            body: format!("{title}: {reason}"),
-            route: Some(failure_route(stage, installed).into()),
-            game_id: Some(game_id),
-        },
-    )
-    .await;
+pub async fn failed(app: &AppHandle, game_id: i64, stage: Stage, title: &str, reason: &str) {
+    let record = app.state::<AppState>().library().record(game_id);
+    let note = Note::new(
+        Category::Failure,
+        format!("{} failed", stage.label()),
+        format!("{title}: {reason}"),
+    );
+    let route = failure_route(stage, record.is_installed());
+    send(app, note.route(route).game(game_id)).await;
 }
 
 pub async fn update_available(app: &AppHandle, version: &str) {
-    send(
-        app,
-        Note {
-            category: Category::Update,
-            title: "Update available".into(),
-            body: format!("Gameyfin {version} has been released."),
-            route: Some("/settings?tab=about".into()),
-            game_id: None,
-        },
-    )
-    .await;
+    let body = format!("Gameyfin {version} has been released.");
+    let note = Note::new(Category::Update, "Update available", body);
+    send(app, note.route("/settings?tab=about")).await;
 }
 
 /// Leads to the Proton builds, which head the Compatibility tab.
 pub async fn proton_update(app: &AppHandle, family: &str, tag: &str) {
-    send(
-        app,
-        Note {
-            category: Category::Proton,
-            title: format!("New {family}"),
-            body: format!("{tag} is ready to download."),
-            route: Some("/settings?tab=compatibility".into()),
-            game_id: None,
-        },
-    )
-    .await;
+    let note = Note::new(
+        Category::Proton,
+        format!("New {family}"),
+        format!("{tag} is ready to download."),
+    );
+    send(app, note.route("/settings?tab=compatibility")).await;
 }
 
 /// No route: signed out, the window shows the sign-in wherever it was.
 pub async fn signed_out(app: &AppHandle, server: &str) {
-    send(
-        app,
-        Note {
-            category: Category::SignedOut,
-            title: "Signed out".into(),
-            body: format!("Sign in to {server} again to keep downloads and save sync going."),
-            route: None,
-            game_id: None,
-        },
-    )
-    .await;
+    let body = format!("Sign in to {server} again to keep downloads and save sync going.");
+    send(app, Note::new(Category::SignedOut, "Signed out", body)).await;
 }
 
 pub async fn server_unreachable(app: &AppHandle, server: &str) {
-    send(
-        app,
-        Note {
-            category: Category::Connection,
-            title: "Server unreachable".into(),
-            body: format!("{server} is not answering. Installed games still play."),
-            route: None,
-            game_id: None,
-        },
-    )
-    .await;
+    let body = format!("{server} is not answering. Installed games still play.");
+    let note = Note::new(Category::Connection, "Server unreachable", body);
+    send(app, note).await;
 }
 
 pub async fn server_back(app: &AppHandle, server: &str) {
-    send(
-        app,
-        Note {
-            category: Category::Connection,
-            title: "Back online".into(),
-            body: format!("{server} is answering again."),
-            route: None,
-            game_id: None,
-        },
-    )
-    .await;
+    let body = format!("{server} is answering again.");
+    send(app, Note::new(Category::Connection, "Back online", body)).await;
 }
 
 pub async fn save_sync_failed(app: &AppHandle, game_id: i64, title: &str, reason: &str) {
-    send(
-        app,
-        Note {
-            category: Category::Saves,
-            title: "Save sync failed".into(),
-            body: format!("{title}: {reason}"),
-            route: Some("/saves".into()),
-            game_id: Some(game_id),
-        },
-    )
-    .await;
+    let body = format!("{title}: {reason}");
+    let note = Note::new(Category::Saves, "Save sync failed", body);
+    send(app, note.route("/saves").game(game_id)).await;
 }
 
 /// `route` is `None` when the question is a dialog over whatever page is open.
 pub async fn save_choice_needed(app: &AppHandle, game_id: i64, title: &str, route: Option<String>) {
-    send(
-        app,
-        Note {
-            category: Category::Saves,
-            title: "Choose a save".into(),
-            body: format!("{title}: pick which save to use."),
-            route,
-            game_id: Some(game_id),
-        },
-    )
-    .await;
+    let body = format!("{title}: pick which save to use.");
+    let note = Note::new(Category::Saves, "Choose a save", body).game(game_id);
+    send(app, Note { route, ..note }).await;
+}
+
+/// Stock servers have no versions, so new files show as the game's size changing.
+pub async fn game_files_changed(app: &AppHandle, game_id: i64, title: &str) {
+    let body = format!("{title} has new files. Download it again to update.");
+    let note = Note::new(Category::GameUpdate, "Game updated on the server", body);
+    let route = format!("/installed?game={game_id}");
+    send(app, note.route(route).game(game_id)).await;
 }
 
 /// One notification for a batch, since a scan can add many games at once.
@@ -526,17 +468,9 @@ pub async fn new_games(app: &AppHandle, games: &[(i64, String)]) {
     let Some((title, body)) = new_games_text(&titles) else {
         return;
     };
-    send(
-        app,
-        Note {
-            category: Category::NewGames,
-            title,
-            body,
-            route: Some("/".into()),
-            game_id: (games.len() == 1).then(|| games[0].0),
-        },
-    )
-    .await;
+    let note = Note::new(Category::NewGames, title, body).route("/");
+    let game_id = (games.len() == 1).then(|| games[0].0);
+    send(app, Note { game_id, ..note }).await;
 }
 
 fn new_games_text(titles: &[&str]) -> Option<(String, String)> {
@@ -552,21 +486,6 @@ fn new_games_text(titles: &[&str]) -> Option<(String, String)> {
             format!("{a}, {b} and {} more were added.", rest.len()),
         ),
     })
-}
-
-/// Stock servers have no versions, so new files show as the game's size changing.
-pub async fn game_files_changed(app: &AppHandle, game_id: i64, title: &str) {
-    send(
-        app,
-        Note {
-            category: Category::GameUpdate,
-            title: "Game updated on the server".into(),
-            body: format!("{title} has new files. Download it again to update."),
-            route: Some(format!("/installed?game={game_id}")),
-            game_id: Some(game_id),
-        },
-    )
-    .await;
 }
 
 #[cfg(test)]
@@ -717,9 +636,9 @@ mod tests {
 
     #[test]
     fn a_failure_leads_to_where_it_is_fixed() {
-        assert_eq!(failure_route("Launch", true), "/installed");
-        assert_eq!(failure_route("Install", true), "/installed");
-        assert_eq!(failure_route("Install", false), "/downloads");
-        assert_eq!(failure_route("Download", true), "/downloads");
+        assert_eq!(failure_route(Stage::Launch, true), "/installed");
+        assert_eq!(failure_route(Stage::Install, true), "/installed");
+        assert_eq!(failure_route(Stage::Install, false), "/downloads");
+        assert_eq!(failure_route(Stage::Download, true), "/downloads");
     }
 }

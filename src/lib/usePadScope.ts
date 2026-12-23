@@ -4,10 +4,7 @@ import { useEffect, type RefObject } from "react";
 
 import { enterScope, focusForPad, focusInto, padIsDriving } from "./gamepad";
 
-/**
- * Confine directions to the dialog and, while a pad is in use, move focus to its entry point,
- * then back to what opened it, so B on a game returns to its tile.
- */
+/** Keeps directions in the dialog and moves focus to it, then back to its opener. */
 export function usePadScope(ref: RefObject<HTMLElement | null>) {
   useEffect(() => {
     const root = ref.current;

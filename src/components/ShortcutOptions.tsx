@@ -4,13 +4,10 @@ import { useQuery } from "@tanstack/react-query";
 import { Alert } from "@/components/Alert";
 import { Button } from "@/components/ui";
 import { backend, type ShortcutLocation } from "@/lib/backend";
-import { messageOf } from "@/lib/errors";
 import { isWindows } from "@/lib/platform";
+import { useAction } from "@/lib/useAction";
 
-/**
- * Where an installed game can be launched from. Shortcuts run Gameyfin with `--launch <id>`,
- * not the `.exe`, so prefix, runtime and playtime tracking still apply.
- */
+/** Where a game can be started from. Shortcuts go through Gameyfin, so playtime still counts. */
 export function ShortcutOptions({
   gameId,
   inline = false,
@@ -19,7 +16,7 @@ export function ShortcutOptions({
   /** Label beside the toggles rather than above, to sit in a row of buttons. */
   inline?: boolean;
 }) {
-  const [error, setError] = useState<string | null>(null);
+  const { run, error } = useAction();
   const [note, setNote] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
 
@@ -28,33 +25,16 @@ export function ShortcutOptions({
     queryFn: () => backend.shortcutStatus(gameId),
   });
 
-  async function toggle(location: ShortcutLocation, enabled: boolean) {
-    setBusy(location);
-    setError(null);
+  async function toggle(place: ShortcutLocation | "steam", enabled: boolean) {
+    setBusy(place);
     setNote(null);
-    try {
-      await backend.setShortcut(gameId, location, enabled);
+    await run(async () => {
+      // Steam only reads its shortcuts at startup, which the answer says.
+      if (place === "steam") setNote(await backend.setSteamShortcut(gameId, enabled));
+      else await backend.setShortcut(gameId, place, enabled);
       await status.refetch();
-    } catch (e) {
-      setError(messageOf(e));
-    } finally {
-      setBusy(null);
-    }
-  }
-
-  async function toggleSteam(enabled: boolean) {
-    setBusy("steam");
-    setError(null);
-    setNote(null);
-    try {
-      // Steam only reads its shortcuts file at startup, so say to restart it.
-      setNote(await backend.setSteamShortcut(gameId, enabled));
-      await status.refetch();
-    } catch (e) {
-      setError(messageOf(e));
-    } finally {
-      setBusy(null);
-    }
+    });
+    setBusy(null);
   }
 
   const data = status.data;
@@ -87,8 +67,6 @@ export function ShortcutOptions({
             disabled={!data}
             onClick={() => void toggle("desktop", !data?.desktop)}
           />
-          {/* Only offered where Steam exists; a button that can only ever fail is worse
-              than no button. */}
           {data?.steamAvailable && (
             <Toggle
               size={size}
@@ -96,7 +74,7 @@ export function ShortcutOptions({
               on={data.steam}
               busy={busy === "steam"}
               disabled={false}
-              onClick={() => void toggleSteam(!data.steam)}
+              onClick={() => void toggle("steam", !data.steam)}
             />
           )}
         </div>

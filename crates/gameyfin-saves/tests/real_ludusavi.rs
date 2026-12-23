@@ -1,5 +1,4 @@
-//! Tests against the real Ludusavi binary, since canned JSON cannot prove the parsing matches
-//! its output. Skipped when the bundled binary is absent (`npm run fetch-sidecars`).
+//! Tests against the real Ludusavi binary. Skipped without it (`npm run fetch-sidecars`).
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -9,7 +8,7 @@ use tokio::sync::{Mutex, MutexGuard};
 use gameyfin_saves::ludusavi::GameQuery;
 use gameyfin_saves::runner::ProcessRunner;
 use gameyfin_saves::staging::retitle;
-use gameyfin_saves::{resolve, BackupFormat, GameIdentity, Ludusavi, TitleMatch};
+use gameyfin_saves::{resolve, GameIdentity, Ludusavi, TitleMatch};
 
 /// Steam AppID for Celeste, a stable, long-standing manifest entry.
 const CELESTE_APP_ID: u32 = 504230;
@@ -26,8 +25,7 @@ fn binary() -> Option<PathBuf> {
     path.exists().then_some(path)
 }
 
-/// One config directory shared by every test: `--config` relocates the manifest cache, so a
-/// per-test directory would download the whole manifest each time.
+/// One config folder for every test, or each would download the whole manifest.
 fn shared_config_dir() -> Option<&'static PathBuf> {
     static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
 
@@ -37,8 +35,7 @@ fn shared_config_dir() -> Option<&'static PathBuf> {
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/ludusavi-test-config");
         std::fs::create_dir_all(&dir).expect("create shared config dir");
 
-        // Fetch the manifest once, before any test races for it. `--force` is not used:
-        // an already-cached manifest should be left alone.
+        // Fetched once before any test races for it. A cached one is left alone.
         let status = std::process::Command::new(&binary)
             .args(["--config", &dir.to_string_lossy(), "manifest", "update"])
             .output();
@@ -60,8 +57,7 @@ fn shared_config_dir() -> Option<&'static PathBuf> {
     .as_ref()
 }
 
-/// Two Ludusavi processes on one config directory deadlock, so tests take turns. Two `cargo test`
-/// runs over this crate still collide. Async, since the guard is held across awaits.
+/// Two Ludusavi processes on one config folder deadlock. Async: the guard crosses awaits.
 fn ludusavi_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(()))
@@ -132,7 +128,6 @@ async fn resolve_treats_a_steam_id_match_as_certain() {
         // Deliberately messy, the way a Gameyfin title often is.
         title: "Celeste (2018) [GOG]".into(),
         steam_app_id: Some(CELESTE_APP_ID),
-        gog_id: None,
     };
 
     let matched = resolve(&lud, &identity).await.unwrap();
@@ -165,11 +160,7 @@ async fn backing_up_an_unrecognised_game_is_an_error_not_a_silent_no_op() {
 
     // Ludusavi exits 0 here; the driver must still surface it as a failure.
     let err = lud
-        .backup(
-            "Zzzz Not A Real Game Qqq 12345",
-            staging.path(),
-            gameyfin_saves::BackupFormat::Zip,
-        )
+        .backup("Zzzz Not A Real Game Qqq 12345", staging.path())
         .await
         .unwrap_err();
 
@@ -192,8 +183,7 @@ async fn listing_backups_of_an_empty_directory_is_empty_not_an_error() {
     assert!(out.games.is_empty());
 }
 
-/// On ostree `/home` links to `/var/home`, and Ludusavi only applies a redirect to a file's real
-/// path. Pinned against the binary, since the app works around this behaviour.
+/// On ostree `/home` is a link, and Ludusavi only redirects real paths. The app relies on it.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_redirect_only_applies_to_the_path_a_file_really_has() {
@@ -257,8 +247,7 @@ async fn a_redirect_only_applies_to_the_path_a_file_really_has() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
-/// A save made on a PC with hand-set folders, downloaded to one without them: Ludusavi panics
-/// on the missing entry, and the driver must call that an unknown game.
+/// A save made with hand-set folders panics Ludusavi elsewhere; it must read as unknown.
 #[tokio::test]
 async fn a_staged_backup_of_a_game_unknown_here_is_no_match() {
     let (Some(binary), Some(shared)) = (binary(), shared_config_dir()) else {
@@ -292,19 +281,14 @@ async fn a_staged_backup_of_a_game_unknown_here_is_no_match() {
         .write(&config)
         .await
         .unwrap();
-    lud.backup(title, staging.path(), gameyfin_saves::BackupFormat::Zip)
-        .await
-        .unwrap();
+    lud.backup(title, staging.path()).await.unwrap();
 
     // This PC: same staged backup, no hand-set folder.
     gameyfin_saves::ConfigBuilder::new(staging.path())
         .write(&config)
         .await
         .unwrap();
-    let err = lud
-        .backup(title, staging.path(), gameyfin_saves::BackupFormat::Zip)
-        .await
-        .unwrap_err();
+    let err = lud.backup(title, staging.path()).await.unwrap_err();
     assert!(
         matches!(err, gameyfin_saves::SaveError::NoMatch { .. }),
         "got {err:?}"
@@ -365,10 +349,7 @@ impl Pc {
         &self,
         title: &str,
     ) -> gameyfin_saves::api::ApiOutput<gameyfin_saves::api::ScanGame> {
-        self.lud
-            .backup(title, self.staging.path(), BackupFormat::Zip)
-            .await
-            .unwrap()
+        self.lud.backup(title, self.staging.path()).await.unwrap()
     }
 }
 

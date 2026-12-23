@@ -41,8 +41,7 @@ describe("useSetupGate", () => {
   });
 
   it("stays closed while the status query catches up with the session just created", () => {
-    // Finishing before the refetch lands: the cached status still says "not signed in",
-    // which without the dismissed state would put the wizard straight back on screen.
+    // Before the refetch lands, the cached status still says "not signed in".
     const view = render(<Screen needsSetup={true} />);
     press("engage");
     press("finish");

@@ -46,7 +46,7 @@ export function FixPickerDialog({
   /** The fix under the game's Steam AppID, when the Proton build has one. */
   steamFix: GameFix | null;
   /** Saves the choice, and throws when the backend refuses it. */
-  onChoose: (fix: GameFix) => Promise<void>;
+  onChoose: (fix: GameFix) => Promise<unknown>;
   onClose: () => void;
 }) {
   const [query, setQuery] = useState(gameTitle);

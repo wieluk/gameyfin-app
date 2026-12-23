@@ -1,5 +1,4 @@
-//! DTOs mirroring the server's Hilla types (`GameDto`/`LibraryDto`/`ImageDto`). Optional
-//! fields are omitted on the wire, not null (`@JsonInclude(NON_NULL)`).
+//! DTOs mirroring the server's Hilla types. Optional fields are omitted on the wire, not null.
 
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -24,8 +23,7 @@ fn default_image_type() -> String {
 }
 
 impl Image {
-    /// Where the server serves this image, relative to its root: `/images/<kind>/<id>`, or the
-    /// REST API's route, which takes an API key.
+    /// Where the server serves this image, relative to its root.
     pub fn path(&self) -> String {
         if let Some(url) = &self.url {
             return url.clone();
@@ -50,8 +48,7 @@ pub struct Library {
     pub game_ids: Vec<i64>,
 }
 
-/// A `DownloadProviderDto`. Providers are contributed by plugins (`directdownload`,
-/// `torrentdownload`); higher `priority` wins when several can serve a game.
+/// A `DownloadProviderDto`, contributed by a plugin. The highest `priority` wins.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DownloadProvider {
@@ -65,8 +62,7 @@ pub struct DownloadProvider {
     pub short_description: Option<String>,
 }
 
-/// A `GameMetadataUserDto`. `original_ids` holds the Steam AppID for exact save matching; a
-/// stock 2.4.0 server omits it, so matching falls back to the title.
+/// A `GameMetadataUserDto`. `original_ids` holds the Steam AppID, which stock 2.4.0 omits.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -136,20 +132,14 @@ pub struct Game {
 }
 
 impl Game {
-    /// The Steam AppID, when the Steam plugin recorded one. Stock servers hide it from users.
-    /// Keyed by plugin id (`org.gameyfin.plugins.metadata.steam`), so the last part is compared.
+    /// The Steam AppID, if recorded. Keyed by plugin id, so only its last part is compared.
     pub fn steam_app_id(&self) -> Option<u32> {
-        self.metadata
-            .original_ids
-            .as_ref()?
+        let name = |plugin: &str| plugin.rsplit('.').next().map(str::to_ascii_lowercase);
+        let ids = self.metadata.original_ids.as_ref()?;
+        let (_, id) = ids
             .iter()
-            .find(|(plugin, _)| {
-                plugin
-                    .rsplit('.')
-                    .next()
-                    .is_some_and(|name| name.eq_ignore_ascii_case("steam"))
-            })
-            .and_then(|(_, id)| id.parse().ok())
+            .find(|(plugin, _)| name(plugin).as_deref() == Some("steam"))?;
+        id.parse().ok()
     }
 
     /// REST path for downloading this game from a given provider.
@@ -212,8 +202,7 @@ where
     })
 }
 
-/// A list the server may send as null: 2.5.1 declares them nullable, and one null would
-/// otherwise fail the whole catalogue.
+/// A list the server may send as null (2.5.1), which would otherwise fail the whole catalogue.
 fn null_as_empty<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
 where
     D: Deserializer<'de>,
@@ -222,8 +211,7 @@ where
     Ok(Option::<Vec<T>>::deserialize(deserializer)?.unwrap_or_default())
 }
 
-/// A list whose items are plain strings or enum DTOs: Gameyfin sends genres and platforms
-/// as objects carrying a constant and a `displayName`, and the UI wants one shape.
+/// A list of plain strings or of enum objects with a `displayName`, read as one shape.
 fn string_list<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
 where
     D: Deserializer<'de>,

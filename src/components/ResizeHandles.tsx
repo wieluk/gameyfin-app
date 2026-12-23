@@ -1,10 +1,7 @@
 import { isMockBackend } from "@/lib/backend";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 
-/**
- * Resize grips for a window without OS decorations, forwarded to `startResizeDragging` so they
- * behave natively on X11 and Wayland.
- */
+/** Resize grips for a window without decorations, using `startResizeDragging`. */
 
 /** Matches Tauri's `ResizeDirection`. */
 type Direction =

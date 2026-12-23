@@ -1,5 +1,4 @@
-//! Serving game artwork to the webview over `gfimg://`. An `<img>` tag cannot authenticate
-//! to Gameyfin's `/images/**`, since the session cookies live in this process.
+//! Serves artwork over `gfimg://`, since an `<img>` tag cannot carry our session.
 
 use tauri::http::{Request, Response, StatusCode};
 use tauri::{AppHandle, Manager, UriSchemeContext, UriSchemeResponder, Wry};
@@ -26,12 +25,9 @@ pub fn handle(
     let app = context.app_handle().clone();
     tauri::async_runtime::spawn(async move {
         let path = request.uri().path().trim_start_matches('/').to_string();
-        let width = thumbnail_width(request.uri().query());
-        let profile = request
-            .uri()
-            .query()
-            .and_then(|query| query.split('&').find_map(|s| s.strip_prefix("profile=")))
-            .and_then(|id| id.parse::<usize>().ok());
+        let query = request.uri().query();
+        let width = thumbnail_width(query);
+        let profile: Option<usize> = param(query, "profile=");
         let response = fetch(&app, &path, width).await;
         if profile.is_some_and(|p| p != app.state::<AppState>().settings().active_profile) {
             responder.respond(error(StatusCode::NOT_FOUND, "account changed"));
@@ -41,18 +37,17 @@ pub fn handle(
     });
 }
 
-/// Widths a cover is scaled to for the library grid. The page asks for the smallest one at least
-/// as wide as the card on screen, so a thumbnail is never stretched into blur.
+/// Cover widths for the grid. The page picks the smallest at least as wide as the card.
 const THUMBNAIL_WIDTHS: [u32; 6] = [320, 480, 640, 960, 1280, 1920];
 
 /// The `w` a request asks for, if it is one of [`THUMBNAIL_WIDTHS`].
 fn thumbnail_width(query: Option<&str>) -> Option<u32> {
-    query?
-        .split('&')
-        .find_map(|pair| pair.strip_prefix("w="))?
-        .parse()
-        .ok()
-        .filter(|width| THUMBNAIL_WIDTHS.contains(width))
+    param(query, "w=").filter(|width| THUMBNAIL_WIDTHS.contains(width))
+}
+
+fn param<T: std::str::FromStr>(query: Option<&str>, name: &str) -> Option<T> {
+    let mut pairs = query?.split('&');
+    pairs.find_map(|pair| pair.strip_prefix(name))?.parse().ok()
 }
 
 async fn fetch(app: &AppHandle, path: &str, width: Option<u32>) -> Response<Vec<u8>> {
@@ -82,8 +77,7 @@ pub async fn artwork(
     let account = state.account.read().await;
     let client = state.client();
     let credentials = state.settings().credentials();
-    // Cached artwork is on this disk whether or not the server answers, and a library that
-    // renders offline should render with its covers.
+    // Cached artwork is served without asking the server, so it works offline.
     let cache = state
         .image_cache()
         .ok_or((StatusCode::SERVICE_UNAVAILABLE, "still starting"))?;
@@ -93,8 +87,7 @@ pub async fn artwork(
     }
 
     let client = client.ok_or((StatusCode::SERVICE_UNAVAILABLE, "not connected"))?;
-    // Checked after normalisation, so no escape through `..` or an encoded separator can
-    // turn this scheme into a way to reach any authenticated endpoint on the server.
+    // After normalisation, so `..` cannot turn this into access to any endpoint.
     let url = url::Url::parse(&client.url_for(&format!("/{path}")))
         .map_err(|_| (StatusCode::FORBIDDEN, "not an image path"))?;
     let base =
@@ -141,8 +134,7 @@ fn is_image_path(path: &str) -> bool {
         )
 }
 
-/// Artwork scaled down to `width`, cached beside the original. A decoded cover costs its full
-/// size in memory however small it is drawn, and a library holds hundreds.
+/// Artwork scaled to `width` and cached: a decoded cover costs its full size in memory.
 pub async fn thumbnail(
     state: &AppState,
     path: &str,
@@ -163,8 +155,7 @@ pub async fn thumbnail(
         return Err((StatusCode::SERVICE_UNAVAILABLE, "account changed"));
     }
     let original = bytes.clone();
-    // A few at a time: a first scroll asks for hundreds at once, and decoding them all side by
-    // side leaves the allocator holding the peak long after.
+    // A few at a time: a first scroll asks for hundreds, and the peak would stay allocated.
     static SCALING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
     let _turn = SCALING.acquire().await;
     if let Some(cached) = cache.get(&key).await {

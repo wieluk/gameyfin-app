@@ -1,5 +1,4 @@
-//! Watches the server while the app runs, so a lost sign-in, an outage, new games and changed
-//! game files are told even with the window in the tray. Uses only what a stock server serves.
+//! Watches the server for lost sign-ins, outages, new games and changed files.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -165,11 +164,9 @@ fn link_event(link: &mut Link, authenticated: bool, offline: bool) -> Option<Lin
     back.then_some(LinkEvent::Back)
 }
 
-/// Games new since the last check, after which `seen` holds the current library. The first
-/// check for an account only records it, or every game would be new.
+/// Games new since the last check. An account's first check only records them.
 fn added_games(seen: &mut Seen, account: &str, games: &[Listed]) -> Vec<(i64, String)> {
-    // An empty answer is more likely a hiccup than a wiped library, and taking it as one
-    // would make the whole library new on the next check.
+    // More likely a hiccup than a wiped library, and all would be new next time.
     if games.is_empty() {
         return Vec::new();
     }
@@ -198,8 +195,7 @@ struct SizeChanges {
     changed: Vec<(i64, String)>,
 }
 
-/// Installed games whose server size is no longer the size that was downloaded. `downloaded`
-/// gives that size for an installed game, zero when it was never recorded.
+/// Installed games whose server size changed. `downloaded` is zero when never recorded.
 fn changed_sizes(
     seen: &mut Seen,
     games: &[Listed],

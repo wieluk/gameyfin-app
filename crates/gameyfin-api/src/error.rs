@@ -2,8 +2,7 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum ApiError {
-    /// The server rejected the call as unauthenticated (HTTP 401/403), or answered
-    /// with the login page, which Gameyfin does instead of a 401 in some configurations.
+    /// Rejected as unauthenticated (401/403), or answered with the login page instead.
     #[error("not authenticated: {0}")]
     Unauthenticated(String),
 
@@ -25,8 +24,7 @@ pub enum ApiError {
     #[error("save sync is turned off on this server")]
     SaveSyncDisabled,
 
-    /// No save sync routes at all (HTTP 404). Unlike [`Self::SaveSyncDisabled`], an
-    /// administrator cannot fix this with a switch.
+    /// No save sync routes at all (404). Unlike [`Self::SaveSyncDisabled`], no switch fixes it.
     #[error("this server does not support save sync ({endpoint} returned HTTP {status})")]
     SaveSyncUnsupported { endpoint: String, status: u16 },
 
@@ -34,8 +32,7 @@ pub enum ApiError {
     #[error("save is too large, or the storage quota is full")]
     QuotaExceeded,
 
-    /// A reverse proxy in front of Gameyfin answered with its own sign-in page, so its session
-    /// has expired even if Gameyfin's has not.
+    /// A reverse proxy's own session has expired, even if Gameyfin's has not.
     #[error("{host} answered instead of Gameyfin: sign in again to get past the proxy")]
     ProxyAuthRequired { host: String },
 
@@ -61,8 +58,7 @@ impl ApiError {
         )
     }
 
-    /// True when nobody answered, so the user keeps their session and cached library. A proxy's
-    /// 502 or 503 counts: the application behind it is restarting.
+    /// True when nobody answered, so the session is kept. Counts a proxy's 502 or 503.
     pub fn is_unreachable(&self) -> bool {
         match self {
             ApiError::Transport(_) => true,

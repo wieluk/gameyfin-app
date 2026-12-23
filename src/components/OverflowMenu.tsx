@@ -1,8 +1,7 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 
 import { IconButton } from "@/components/ui";
-import { useDismissOnEscape } from "@/lib/useDismiss";
-import { usePadScope } from "@/lib/usePadScope";
+import { usePopover } from "@/lib/usePopover";
 
 export type MenuItem = {
   label: string;
@@ -39,20 +38,12 @@ function MenuPanel({
   items: MenuItem[];
   onClose: () => void;
 }) {
-  const panel = useRef<HTMLDivElement>(null);
-  usePadScope(panel);
-  useDismissOnEscape(onClose);
+  const panel = usePopover(onClose);
 
+  // Focused at once, so a controller or keyboard lands inside the menu it just opened.
   useEffect(() => {
-    // Focused at once, so a controller or keyboard lands inside the menu it just opened.
     panel.current?.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus();
-    function outside(event: MouseEvent) {
-      const holder = panel.current?.parentElement;
-      if (holder && !holder.contains(event.target as Node)) onClose();
-    }
-    document.addEventListener("mousedown", outside);
-    return () => document.removeEventListener("mousedown", outside);
-  }, [onClose]);
+  }, [panel]);
 
   const plain = items.filter((item) => !item.destructive);
   const destructive = items.filter((item) => item.destructive);

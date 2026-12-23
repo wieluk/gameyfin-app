@@ -1,5 +1,4 @@
-//! What the client knows about each game locally: durable records on disk, live activity in
-//! memory. A finished download is an archive, not an install.
+//! What this PC knows about each game: records on disk, live activity in memory.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -59,8 +58,7 @@ pub struct GameRecord {
     pub save_redirects: Vec<(String, String)>,
     /// A download stopped part way, by a pause, a failure or quitting, kept so it can resume.
     pub partial_download: Option<PartialDownload>,
-    /// The server's size for the game when it was downloaded, so a change can be noticed.
-    /// Zero is unknown.
+    /// The server's size when downloaded, to notice a change. Zero is unknown.
     pub source_bytes: u64,
 }
 
@@ -77,8 +75,7 @@ pub struct PartialDownload {
     pub resumable: bool,
 }
 
-/// Whether saves made on another system restore onto this game here. Kept under its old wire
-/// name so a choice made before carries over.
+/// Whether saves from another system restore here. Old wire name, so choices carry over.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SaveRestoreStrategy {
@@ -110,6 +107,19 @@ impl GameRecord {
 
     pub fn existing_staging(&self) -> Option<PathBuf> {
         self.extracted_dir.clone().filter(|d| d.exists())
+    }
+
+    /// The folders in Downloads its files are in, a stopped download included.
+    pub fn download_dirs(&self) -> impl Iterator<Item = PathBuf> + '_ {
+        let partial = self.partial_download.as_ref().map(|p| &p.destination);
+        [
+            self.extracted_dir.as_ref(),
+            self.archive_path.as_ref(),
+            partial,
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(|path| path.parent().map(Path::to_path_buf))
     }
 
     /// The game as this PC knows it, for one the server no longer lists.
@@ -147,26 +157,38 @@ impl GameRecord {
 
 /// Setup programs inside a directory, relative to it. Walks the tree, so call it rarely.
 pub fn scan_setups(dir: &Path) -> Vec<String> {
-    gameyfin_core::executable::find_installers(dir)
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|p| relative_to(p, dir))
-        .collect()
+    all_relative_to(gameyfin_core::executable::find_installers(dir), dir)
 }
 
 /// Setup and update programs in a download, relative to it.
 pub fn scan_download_setups(dir: &Path) -> Vec<String> {
-    gameyfin_core::executable::find_download_setups(dir)
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|p| relative_to(p, dir))
-        .collect()
+    all_relative_to(gameyfin_core::executable::find_download_setups(dir), dir)
+}
+
+fn all_relative_to(found: std::io::Result<Vec<PathBuf>>, dir: &Path) -> Vec<String> {
+    let found = found.unwrap_or_default();
+    found.iter().filter_map(|p| relative_to(p, dir)).collect()
 }
 
 pub fn relative_to(path: &Path, base: &Path) -> Option<String> {
     path.strip_prefix(base)
         .ok()
         .map(|r| r.to_string_lossy().into_owned())
+}
+
+/// Points a path inside a moved folder at the folder's new place.
+pub fn remap(path: &mut PathBuf, moves: &[(PathBuf, PathBuf)]) {
+    for (from, to) in moves {
+        if let Ok(tail) = path.strip_prefix(from) {
+            // Joining an empty tail would leave a trailing separator.
+            *path = if tail.as_os_str().is_empty() {
+                to.clone()
+            } else {
+                to.join(tail)
+            };
+            return;
+        }
+    }
 }
 
 /// Work happening right now. Not persisted.
@@ -386,6 +408,12 @@ struct Slot {
     activity: Activity,
 }
 
+impl Slot {
+    fn is_busy(&self) -> bool {
+        self.activity.is_busy()
+    }
+}
+
 #[derive(Default)]
 pub struct LibraryState {
     records: RwLock<HashMap<i64, GameRecord>>,
@@ -397,8 +425,7 @@ pub struct LibraryState {
 
 pub type SharedLibraryState = Arc<LibraryState>;
 
-/// A game's busy state. Dropping it clears the activity unless it has become a failure or
-/// someone else has claimed the game since.
+/// A game's busy state. Dropping it clears the activity unless it failed or was taken over.
 pub struct Claim {
     library: SharedLibraryState,
     game_id: i64,
@@ -410,22 +437,17 @@ pub struct Claim {
 impl Drop for Claim {
     fn drop(&mut self) {
         let mut activity = write(&self.library.activity);
-        if activity
-            .get(&self.game_id)
-            .is_some_and(|slot| slot.claim == self.id && slot.activity.is_busy())
-        {
-            match self.failure.take() {
-                Some(activity_before) => {
-                    let slot = Slot {
-                        claim: 0,
-                        activity: activity_before,
-                    };
-                    activity.insert(self.game_id, slot);
-                }
-                None => {
-                    activity.remove(&self.game_id);
-                }
-            }
+        let held = |slot: &Slot| slot.claim == self.id && slot.activity.is_busy();
+        if !activity.get(&self.game_id).is_some_and(held) {
+            return;
+        }
+        activity.remove(&self.game_id);
+        if let Some(failure) = self.failure.take() {
+            let slot = Slot {
+                claim: 0,
+                activity: failure,
+            };
+            activity.insert(self.game_id, slot);
         }
     }
 }
@@ -434,8 +456,7 @@ impl LibraryState {
     pub async fn load(&self, config_dir: PathBuf) {
         let mut records: HashMap<i64, GameRecord> =
             crate::persist::read_json_or_default(&config_dir.join(RECORDS_FILE)).await;
-        // Quitting mid-download leaves the record as it was when it started, before the server
-        // said whether it can resume, so ask the files instead.
+        // The record predates the server's answer about resuming, so ask the files.
         let mut moved = false;
         for partial in records
             .values_mut()
@@ -491,26 +512,17 @@ impl LibraryState {
 
     /// Every folder a record points into, to tell adopted folders from strays.
     pub fn tracked_dirs(&self) -> Vec<PathBuf> {
-        let parent = |p: &PathBuf| p.parent().map(Path::to_path_buf);
         read(&self.records)
             .values()
-            .flat_map(|r| {
-                [
-                    r.install_dir.clone(),
-                    r.extracted_dir.as_ref().and_then(parent),
-                    r.archive_path.as_ref().and_then(parent),
-                ]
-            })
-            .flatten()
+            .flat_map(|r| r.download_dirs().chain(r.install_dir.clone()))
             .collect()
     }
 
-    /// Installs a rescan attached that were never installed or adopted here, so nothing has
-    /// looked in them for what to launch yet. Busy games are left to what they are doing.
+    /// Installs a rescan attached that nothing has looked in yet. Busy games are skipped.
     pub fn unadopted_installs(&self) -> Vec<(i64, PathBuf)> {
         let busy: Vec<i64> = read(&self.activity)
             .iter()
-            .filter(|(_, slot)| slot.activity.is_busy())
+            .filter(|(_, slot)| slot.is_busy())
             .map(|(id, _)| *id)
             .collect();
         read(&self.records)
@@ -530,15 +542,13 @@ impl LibraryState {
     }
 
     pub fn any_busy(&self) -> bool {
-        read(&self.activity)
-            .values()
-            .any(|slot| slot.activity.is_busy())
+        read(&self.activity).values().any(Slot::is_busy)
     }
 
     pub fn is_busy(&self, game_id: i64) -> bool {
         read(&self.activity)
             .get(&game_id)
-            .is_some_and(|slot| slot.activity.is_busy())
+            .is_some_and(Slot::is_busy)
     }
 
     /// Games whose backup after playing is still waiting for the store.
@@ -567,22 +577,14 @@ impl LibraryState {
             .ok_or_else(|| std::io::Error::other("Library unavailable"))?;
         let mut records = read(&self.records).clone();
         let relocate = |r: &mut GameRecord| {
-            let remap = |path: &mut PathBuf| {
-                for (from, to) in paths {
-                    if let Ok(tail) = path.strip_prefix(from) {
-                        *path = to.join(tail);
-                        break;
-                    }
-                }
-            };
             let update = |s: &mut String| {
                 let mut path = PathBuf::from(&*s);
-                remap(&mut path);
+                remap(&mut path, paths);
                 *s = path.to_string_lossy().into_owned();
             };
             r.install_dir = Some(paths[0].1.clone());
             if let Some(path) = &mut r.elevation_program {
-                remap(path);
+                remap(path, paths);
             }
             for path in &mut r.saves.custom_paths {
                 update(path);
@@ -628,10 +630,7 @@ impl LibraryState {
     /// Marks a game busy. `None` when it already is.
     pub fn claim(self: &Arc<Self>, game_id: i64, activity: Activity) -> Option<Claim> {
         let mut slots = write(&self.activity);
-        if slots
-            .get(&game_id)
-            .is_some_and(|slot| slot.activity.is_busy())
-        {
+        if slots.get(&game_id).is_some_and(Slot::is_busy) {
             return None;
         }
         let id = self.claims.fetch_add(1, Ordering::Relaxed) + 1;
@@ -755,9 +754,7 @@ impl LibraryState {
     /// Re-attaches `(id) Title` folders found under a games folder. Returns how many.
     pub async fn rescan(&self, library_root: &Path) -> usize {
         let root = library_root.to_path_buf();
-        let found = tokio::task::spawn_blocking(move || scan_root(&root))
-            .await
-            .unwrap_or_default();
+        let found = crate::error::off_thread(move || scan_root(&root)).await;
         let count = found.len();
         if count == 0 {
             return 0;
@@ -789,8 +786,11 @@ impl LibraryState {
                         bytes,
                         staging,
                     } => {
-                        record.archive_path = archive;
-                        record.archive_bytes = bytes;
+                        // Another games folder may hold the archive this one lacks.
+                        if archive.is_some() || record.existing_archive().is_none() {
+                            record.archive_path = archive;
+                            record.archive_bytes = bytes;
+                        }
                         if let Some((dir, setups)) = staging {
                             record.extracted_dir = Some(dir);
                             record.staging_setups = setups;
