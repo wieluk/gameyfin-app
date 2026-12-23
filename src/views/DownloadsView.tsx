@@ -10,18 +10,21 @@ import { InstallDialog } from "@/components/InstallDialog";
 import { SpeedLimit } from "@/components/SpeedLimit";
 import { TransferProgress } from "@/components/TransferProgress";
 import { UntrackedFolders } from "@/components/UntrackedFolders";
-import { Button, Select, ViewHeader } from "@/components/ui";
-import { isInDownloads, needsChooser, primaryAction } from "@/lib/actions";
+import { Button, Select, TextInput, ViewHeader } from "@/components/ui";
+import { isInDownloads, isStopped, needsChooser, primaryAction } from "@/lib/actions";
 import { backend } from "@/lib/backend";
 import { formatBytes, formatEta, formatInstallProgress, formatSpeed } from "@/lib/format";
 import { outOfSpace } from "@/lib/diskUsage";
 import { messageOf } from "@/lib/errors";
 import type { LibraryEntry } from "@/types";
-import { Empty } from "@/components/Empty";
+import { Empty, NoMatch } from "@/components/Empty";
 import { keys, useEntries, useAppSettings } from "@/lib/queries";
 import { useRescanOnOpen } from "@/lib/rescan";
 import { usePreloaded } from "@/lib/usePreloaded";
 import { PANEL_BODY } from "@/lib/ui";
+
+/** How many games the "Remove stopped" dialog names before it counts the rest. */
+const NAMED = 6;
 
 /** Transfers in progress, and finished downloads awaiting the separate decision to install. */
 export function DownloadsView() {
@@ -35,6 +38,9 @@ export function DownloadsView() {
   const install = usePreloaded((entry: LibraryEntry) => backend.installOptions(entry.game.id));
   const [deleting, setDeleting] = useState<LibraryEntry | null>(null);
   const [cancelling, setCancelling] = useState<LibraryEntry | null>(null);
+  const [clearing, setClearing] = useState<LibraryEntry[] | null>(null);
+  const [removing, setRemoving] = useState(false);
+  const [query, setQuery] = useState("");
   const [error, setError] = useState<string | null>(null);
   const queryClient = useQueryClient();
 
@@ -61,6 +67,11 @@ export function DownloadsView() {
     (a.state.kind === "queued" ? a.state.position : 0) - (b.state.kind === "queued" ? b.state.position : 0));
   const installing = rows.filter(e => e.state.kind === "installing" || e.state.kind === "extracting").length;
   const paused = settings.data?.queuePaused;
+  // Without downloads there is no search field, so what was typed must not hide anything.
+  const needle = rows.length > 0 ? query.trim().toLowerCase() : "";
+  const shown = rows.filter(e => e.game.title.toLowerCase().includes(needle));
+  // A paused queue holds the waiting games too, so they count as stopped.
+  const stopped = shown.filter(e => isStopped(e) || (paused && e.state.kind === "queued"));
   const header = (
     <ViewHeader
       title="Downloads"
@@ -68,10 +79,20 @@ export function DownloadsView() {
       error={error}
       actions={
         <>
+          {rows.length > 0 && (
+            <TextInput
+              icon="search"
+              placeholder="Search"
+              aria-label="Search downloads"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              className="w-36 lg:w-44"
+            />
+          )}
           {paused && <Button variant="primary" onClick={() => void queue("resume")}>Resume all</Button>}
           <DownloadProvider onError={setError} />
           <SpeedLimit />
-          <FolderActions folder="downloads" onError={setError} />
+          <FolderActions folder="downloads" needle={needle} onError={setError} />
         </>
       }
     />
@@ -127,26 +148,60 @@ export function DownloadsView() {
     setCancelling(null);
     if (target) void run(() => backend.cancelDownload(target.game.id));
   }
+  async function removeStopped(targets: LibraryEntry[]) {
+    setClearing(null);
+    setRemoving(true);
+    const failures: string[] = [];
+    const attempt = async (entry: LibraryEntry, work: Promise<unknown>) => {
+      try {
+        await work;
+      } catch (e) {
+        failures.push(`${entry.game.title}: ${messageOf(e)}`);
+      }
+    };
+    await run(async () => {
+      for (const entry of targets.filter(e => e.state.kind === "queued")) {
+        await attempt(entry, backend.changeQueue("remove", entry.game.id));
+      }
+      // Read again: one that left the queue can hold files, and another may have been resumed.
+      const now = await entries.refetch({ throwOnError: true });
+      const ids = new Set(targets.map(e => e.game.id));
+      for (const entry of (now.data ?? []).filter(e => ids.has(e.game.id) && isStopped(e))) {
+        const remove = entry.state.kind === "paused" ? backend.cancelDownload : backend.deleteDownload;
+        await attempt(entry, remove(entry.game.id));
+      }
+      await entries.refetch();
+    });
+    if (failures.length > 0) setError(`Could not remove ${failures.join(" ")}`);
+    setRemoving(false);
+  }
   const stopInstall = (entry: LibraryEntry) => run(() => backend.stopGame(entry.game.id));
 
   return (
     <>
     {header}
     <div data-download-scroll className={PANEL_BODY}>
-      <div className="mb-4 flex flex-wrap items-center gap-3 text-xs text-foreground/70">
+      <div className="mb-4 flex flex-wrap items-center gap-x-3 gap-y-2 text-xs text-foreground/70">
         <h3 className="font-semibold text-foreground">{paused ? "Queue paused" : "Download queue"}</h3>
         <span>{rows.filter(e => e.state.kind === "downloading").length} active, {waiting.length} waiting{installing > 0 && `, ${installing} installing`}</span>
-        <label className="ml-auto flex items-center gap-2">Simultaneous
-          <Select aria-label="Simultaneous downloads" value={settings.data?.parallelDownloads ?? 1}
-            onChange={(e) => void queue("limit", undefined, Number(e.target.value))}>
-            {[1,2,3,4].map(n => <option key={n}>{n}</option>)}
-          </Select>
-        </label>
-        {!paused && <Button onClick={() => void queue("pause")}>Pause all</Button>}
-        {!paused && rows.some(e => e.state.kind === "paused") && <Button onClick={() => void queue("resume")}>Resume all</Button>}
+        <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
+          <label className="flex items-center gap-2">Simultaneous
+            <Select aria-label="Simultaneous downloads" value={settings.data?.parallelDownloads ?? 1}
+              onChange={(e) => void queue("limit", undefined, Number(e.target.value))}>
+              {[1,2,3,4].map(n => <option key={n}>{n}</option>)}
+            </Select>
+          </label>
+          {!paused && <Button onClick={() => void queue("pause")}>Pause all</Button>}
+          {!paused && rows.some(e => e.state.kind === "paused") && <Button onClick={() => void queue("resume")}>Resume all</Button>}
+          {stopped.length > 0 && (
+            <Button variant="destructive" disabled={removing} onClick={() => setClearing(stopped)}>
+              {removing ? "Removing…" : "Remove stopped"}
+            </Button>
+          )}
+        </div>
       </div>
       <div className="flex flex-col gap-3">
-        {rows.filter(e => e.state.kind !== "queued").map((entry) => (
+        {shown.filter(e => e.state.kind !== "queued").map((entry) => (
           <DownloadRow
             key={entry.game.id}
             entry={entry}
@@ -162,11 +217,18 @@ export function DownloadsView() {
             onRun={(work) => void run(work)}
           />
         ))}
-        {waiting.length > 0 && (
-          <WaitingQueue entries={waiting} onChange={(action, id, anchor) => queue(action, id, undefined, anchor)} />
+        {shown.some(e => e.state.kind === "queued") && (
+          <WaitingQueue
+            // Started afresh, so typing cannot strand a row that is being dragged.
+            key={needle ? "search" : "order"}
+            entries={waiting}
+            needle={needle}
+            onChange={(action, id, anchor) => queue(action, id, undefined, anchor)}
+          />
         )}
       </div>
-      <UntrackedFolders folder="downloads" />
+      {shown.length === 0 && <NoMatch>No download matches "{query.trim()}"</NoMatch>}
+      <UntrackedFolders folder="downloads" needle={needle} />
 
       {install.opened && (
         <InstallDialog
@@ -186,6 +248,16 @@ export function DownloadsView() {
         />
       )}
 
+      {clearing && (
+        <ConfirmDialog
+          title={`Remove ${clearing.length} stopped ${clearing.length === 1 ? "download" : "downloads"}?`}
+          body={<StoppedList entries={clearing} search={needle && query.trim()} />}
+          confirmLabel="Remove stopped"
+          onConfirm={() => void removeStopped(clearing)}
+          onCancel={() => setClearing(null)}
+        />
+      )}
+
       {deleting && (
         <ConfirmDialog
           title={`Delete the download for ${deleting.game.title}?`}
@@ -201,6 +273,33 @@ export function DownloadsView() {
         />
       )}
     </div>
+    </>
+  );
+}
+
+/** What "Remove stopped" is about to take away. */
+function StoppedList({ entries, search }: { entries: LibraryEntry[]; search: string }) {
+  const waiting = entries.filter((e) => e.state.kind === "queued").length;
+  const more = entries.length - NAMED;
+  return (
+    <>
+      <ul className="my-2 text-foreground/80">
+        {entries.slice(0, more > 1 ? NAMED : entries.length).map(({ game }) => (
+          <li key={game.id} className="truncate">{game.title}</li>
+        ))}
+        {more > 1 && <li>{more} more</li>}
+      </ul>
+      {search && <p>Only downloads matching "{search}" are included.</p>}
+      {waiting > 0 && (
+        <p>
+          {waiting === entries.length ? "They leave the queue" : `${waiting} of them ${waiting === 1 ? "leaves" : "leave"} the queue`}
+          , which is paused.
+        </p>
+      )}
+      <p>
+        What has arrived so far is deleted. Finished downloads and installed games stay, and you
+        can download these again later.
+      </p>
     </>
   );
 }

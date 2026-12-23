@@ -12,8 +12,11 @@ type Drag = { id: number; pointer: number; x: number; y: number; grab: number; s
 const EDGE = 44;
 const PULL = 12;
 
-export function WaitingQueue({ entries, onChange }: {
+export function WaitingQueue({ entries, needle = "", onChange }: {
+  /** The whole queue, also while searching, so the positions shown are the real ones. */
   entries: LibraryEntry[];
+  /** Lower case. Only titles containing it are shown, without the controls for neighbours. */
+  needle?: string;
   onChange: (action: Change, id: number, anchor?: number) => Promise<unknown>;
 }) {
   const list = useRef<HTMLDivElement>(null);
@@ -114,6 +117,7 @@ export function WaitingQueue({ entries, onChange }: {
   return (
     <div ref={list} className="relative flex flex-col gap-3" role="group" aria-label="Waiting downloads">
       {entries.map(({ game }, index) => {
+        if (!game.title.toLowerCase().includes(needle)) return null;
         const held = source === game.id;
         const places = moved(index);
         return (
@@ -122,7 +126,7 @@ export function WaitingQueue({ entries, onChange }: {
               : places ? { transform: `translateY(calc((100% + 0.75rem) * ${places}))` } : undefined}
             className={`relative flex items-center gap-2 rounded-xl border bg-content1 px-3 py-2 ${held
               ? "z-10 border-primary shadow-lg" : `border-default-200 ${source === null ? "" : "transition-transform duration-150"}`}`}>
-            {entries.length > 1 && (
+            {entries.length > 1 && !needle && (
               <span data-queue-grip title={`Drag to reorder ${game.title}`}
                 className="flex size-9 shrink-0 cursor-grab touch-none items-center justify-center rounded-lg text-foreground/60 hover:bg-default-100 hover:text-foreground active:cursor-grabbing"
                 onPointerDown={e => {
@@ -150,8 +154,14 @@ export function WaitingQueue({ entries, onChange }: {
             <span className="text-xs tabular-nums text-foreground/65">#{index + 1 + places}</span>
             <h3 title={game.title} className="min-w-0 flex-1 truncate text-sm font-medium">{game.title}</h3>
             <span className="mr-2 text-xs text-foreground/65">{formatBytes(game.metadata.fileSize)}</span>
-            <Button size="sm" disabled={!index} aria-label={`Move ${game.title} up`} onClick={() => void onChange("up", game.id)}>Up</Button>
-            <Button size="sm" disabled={index === entries.length - 1} aria-label={`Move ${game.title} down`} onClick={() => void onChange("down", game.id)}>Down</Button>
+            {needle ? (
+              <Button size="sm" disabled={!index} aria-label={`Move ${game.title} to the front`} onClick={() => void onChange("before", game.id, entries[0].game.id)}>Move to front</Button>
+            ) : (
+              <>
+                <Button size="sm" disabled={!index} aria-label={`Move ${game.title} up`} onClick={() => void onChange("up", game.id)}>Up</Button>
+                <Button size="sm" disabled={index === entries.length - 1} aria-label={`Move ${game.title} down`} onClick={() => void onChange("down", game.id)}>Down</Button>
+              </>
+            )}
             <Button size="sm" variant="destructive" onClick={() => void onChange("remove", game.id)}>Remove</Button>
           </article>
         );

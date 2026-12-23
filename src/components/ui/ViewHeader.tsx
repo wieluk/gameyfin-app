@@ -29,7 +29,8 @@ export function ViewHeader({
             </h2>
           )}
           {actions && (
-            <div className="flex flex-wrap items-center justify-end gap-2">{actions}</div>
+            // Shares the title's row and wraps within itself, which saves a row in a small window.
+            <div className="flex min-w-0 flex-1 flex-wrap items-center justify-end gap-2">{actions}</div>
           )}
           {children}
         </div>

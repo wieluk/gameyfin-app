@@ -41,6 +41,13 @@ handle to change its place, or use **Up**, **Down** and **Remove**. **Simultaneo
 to four active downloads. **Pause all** pauses transfers and holds the queue. **Resume all**
 also resumes individually paused downloads. The speed limit applies to each transfer.
 
+**Remove stopped** clears paused and failed downloads and deletes what had arrived of them.
+While the queue is paused it also takes the waiting games. It lists them first and leaves
+finished downloads alone.
+
+The search field narrows the page by title. While you search, **Remove stopped** covers
+only the matches, and a waiting game has **Move to front**.
+
 - Zip and tar downloads are unpacked while they arrive, so a game needs only its own size in
   free space. 7z, rar, disc images and other archives are unpacked as soon as the download
   finishes.
@@ -131,7 +138,7 @@ Crash handlers, redistributables and uninstallers are never offered. Edit that l
 
 The **Installed** page lists what is on this PC, with the install path, the running game and
 per-game options: launch options, Proton settings, the compatibility prefix, shortcuts and
-setup options. See
+setup options. The search field narrows the list by title. See
 [Playing games](playing.md).
 
 **Uninstall** looks for the game's own uninstaller and runs it, or lets you choose one.

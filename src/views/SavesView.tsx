@@ -243,7 +243,7 @@ export function SavesView() {
               aria-label="Search saves"
               value={query}
               onChange={(e) => { setFilter(null); setQuery(e.target.value); }}
-              className="w-44"
+              className="w-32 lg:w-44"
             />
             <ScopePicker value={scope} onChange={chooseScope} />
             <Button onClick={() => setScanning(true)}>Find saves on this PC</Button>

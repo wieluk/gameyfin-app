@@ -19,3 +19,8 @@ export function Empty({
     </div>
   );
 }
+
+/** In place of a list that a search has emptied. */
+export function NoMatch({ children }: { children: React.ReactNode }) {
+  return <p className="py-10 text-center text-sm text-foreground/65">{children}</p>;
+}

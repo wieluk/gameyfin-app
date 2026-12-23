@@ -9,9 +9,12 @@ import { messageOf } from "@/lib/errors";
 /** Rescan, Open folder and any unlinked folders, shared by the Downloads and Installed headers. */
 export function FolderActions({
   folder,
+  needle,
   onError,
 }: {
   folder: LibraryFolder;
+  /** The view's search in lower case, which narrows the unlinked folders too. */
+  needle: string;
   /** Where to show a failure. Both actions can fail on an unreadable or missing folder. */
   onError: (message: string | null) => void;
 }) {
@@ -56,7 +59,7 @@ export function FolderActions({
       >
         Open folder
       </Button>
-      <UntrackedJump folder={folder} />
+      <UntrackedJump folder={folder} needle={needle} />
     </>
   );
 }

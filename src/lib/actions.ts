@@ -138,6 +138,11 @@ export function isLocal(entry: LibraryEntry): boolean {
   return ["installed", "running", "downloaded", "extracted"].includes(entry.state.kind);
 }
 
+/** A download that is neither running nor finished. One that failed to install is finished. */
+export function isStopped({ state }: LibraryEntry): boolean {
+  return state.kind === "paused" || (state.kind === "failed" && state.stage === "download");
+}
+
 /** In the Downloads list: anything not yet a finished install. */
 export function isInDownloads(entry: LibraryEntry): boolean {
   // A launch failure is the exception: getting there means the install finished.

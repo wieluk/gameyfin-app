@@ -12,14 +12,14 @@ import { ShortcutOptions } from "@/components/ShortcutOptions";
 import { TransferProgress } from "@/components/TransferProgress";
 import { useUninstall } from "@/components/useUninstall";
 import { AssignDialog, UntrackedFolders } from "@/components/UntrackedFolders";
-import { Button, IconButton, Switch, ViewHeader } from "@/components/ui";
+import { Button, IconButton, Switch, TextInput, ViewHeader } from "@/components/ui";
 import { installedFiles, isInstalled } from "@/lib/actions";
 import { backend } from "@/lib/backend";
 import { formatInstallProgress, formatPlaytime } from "@/lib/format";
 import { messageOf } from "@/lib/errors";
 import { arranged, defaultSelection, remaining, runOrder, toggled } from "@/lib/setups";
 import type { LibraryEntry } from "@/types";
-import { Empty } from "@/components/Empty";
+import { Empty, NoMatch } from "@/components/Empty";
 import { keys, useEntries } from "@/lib/queries";
 import { useRescanOnOpen } from "@/lib/rescan";
 import { PANEL_BODY } from "@/lib/ui";
@@ -31,17 +31,9 @@ export function InstalledView() {
   // Set by a game's settings button in Library, so that game's row opens unfolded.
   const [params] = useSearchParams();
   const focused = Number(params.get("game")) || null;
+  const [query, setQuery] = useState("");
 
   useRescanOnOpen();
-
-  const header = (
-    <ViewHeader
-      title="Installed"
-      help="installed"
-      error={error ?? (entries.error ? messageOf(entries.error) : null)}
-      actions={<FolderActions folder="installations" onError={setError} />}
-    />
-  );
 
   const installed = useMemo(
     () =>
@@ -49,6 +41,32 @@ export function InstalledView() {
         .filter(isInstalled)
         .sort((a, b) => a.game.title.localeCompare(b.game.title)),
     [entries.data],
+  );
+  // Without games there is no search field, so what was typed must not hide anything.
+  const needle = installed.length > 0 ? query.trim().toLowerCase() : "";
+  const matches = (entry: LibraryEntry) => entry.game.title.toLowerCase().includes(needle);
+
+  const header = (
+    <ViewHeader
+      title="Installed"
+      help="installed"
+      error={error ?? (entries.error ? messageOf(entries.error) : null)}
+      actions={
+        <>
+          {installed.length > 0 && (
+            <TextInput
+              icon="search"
+              placeholder="Search"
+              aria-label="Search installed games"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              className="w-44"
+            />
+          )}
+          <FolderActions folder="installations" needle={needle} onError={setError} />
+        </>
+      }
+    />
   );
 
   if (entries.isLoading) {
@@ -79,18 +97,33 @@ export function InstalledView() {
     {header}
     <div className={PANEL_BODY}>
       <div className="flex flex-col gap-2">
+        {/* Hidden, not removed, so a row keeps its open options and any error while searching. */}
         {installed.map((entry) => (
-          <InstalledRow key={entry.game.id} entry={entry} focused={entry.game.id === focused} />
+          <InstalledRow
+            key={entry.game.id}
+            entry={entry}
+            focused={entry.game.id === focused}
+            hidden={!matches(entry)}
+          />
         ))}
       </div>
-      <UntrackedFolders folder="installations" />
+      {!installed.some(matches) && <NoMatch>No installed game matches "{query.trim()}"</NoMatch>}
+      <UntrackedFolders folder="installations" needle={needle} />
     </div>
     </>
   );
 }
 
 // Memoized so a progress update to one game redraws only its row.
-const InstalledRow = memo(function InstalledRow({ entry, focused }: { entry: LibraryEntry; focused: boolean }) {
+const InstalledRow = memo(function InstalledRow({
+  entry,
+  focused,
+  hidden,
+}: {
+  entry: LibraryEntry;
+  focused: boolean;
+  hidden: boolean;
+}) {
   const [linking, setLinking] = useState(false);
   const [expanded, setExpanded] = useState(focused);
   const row = useRef<HTMLElement>(null);
@@ -147,7 +180,7 @@ const InstalledRow = memo(function InstalledRow({ entry, focused }: { entry: Lib
     entry.state.kind === "failed" && entry.state.stage === "launch" ? entry.state.message : null;
 
   return (
-    <article ref={row} className="rounded-xl border border-default-200 bg-content1">
+    <article ref={row} hidden={hidden} className="rounded-xl border border-default-200 bg-content1">
       <div className="flex items-center gap-3 p-3">
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2">
