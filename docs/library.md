@@ -36,28 +36,33 @@ server lists are read-only and favorites stay on this PC.
 Press **Download** on a game. With more than one games folder, you choose where it goes and
 see the free space on each.
 
-The queue remembers waiting games and their destinations after you quit. Drag a game by its
-handle to change its place, or use **Up**, **Down** and **Remove**. **Simultaneous** allows one
-to four active downloads. **Pause all** pauses transfers and holds the queue. **Resume all**
-also resumes individually paused downloads. The speed limit applies to each transfer.
+The queue remembers waiting games and their destinations after you quit. Drag a waiting
+game by its handle or use **Move** to send it up, down, to the front or to the end. Use
+**Remove** to take it out of the queue. The estimate for active and waiting downloads
+uses the current speed and assumes waiting games still need their whole download.
 
-**Remove stopped** clears paused and failed downloads and deletes what had arrived of them.
-While the queue is paused it also takes the waiting games. It lists them first and leaves
-finished downloads alone.
+Open **Transfer settings** to choose a provider when several are available, set a speed
+limit per download or allow one to four simultaneous downloads. **Pause all** holds the
+whole queue. **Resume all** also resumes individually paused downloads. When some games
+are still downloading, look under **⋯** for **Resume all**.
 
-The search field narrows the page by title. While you search, **Remove stopped** covers
-only the matches, and a waiting game has **Move to front**.
+Search by title or choose a status to narrow the list. When searching, use **Move to
+front** for a waiting game. Select a game's title or arrow for folder and cleanup actions.
+
+In **⋯**, **Remove stopped** lists the visible paused and failed downloads before deleting
+what arrived of them. While the queue is paused it also takes the visible waiting games.
+Finished downloads stay.
 
 - Zip and tar downloads are unpacked while they arrive, so a game needs only its own size in
   free space. 7z, rar, disc images and other archives are unpacked as soon as the download
   finishes.
 - **Pause** keeps what has arrived and **Resume** carries on from there, also after quitting
-  the app. A failed download resumes the same way with **Retry download**. Gameyfin 2.6.1 or
+  the app. A failed download resumes the same way with **Retry**. Gameyfin 2.6.1 or
   newer resumes a single file. A game kept as a folder resumes only on
   `ghcr.io/wieluk/gameyfin:gameyfin-app`, with **Calculate folder download size** on and
   compression off in the Direct Download plugin. Otherwise the download starts over.
 - A setup program is saved as it is and waits for **Install**.
-- **Speed limit**: set one on the Downloads page. It is off by default.
+- The speed limit is off by default.
 - **Cancel** stops a download and deletes what has arrived; **Delete download** removes a
   finished one.
 - Progress shows on the taskbar or dock icon, and a notification tells you when a game is
@@ -136,10 +141,13 @@ Crash handlers, redistributables and uninstallers are never offered. Edit that l
 
 ## Installed games
 
-The **Installed** page lists what is on this PC, with the install path, the running game and
-per-game options: launch options, Proton settings, the compatibility prefix, shortcuts and
-setup options. The search field narrows the list by title. See
-[Playing games](playing.md).
+Search **Installed** by title or filter for games that are running, need setup or are
+local only. Sort by title, last played, playtime or size. Choosing **Size** measures game
+files on disk. **Set up** takes you to the launch file or setup program a game needs.
+
+Select a game's title or arrow to see its installation folder, move the game or manage
+leftover downloads. **Advanced launch settings** holds launch arguments and compatibility
+options. Open **Shortcuts** to add the game to other launchers. See [Playing games](playing.md).
 
 **Uninstall** looks for the game's own uninstaller and runs it, or lets you choose one.
 If it fails or leaves the game program in place, Gameyfin stops. Choose **Delete files only**
@@ -194,5 +202,5 @@ reach under one address at home and another outside.
 
 Folders Gameyfin does not manage, such as a game copied in by hand, are listed
 at the bottom of **Installed** and **Downloads** under **Not linked to a game**.
-When there are any, a button next to **Open folder** says how many and jumps to the list.
+When there are any, a button at the top says how many and jumps to the list.
 **Assign to a game** renames the folder after a game and adopts it. **Delete** removes it.

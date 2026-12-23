@@ -71,8 +71,8 @@ export function SaveVersionList({
     <div className="flex flex-col gap-2">
       <ul className="flex flex-col gap-1">
         {list.map(({ version, restorable }) => (
-          <li key={version.id} className="flex items-center gap-2 text-[0.6875rem]">
-            <span className="min-w-0 flex-1 truncate text-foreground/70">
+          <li key={version.id} className="flex flex-wrap items-center gap-2 text-xs">
+            <span className="min-w-28 flex-1 wrap-anywhere text-foreground/70">
               {formatRelative(version.createdAt)}
               {version.deviceName ? ` from ${version.deviceName}` : ""}
             </span>
@@ -137,6 +137,7 @@ export function SaveVersionList({
                   size="sm"
                   variant="destructive"
                   disabled={disabled}
+                  className="ml-3"
                   aria-label="Delete this version"
                   onClick={() => setConfirming({ ids: [version.id], all: false })}
                 >

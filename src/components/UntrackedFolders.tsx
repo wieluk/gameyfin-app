@@ -41,10 +41,11 @@ export function UntrackedJump({ folder, needle }: { folder: LibraryFolder; needl
     <Button
       icon="folder"
       className="border-warning/40 text-warning-600"
-      title="Folders here that no game claims. Show them."
+      aria-label={`${count} ${count === 1 ? "folder" : "folders"} not linked`}
+      title="Show unlinked folders"
       onClick={jump}
     >
-      {count} {count === 1 ? "folder" : "folders"} not linked
+      {count} <span className="unlinked-label">{count === 1 ? "folder" : "folders"} not linked</span>
     </Button>
   );
 }

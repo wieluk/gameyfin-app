@@ -2,9 +2,10 @@ import { fireEvent, render, screen } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { LibraryEntry } from "@/types";
 
 import { InstalledView } from "./InstalledView";
-import { installed, testEntry, testGame } from "@/lib/testing";
+import { installed, running, testEntry, testGame } from "@/lib/testing";
 
 vi.mock("@/lib/useTauriEvent", () => ({ useTauriEvent: () => undefined }));
 vi.mock("@/lib/rescan", () => ({ useRescanOnOpen: () => undefined }));
@@ -12,13 +13,20 @@ vi.mock("@/lib/rescan", () => ({ useRescanOnOpen: () => undefined }));
 const launch = vi.fn(async (_id: number) => {});
 vi.mock("@/lib/backend", () => ({
   backend: {
-    listEntries: async () => ["Celeste", "Hades"].map((title, i) =>
-      testEntry(installed({ executable: "/games/run" }), { game: testGame({ id: i + 1, title }) })),
+    listEntries: async () => [...["Celeste", "Hades"].map((title, i) =>
+      testEntry(installed({ executable: "/games/run", path: "/games/" + (i + 1) }), { game: testGame({ id: i + 1, title }) })), ...extra],
+    listLibraryRoots: async () => [{ path: "/games" }],
+    diskUsage: async () => [
+      { category: "Games", gameId: 2, path: "/games/2", bytes: 2048 },
+      { category: "Games", gameId: 3, path: "/games/3", bytes: 4096 },
+    ],
+    listExecutables: async () => ["game.exe"],
     listUntrackedFolders: async () => [],
     launch: (id: number) => launch(id),
   },
 }));
 
+let extra: LibraryEntry[] = [];
 const row = (title: string) => screen.getByText(title).closest("article")!;
 const search = (value: string) =>
   fireEvent.change(screen.getByLabelText("Search installed games"), { target: { value } });
@@ -31,6 +39,15 @@ describe("InstalledView", () => {
       </QueryClientProvider>,
     );
     await screen.findByText("Hades");
+  });
+
+  it("sorts by measured game size and keeps the selected game open", async () => {
+    fireEvent.click(screen.getByText("Hades"));
+    fireEvent.change(screen.getByLabelText("Sort installed games"), { target: { value: "size" } });
+    await screen.findByText(/2.0 KB/);
+    expect(screen.getAllByRole("article")[0]).toBe(row("Hades"));
+    expect(screen.getByLabelText("Launch executable")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Advanced launch settings" }).getAttribute("aria-expanded")).toBe("false");
   });
 
   it("shows only the titles that match", () => {
@@ -49,5 +66,31 @@ describe("InstalledView", () => {
     search("hades");
     search("");
     expect(screen.getByText("It did not start.")).toBeTruthy();
+  });
+});
+
+describe("InstalledView states", () => {
+  const show = async (entry: LibraryEntry) => {
+    extra = [entry];
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <MemoryRouter><InstalledView /></MemoryRouter>
+      </QueryClientProvider>,
+    );
+    await screen.findByText("Portal");
+  };
+  const game = testGame({ id: 3, title: "Portal" });
+
+  it("measures a running game, which does not say where it is installed", async () => {
+    await show(testEntry(running(), { game }));
+    fireEvent.change(screen.getByLabelText("Sort installed games"), { target: { value: "size" } });
+    await screen.findByText(/4.0 KB/);
+    expect(screen.getAllByRole("article")[0]).toBe(row("Portal"));
+  });
+
+  it("does not ask to set up a game that is still being installed", async () => {
+    await show(testEntry(installed({ busy: { kind: "installing" } }), { game }));
+    expect(screen.queryByRole("button", { name: /Needs setup/ })).toBeNull();
+    expect(row("Portal").textContent).toContain("Installing");
   });
 });

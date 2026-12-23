@@ -64,16 +64,17 @@ const Landscape = memo(function Landscape({ title, shape }: { title: string; sha
   );
 });
 
-export function CoverArt({ url, title, sizes, srcSet, banner }: {
+export function CoverArt({ url, title, sizes, srcSet, banner, lazy }: {
   url?: string | null;
   title: string;
   sizes?: string;
   srcSet?: string;
   /** Drawn across the wide header of a game's page. */
   banner?: boolean;
+  lazy?: boolean;
 }) {
   const [failed, setFailed] = useState<string | null>(null);
   if (!url || url === failed) return <Landscape title={title} shape={banner ? "banner" : sizes ? "poster" : "thumb"} />;
   return <img alt="" src={url} sizes={sizes} srcSet={srcSet} className="size-full object-cover"
-    loading={sizes ? "lazy" : undefined} onError={() => setFailed(url)} />;
+    loading={lazy || sizes ? "lazy" : undefined} onError={() => setFailed(url)} />;
 }

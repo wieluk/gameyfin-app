@@ -44,14 +44,19 @@ async function show() {
       <MemoryRouter><DownloadsView /></MemoryRouter>
     </QueryClientProvider>,
   );
-  await screen.findByText("Download queue").catch(() => screen.findByText("Queue paused"));
+  await screen.findByLabelText("Search downloads");
 }
 
 const search = (value: string) =>
   fireEvent.change(screen.getByLabelText("Search downloads"), { target: { value } });
 
+function openActions() {
+  fireEvent.click(screen.getByRole("button", { name: "More download actions" }));
+}
+
 async function removeStopped() {
-  fireEvent.click(await screen.findByRole("button", { name: "Remove stopped" }));
+  openActions();
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Remove stopped" }));
   const dialog = screen.getByRole("alertdialog");
   const text = dialog.textContent;
   await act(async () => fireEvent.click(within(dialog).getByRole("button", { name: "Remove stopped" })));
@@ -72,13 +77,40 @@ describe("DownloadsView", () => {
     ];
   });
 
+  it("limits cleanup to the filtered group and resets after the last match leaves", async () => {
+    await show();
+    fireEvent.click(screen.getByRole("button", { name: /Paused 1/ }));
+    expect(screen.queryByText("Portal")).toBeNull();
+    expect(await removeStopped()).toContain("Remove 1 stopped download?");
+    expect(cancelDownload).toHaveBeenCalledExactlyOnceWith(1);
+    expect(deleteDownload).not.toHaveBeenCalled();
+    await screen.findByText("Portal");
+  });
+
+  it("keeps the full queue available for a controller move", async () => {
+    await show();
+    fireEvent.click(screen.getByRole("button", { name: /Waiting 2/ }));
+    expect(screen.queryByText("Portal")).toBeNull();
+    fireEvent.change(screen.getByLabelText("Move Celeste"), { target: { value: "last" } });
+    await waitFor(() => expect(changeQueue).toHaveBeenCalledWith("after", 4, undefined, 5));
+  });
+
+  it("uses the queue limit in transfer settings", async () => {
+    await show();
+    fireEvent.click(screen.getByRole("button", { name: "Transfer settings" }));
+    fireEvent.change(screen.getByLabelText("Simultaneous downloads"), { target: { value: "4" } });
+    await waitFor(() => expect(changeQueue).toHaveBeenCalledWith("limit", undefined, 4, undefined));
+  });
+
   it("removes paused and failed downloads, but no finished, running or waiting ones", async () => {
     await show();
     expect(await removeStopped()).toContain("Remove 2 stopped downloads?");
     await waitFor(() => expect(deleteDownload).toHaveBeenCalledExactlyOnceWith(2));
     expect(cancelDownload).toHaveBeenCalledExactlyOnceWith(1);
     expect(changeQueue).not.toHaveBeenCalled();
-    await waitFor(() => expect(screen.queryByRole("button", { name: /Remove stopped|Removing/ })).toBeNull());
+    await waitFor(() => expect(screen.queryByText("Portal")).toBeNull());
+    openActions();
+    expect(screen.queryByRole("menuitem", { name: /Remove stopped|Removing/ })).toBeNull();
   });
 
   it("clears waiting games of a paused queue, with the files one of them had", async () => {
@@ -93,7 +125,8 @@ describe("DownloadsView", () => {
 
   it("leaves a download alone that was resumed while the dialog was open", async () => {
     await show();
-    fireEvent.click(screen.getByRole("button", { name: "Remove stopped" }));
+    openActions();
+    fireEvent.click(screen.getByRole("menuitem", { name: "Remove stopped" }));
     set(1, { kind: "queued", position: 3 });
     const dialog = screen.getByRole("alertdialog");
     await act(async () => fireEvent.click(within(dialog).getByRole("button", { name: "Remove stopped" })));
@@ -113,6 +146,14 @@ describe("DownloadsView", () => {
     await show();
     search(" HALF ");
     expect(await removeStopped()).toContain('Only downloads matching "HALF" are included.');
+    await waitFor(() => expect(cancelDownload).toHaveBeenCalledWith(1));
+    expect(deleteDownload).not.toHaveBeenCalled();
+  });
+
+  it("removes only what a status filter shows, and says so", async () => {
+    await show();
+    fireEvent.click(screen.getByRole("button", { name: /^Paused/ }));
+    expect(await removeStopped()).toContain("Only downloads shown under Paused are included.");
     await waitFor(() => expect(cancelDownload).toHaveBeenCalledWith(1));
     expect(deleteDownload).not.toHaveBeenCalled();
   });

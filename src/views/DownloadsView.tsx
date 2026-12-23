@@ -7,10 +7,10 @@ import { WaitingQueue } from "@/components/WaitingQueue";
 import { DownloadProvider } from "@/components/DownloadProvider";
 import { FolderActions } from "@/components/FolderActions";
 import { InstallDialog } from "@/components/InstallDialog";
-import { SpeedLimit } from "@/components/SpeedLimit";
-import { TransferProgress } from "@/components/TransferProgress";
+import { SpeedLimit, labelFor } from "@/components/SpeedLimit";
+import { Modal, ModalFooter, ModalHeader } from "@/components/Modal";
 import { UntrackedFolders } from "@/components/UntrackedFolders";
-import { Button, Select, TextInput, ViewHeader } from "@/components/ui";
+import { Button, Select } from "@/components/ui";
 import { isInDownloads, isStopped, needsChooser, primaryAction } from "@/lib/actions";
 import { backend } from "@/lib/backend";
 import { formatBytes, formatEta, formatInstallProgress, formatSpeed } from "@/lib/format";
@@ -21,7 +21,39 @@ import { Empty, NoMatch } from "@/components/Empty";
 import { keys, useEntries, useAppSettings } from "@/lib/queries";
 import { useRescanOnOpen } from "@/lib/rescan";
 import { usePreloaded } from "@/lib/usePreloaded";
-import { PANEL_BODY } from "@/lib/ui";
+import { GameListHeader, GameRow, ListFilters, type Tone } from "@/components/GameList";
+
+const FILTERS = ["Active", "Waiting", "Paused", "Ready", "Failed"] as const;
+type Filter = typeof FILTERS[number];
+
+function group({ state }: LibraryEntry): Filter {
+  switch (state.kind) {
+    case "queued": return "Waiting";
+    case "paused": return "Paused";
+    case "failed": return "Failed";
+    case "downloaded":
+    case "extracted": return "Ready";
+    default: return "Active";
+  }
+}
+
+/** Waiting jobs may already have a partial file, so these are estimates. */
+function queueEstimate(rows: LibraryEntry[], paused: boolean) {
+  let bytes = 0, speed = 0;
+  for (const { game, state } of rows) {
+    if (state.kind === "queued") {
+      if (!game.metadata.fileSize) return null;
+      bytes += game.metadata.fileSize;
+    } else if (state.kind === "downloading") {
+      if (!state.totalBytes) return null;
+      bytes += Math.max(0, state.totalBytes - state.receivedBytes);
+      speed += state.bytesPerSecond;
+    }
+  }
+  if (!bytes) return null;
+  const eta = paused ? null : formatEta(0, bytes, speed);
+  return [`About ${formatBytes(bytes)}`, eta].filter(Boolean).join(", ");
+}
 
 /** How many games the "Remove stopped" dialog names before it counts the rest. */
 const NAMED = 6;
@@ -65,37 +97,65 @@ export function DownloadsView() {
 
   const waiting = rows.filter(e => e.state.kind === "queued").sort((a,b) =>
     (a.state.kind === "queued" ? a.state.position : 0) - (b.state.kind === "queued" ? b.state.position : 0));
-  const installing = rows.filter(e => e.state.kind === "installing" || e.state.kind === "extracting").length;
-  const paused = settings.data?.queuePaused;
-  // Without downloads there is no search field, so what was typed must not hide anything.
-  const needle = rows.length > 0 ? query.trim().toLowerCase() : "";
-  const shown = rows.filter(e => e.game.title.toLowerCase().includes(needle));
-  // A paused queue holds the waiting games too, so they count as stopped.
+  const [filter, setFilter] = useState<Filter | null>(null);
+  const [transfers, setTransfers] = useState(false);
+  const paused = settings.data?.queuePaused ?? false;
+  const limit = settings.data?.downloadLimitKib ?? 0;
+  const needle = rows.length ? query.trim().toLowerCase() : "";
+  const matches = rows.filter(e => e.game.title.toLowerCase().includes(needle));
+  const counts = FILTERS.map(label => ({ label, count: matches.filter(e => group(e) === label).length }));
+  const active = counts.some(c => c.label === filter && c.count) ? filter : null;
+  const shown = active ? matches.filter(e => group(e) === active) : matches;
+  const current = shown.filter(e => e.state.kind !== "queued");
+  const waitingCount = shown.length - current.length;
+  const estimate = !active && !needle && queueEstimate(rows, paused);
   const stopped = shown.filter(e => isStopped(e) || (paused && e.state.kind === "queued"));
+  const canPause = rows.some(e => ["downloading", "queued"].includes(e.state.kind));
+  const canResume = paused || rows.some(e => e.state.kind === "paused");
   const header = (
-    <ViewHeader
-      title="Downloads"
-      help="downloads"
-      error={error}
-      actions={
-        <>
-          {rows.length > 0 && (
-            <TextInput
-              icon="search"
-              placeholder="Search"
-              aria-label="Search downloads"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              className="w-36 lg:w-44"
-            />
-          )}
-          {paused && <Button variant="primary" onClick={() => void queue("resume")}>Resume all</Button>}
-          <DownloadProvider onError={setError} />
-          <SpeedLimit />
-          <FolderActions folder="downloads" needle={needle} onError={setError} />
-        </>
-      }
-    />
+    <GameListHeader page="downloads" query={query}
+      onSearch={rows.length ? value => { setQuery(value); setFilter(null); } : undefined}
+      error={error ?? (entries.error ? messageOf(entries.error) : null)}
+      actions={<>
+        {canResume && (paused || !canPause) ? (
+          <Button variant="primary" onClick={() => void queue("resume")}>Resume all</Button>
+        ) : canPause && <Button onClick={() => void queue("pause")}>Pause all</Button>}
+        <FolderActions folder="downloads" needle={needle} onError={setError}
+          items={[
+            ...(canResume && !paused && canPause ? [
+              { label: "Resume all", onSelect: () => void queue("resume") },
+            ] : []),
+            ...(stopped.length ? [{
+              label: removing ? "Removing…" : "Remove stopped",
+              disabled: removing, destructive: true, onSelect: () => setClearing(stopped),
+            }] : []),
+          ]} />
+      </>}>
+      <ListFilters label="Filter downloads" total={matches.length} counts={counts}
+        active={active} onChange={setFilter}>
+        <Button icon="filter" aria-label="Transfer settings" title="Transfer settings" onClick={() => setTransfers(true)}>
+          <span className="transfer-label">Transfer settings</span>
+          {limit > 0 && <span>{labelFor(limit)}</span>}
+        </Button>
+      </ListFilters>
+      {transfers && (
+        <Modal label="Transfer settings" onDismiss={() => setTransfers(false)}>
+          <ModalHeader title="Transfer settings" description="Changes apply immediately. The speed limit applies to each download." />
+          <div className="flex flex-col gap-4 px-5 pb-5 text-xs">
+            <DownloadProvider onError={setError} />
+            <SpeedLimit onError={setError} />
+            <label className="flex items-center gap-2">Simultaneous downloads
+              <Select value={settings.data?.parallelDownloads ?? 1}
+                onChange={e => void queue("limit", undefined, Number(e.target.value))}>
+                {[1,2,3,4].map(n => <option key={n}>{n}</option>)}
+              </Select>
+            </label>
+            {error && <Alert inline>{error}</Alert>}
+          </div>
+          <ModalFooter><Button variant="primary" onClick={() => setTransfers(false)}>Done</Button></ModalFooter>
+        </Modal>
+      )}
+    </GameListHeader>
   );
 
   if (entries.isLoading) {
@@ -180,28 +240,10 @@ export function DownloadsView() {
   return (
     <>
     {header}
-    <div data-download-scroll className={PANEL_BODY}>
-      <div className="mb-4 flex flex-wrap items-center gap-x-3 gap-y-2 text-xs text-foreground/70">
-        <h3 className="font-semibold text-foreground">{paused ? "Queue paused" : "Download queue"}</h3>
-        <span>{rows.filter(e => e.state.kind === "downloading").length} active, {waiting.length} waiting{installing > 0 && `, ${installing} installing`}</span>
-        <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
-          <label className="flex items-center gap-2">Simultaneous
-            <Select aria-label="Simultaneous downloads" value={settings.data?.parallelDownloads ?? 1}
-              onChange={(e) => void queue("limit", undefined, Number(e.target.value))}>
-              {[1,2,3,4].map(n => <option key={n}>{n}</option>)}
-            </Select>
-          </label>
-          {!paused && <Button onClick={() => void queue("pause")}>Pause all</Button>}
-          {!paused && rows.some(e => e.state.kind === "paused") && <Button onClick={() => void queue("resume")}>Resume all</Button>}
-          {stopped.length > 0 && (
-            <Button variant="destructive" disabled={removing} onClick={() => setClearing(stopped)}>
-              {removing ? "Removing…" : "Remove stopped"}
-            </Button>
-          )}
-        </div>
-      </div>
-      <div className="flex flex-col gap-3">
-        {shown.filter(e => e.state.kind !== "queued").map((entry) => (
+    <div data-download-scroll className="game-body">
+      {paused && <p role="status" className="mb-2 text-sm text-warning-600">Queue paused</p>}
+      {current.length > 0 && <div className="game-list">
+        {current.map(entry => (
           <DownloadRow
             key={entry.game.id}
             entry={entry}
@@ -217,16 +259,19 @@ export function DownloadsView() {
             onRun={(work) => void run(work)}
           />
         ))}
-        {shown.some(e => e.state.kind === "queued") && (
-          <WaitingQueue
-            // Started afresh, so typing cannot strand a row that is being dragged.
-            key={needle ? "search" : "order"}
-            entries={waiting}
-            needle={needle}
-            onChange={(action, id, anchor) => queue(action, id, undefined, anchor)}
-          />
-        )}
-      </div>
+      </div>}
+      {waitingCount > 0 && (
+        <>
+          <div className="my-3 flex items-center justify-between gap-2">
+            <h3 className="text-sm font-semibold">Waiting ({waitingCount})</h3>
+            {estimate && <span className="text-xs text-foreground/70" title="Estimated for active and waiting downloads at the current speed, excluding paused downloads">
+              Active and waiting • {estimate}
+            </span>}
+          </div>
+          <WaitingQueue key={needle ? "search" : "order"} entries={waiting} needle={needle}
+            onChange={(action, id, anchor) => queue(action, id, undefined, anchor)} />
+        </>
+      )}
       {shown.length === 0 && <NoMatch>No download matches "{query.trim()}"</NoMatch>}
       <UntrackedFolders folder="downloads" needle={needle} />
 
@@ -251,7 +296,7 @@ export function DownloadsView() {
       {clearing && (
         <ConfirmDialog
           title={`Remove ${clearing.length} stopped ${clearing.length === 1 ? "download" : "downloads"}?`}
-          body={<StoppedList entries={clearing} search={needle && query.trim()} />}
+          body={<StoppedList entries={clearing} search={needle && query.trim()} filter={active} />}
           confirmLabel="Remove stopped"
           onConfirm={() => void removeStopped(clearing)}
           onCancel={() => setClearing(null)}
@@ -278,7 +323,11 @@ export function DownloadsView() {
 }
 
 /** What "Remove stopped" is about to take away. */
-function StoppedList({ entries, search }: { entries: LibraryEntry[]; search: string }) {
+function StoppedList({ entries, search, filter }: {
+  entries: LibraryEntry[];
+  search: string;
+  filter: Filter | null;
+}) {
   const waiting = entries.filter((e) => e.state.kind === "queued").length;
   const more = entries.length - NAMED;
   return (
@@ -290,6 +339,7 @@ function StoppedList({ entries, search }: { entries: LibraryEntry[]; search: str
         {more > 1 && <li>{more} more</li>}
       </ul>
       {search && <p>Only downloads matching "{search}" are included.</p>}
+      {filter && <p>Only downloads shown under {filter} are included.</p>}
       {waiting > 0 && (
         <p>
           {waiting === entries.length ? "They leave the queue" : `${waiting} of them ${waiting === 1 ? "leaves" : "leave"} the queue`}
@@ -337,144 +387,83 @@ function DownloadRow({
   // for administrator rights that is the button offered instead.
   const needsElevation = state.kind === "failed" && Boolean(state.elevationRequired);
 
+  const [expanded, setExpanded] = useState(false);
+  const progress = state.kind === "installing" || state.kind === "preparing" ? state.progress : undefined;
+  const transfer = state.kind === "downloading" || state.kind === "paused";
+  const bar = transfer || state.kind === "extracting" || state.kind === "installing" || progress;
+  const percent = progressPercent(entry);
+  const ready = state.kind === "downloaded" || state.kind === "extracted";
+  const tone: Tone = state.kind === "failed" ? "error" : ready ? "success"
+    : state.kind === "paused" ? "muted" : "active";
+  const status = ready ? "Ready" : state.kind === "downloading" ? "Downloading"
+    : state.kind === "paused" ? "Paused" : statusText(entry);
+
+  function details() {
+    switch (state.kind) {
+      case "downloading":
+      case "paused":
+        return [
+          state.totalBytes ? statusText(entry) : formatBytes(state.receivedBytes),
+          state.kind === "downloading" && formatSpeed(state.bytesPerSecond),
+          state.kind === "downloading" && formatEta(state.receivedBytes, state.totalBytes, state.bytesPerSecond),
+        ].filter(Boolean).join(" • ");
+      case "extracting": return `${Math.round(state.percent)}%`;
+      case "installing":
+      case "preparing": return [
+        state.kind === "installing" ? state.step : state.message,
+        (progress || state.kind === "installing") && formatInstallProgress(progress),
+        progress?.bytesPerSecond && formatSpeed(progress.bytesPerSecond),
+      ].filter(Boolean).join(" • ");
+      case "failed": return state.message;
+      default: return statusText(entry);
+    }
+  }
+
   return (
-    <article className="rounded-xl border border-default-200 bg-content1 p-4">
-      <div className="mb-2 flex items-baseline justify-between gap-4">
-        <h3 className="truncate text-sm font-medium text-foreground">{game.title}</h3>
-        <span className="shrink-0 text-xs text-foreground/65">{statusText(entry)}</span>
-      </div>
-
-      {(state.kind === "downloading" ||
-        state.kind === "paused" ||
-        state.kind === "extracting" ||
-        state.kind === "installing") && (
-        <>
-          <div className="h-1.5 overflow-hidden rounded-full bg-default-200">
-            <div
-              className={`h-full rounded-full ${
-                state.kind === "downloading"
-                  ? "bg-primary"
-                  : state.kind === "paused"
-                    ? "bg-foreground/40"
-                    : "bg-warning"
-              } ${progressPercent(entry) === undefined ? "animate-pulse" : ""}`}
-              style={{ width: `${progressPercent(entry) ?? 100}%` }}
-            />
-          </div>
-          <div className="mt-2 flex items-center justify-between gap-3 text-[0.6875rem] text-foreground/65">
-            <span className="min-w-0 truncate">
-              {state.kind === "downloading"
-                ? formatSpeed(state.bytesPerSecond)
-                : state.kind === "paused"
-                  ? state.resumable
-                    ? "Paused"
-                    : "Paused. What arrived cannot be continued, so Resume starts over."
-                  : state.kind === "extracting"
-                  ? `${Math.round(state.percent)}%`
-                  : [state.step, formatInstallProgress(state.progress)].filter(Boolean).join(", ")}
-            </span>
-            <div className="flex items-center gap-3">
-              <span>
-                {state.kind === "downloading"
-                  ? (formatEta(state.receivedBytes, state.totalBytes, state.bytesPerSecond) ?? "")
-                  : state.kind === "installing" && state.progress?.bytesPerSecond
-                    ? formatSpeed(state.progress.bytesPerSecond)
-                    : ""}
-              </span>
-              {/* Extraction always finishes, so it cannot be stopped; an installer can wedge,
-                  so it can, and "Retry install" starts it over. */}
-              {state.kind === "downloading" && (
-                <Button
-                  size="sm"
-                  onClick={() => onPause(entry)}
-                  title={
-                    state.resumable
-                      ? undefined
-                      : "This server cannot resume downloads, so it will start over."
-                  }
-                >
-                  Pause
-                </Button>
-              )}
-              {state.kind === "paused" && (
-                <Button size="sm" variant="primary" icon="download" onClick={() => onResume(entry)}>
-                  Resume
-                </Button>
-              )}
-              {(state.kind === "downloading" || state.kind === "paused") && (
-                <Button size="sm" variant="destructive" onClick={() => onCancel(entry)}>
-                  Cancel
-                </Button>
-              )}
-              {state.kind === "installing" && (
-                <Button size="sm" variant="destructive" onClick={() => onStopInstall(entry)}>
-                  Stop
-                </Button>
-              )}
-            </div>
-          </div>
-        </>
-      )}
-
-      {state.kind === "preparing" && (
-        <div className="rounded-lg border border-primary/30 bg-primary/10 px-3 py-2 text-xs text-foreground/70">
-          <p>{state.message}</p>
-          {state.progress && (
-            <div className="mt-2">
-              <TransferProgress {...state.progress} />
-            </div>
-          )}
-        </div>
-      )}
-
-      {state.kind === "failed" && (
-        <Alert>
-          {state.message}
-          {needsElevation && (
-            <span className="mt-1 block text-foreground/60">
-              Windows asks for permission before an installer may change the system.
-              Choosing this shows Windows&rsquo; own confirmation.
+    <article>
+      <GameRow title={game.title} url={entry.coverUrl} status={status} tone={tone}
+        expanded={expanded} onToggle={() => setExpanded(!expanded)}
+        toggleLabel={`${expanded ? "Hide" : "Show"} ${game.title} download details`}
+        summary={<>
+          <span className={state.kind === "failed" ? "text-danger-600" : ""}>{details()}</span>
+          {bar && (
+            <span className="mt-2 block h-1.5 max-w-2xl overflow-hidden rounded-full bg-default-200">
+              <span className={`block h-full rounded-full ${state.kind === "paused" ? "bg-foreground/40" : "bg-primary"} ${percent === undefined ? "animate-pulse" : ""}`}
+                style={{ width: `${Math.min(100, percent ?? 100)}%` }} />
             </span>
           )}
-        </Alert>
-      )}
-
-      {(state.kind === "downloaded" ||
-        state.kind === "extracted" ||
-        state.kind === "failed") && (
-        <div className="mt-3 flex gap-2">
+          {transfer && !state.resumable && (
+            <span className="mt-1 block text-warning-600">{state.kind === "paused"
+              ? "Paused. What arrived cannot be continued, so Resume starts over."
+              : "If paused, this download must start over."}</span>
+          )}
+        </>}
+        action={<>
+          {state.kind === "downloading" && <Button onClick={() => onPause(entry)}
+            title={state.resumable ? undefined : "This server cannot resume downloads, so it will start over."}>Pause</Button>}
+          {state.kind === "paused" && <Button variant="primary" onClick={() => onResume(entry)}>Resume</Button>}
+          {state.kind === "installing" && <Button variant="destructive" onClick={() => onStopInstall(entry)}>Stop</Button>}
           {needsElevation ? (
-            <Button variant="primary" icon="installed" onClick={() => onElevate(game.id)}>
-              Run as administrator
-            </Button>
-          ) : (
-            <Button
-              variant="primary"
-              icon={action.icon}
-              disabled={opening}
-              onClick={() => {
-                // Extracting and installing both involve a choice; retrying a download
-                // does not.
-                if (needsChooser(state)) onInstall(entry);
-                else onRun(() => action.run(game.id));
-              }}
-            >
-              {opening ? "Inspecting…" : action.label}
-            </Button>
+            <Button variant="primary" onClick={() => onElevate(game.id)}>Run as administrator</Button>
+          ) : (ready || state.kind === "failed") && (
+            <Button variant="primary" disabled={opening} onClick={() => {
+              if (needsChooser(state)) onInstall(entry);
+              else onRun(() => action.run(game.id));
+            }}>{opening ? "Inspecting…" : state.kind === "failed" ? "Retry" : action.label}</Button>
           )}
-          <Button icon="folder" onClick={() => onOpenFolder(game.id)}>
-            Open folder
-          </Button>
+        </>}>
+        <div className="flex flex-wrap items-center gap-2 border-t border-default-200/60 p-3">
+          {needsElevation && <p className="w-full text-xs">Windows will ask for permission to change the system.</p>}
+          <Button icon="folder" onClick={() => onOpenFolder(game.id)}>Open folder</Button>
           {state.kind === "failed" && outOfSpace(state.message) && (
-            <Button icon="drive" onClick={() => navigate("/settings?tab=storage")}>
-              Free up space
-            </Button>
+            <Button icon="drive" onClick={() => navigate("/settings?tab=storage")}>Free up space</Button>
           )}
-          <Button variant="destructive" className="ml-auto" onClick={() => onDelete(entry)}>
-            Delete
-          </Button>
+          {transfer && <Button className="ml-auto" variant="destructive" onClick={() => onCancel(entry)}>Cancel</Button>}
+          {(ready || state.kind === "failed") && (
+            <Button variant="destructive" className="ml-auto" onClick={() => onDelete(entry)}>Delete</Button>
+          )}
         </div>
-      )}
+      </GameRow>
     </article>
   );
 }
@@ -483,10 +472,10 @@ function DownloadRow({
 function progressPercent(entry: LibraryEntry): number | undefined {
   const { state } = entry;
   if (state.kind === "downloading" || state.kind === "paused") {
-    return state.totalBytes > 0 ? (state.receivedBytes / state.totalBytes) * 100 : 0;
+    return state.totalBytes > 0 ? (state.receivedBytes / state.totalBytes) * 100 : undefined;
   }
   if (state.kind === "extracting") return state.percent;
-  const progress = state.kind === "installing" ? state.progress : undefined;
+  const progress = state.kind === "installing" || state.kind === "preparing" ? state.progress : undefined;
   return progress && progress.totalBytes > 0
     ? (progress.receivedBytes / progress.totalBytes) * 100
     : undefined;
@@ -496,9 +485,8 @@ function statusText(entry: LibraryEntry): string {
   const { state } = entry;
   switch (state.kind) {
     case "downloading":
-      return `${formatBytes(state.receivedBytes)} of ${formatBytes(state.totalBytes)}`;
     case "paused":
-      return `Paused, ${formatBytes(state.receivedBytes)} of ${formatBytes(state.totalBytes)}`;
+      return `${formatBytes(state.receivedBytes)} of ${formatBytes(state.totalBytes)}`;
     case "downloaded":
       return `Ready to ${state.extractable ? "extract" : "install"} (${formatBytes(state.bytes)})`;
     case "extracting":

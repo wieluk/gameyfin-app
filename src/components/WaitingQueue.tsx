@@ -2,7 +2,8 @@ import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent } from 
 import { formatBytes } from "@/lib/format";
 import type { LibraryEntry } from "@/types";
 import { Icon } from "./Icon";
-import { Button } from "./ui";
+import { GameThumb } from "./GameList";
+import { Button, Select } from "./ui";
 
 type Change = "up" | "down" | "remove" | "before" | "after";
 /** `grab` is how far below the row's top edge it was picked up. */
@@ -115,15 +116,15 @@ export function WaitingQueue({ entries, needle = "", onChange }: {
   }
 
   return (
-    <div ref={list} className="relative flex flex-col gap-3" role="group" aria-label="Waiting downloads">
-      {entries.map(({ game }, index) => {
+    <div ref={list} className="relative flex flex-col gap-1" role="group" aria-label="Waiting downloads">
+      {entries.map(({ game, coverUrl }, index) => {
         if (!game.title.toLowerCase().includes(needle)) return null;
         const held = source === game.id;
         const places = moved(index);
         return (
           <article key={game.id}
             style={held ? { transform: `translateY(${shift}px)` }
-              : places ? { transform: `translateY(calc((100% + 0.75rem) * ${places}))` } : undefined}
+              : places ? { transform: `translateY(calc((100% + 0.25rem) * ${places}))` } : undefined}
             className={`relative flex items-center gap-2 rounded-xl border bg-content1 px-3 py-2 ${held
               ? "z-10 border-primary shadow-lg" : `border-default-200 ${source === null ? "" : "transition-transform duration-150"}`}`}>
             {entries.length > 1 && !needle && (
@@ -152,15 +153,25 @@ export function WaitingQueue({ entries, needle = "", onChange }: {
               </span>
             )}
             <span className="text-xs tabular-nums text-foreground/65">#{index + 1 + places}</span>
+            <GameThumb title={game.title} url={coverUrl} />
             <h3 title={game.title} className="min-w-0 flex-1 truncate text-sm font-medium">{game.title}</h3>
             <span className="mr-2 text-xs text-foreground/65">{formatBytes(game.metadata.fileSize)}</span>
             {needle ? (
               <Button size="sm" disabled={!index} aria-label={`Move ${game.title} to the front`} onClick={() => void onChange("before", game.id, entries[0].game.id)}>Move to front</Button>
             ) : (
-              <>
-                <Button size="sm" disabled={!index} aria-label={`Move ${game.title} up`} onClick={() => void onChange("up", game.id)}>Up</Button>
-                <Button size="sm" disabled={index === entries.length - 1} aria-label={`Move ${game.title} down`} onClick={() => void onChange("down", game.id)}>Down</Button>
-              </>
+              <Select aria-label={`Move ${game.title}`} disabled={entries.length < 2}
+                value="" onChange={event => {
+                  const value = event.target.value;
+                  if (value === "first") void onChange("before", game.id, entries[0].game.id);
+                  if (value === "last") void onChange("after", game.id, entries[entries.length - 1].game.id);
+                  if (value === "up" || value === "down") void onChange(value, game.id);
+                }}>
+                <option value="" disabled>Move</option>
+                <option value="up" disabled={!index}>Up</option>
+                <option value="down" disabled={index === entries.length - 1}>Down</option>
+                <option value="first" disabled={!index}>To front</option>
+                <option value="last" disabled={index === entries.length - 1}>To end</option>
+              </Select>
             )}
             <Button size="sm" variant="destructive" onClick={() => void onChange("remove", game.id)}>Remove</Button>
           </article>

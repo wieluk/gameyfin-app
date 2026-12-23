@@ -73,20 +73,20 @@ Each game shows one line saying where it stands:
 
 | Status | Meaning | What to do |
 | --- | --- | --- |
-| Backed up | This PC and the store match. | Nothing. |
-| Played, not uploaded yet | You played since the last upload. | Nothing: it uploads by itself once it can. **Back up** does it now. |
-| A newer save from another PC | Another PC uploaded since. | **Restore**, or just start the game. |
-| Both have unsaved progress | Both PCs played since they last synced. | **Resolve**, see [Conflicts](#conflicts). |
-| Only saved on (system), which does not restore onto (system) by itself | The only stored save comes from a system whose save folders differ from this PC's. | **Back up** this PC's own save, or see [Windows, Proton and Linux](#windows-proton-and-linux). |
-| Not sure which game this is | No certain database match. | **Choose game**, or **Set folders**. |
-| Nothing saved yet, or the saves are not where the game keeps them | Recognised, but no files found. | Play first, or **Set folders**. |
-| Not backed up yet | Never synced on this PC. | **Back up**. |
-| Backed up on this PC only | The server removed the game and refuses its saves. | Nothing, or keep saves in a folder or on WebDAV. |
-| An error in red | The last backup or restore failed, or the stored saves could not be checked, for the reason shown. | Fix the cause, then **Try again**. |
+| In sync | This PC and the store match. | Nothing. |
+| Local changes | You played since the last upload. | Nothing: it uploads by itself once it can. **Back up** does it now. |
+| Newer save | Another PC uploaded since. | **Restore**, or just start the game. |
+| Conflict | Both PCs played since they last synced. | **Resolve**, see [Conflicts](#conflicts). |
+| Check folders | The only stored save comes from a system whose save folders differ from this PC's. | **Back up** this PC's own save, or see [Windows, Proton and Linux](#windows-proton-and-linux). |
+| Unmatched | No certain database match. | **Choose game**, or **Set folders**. |
+| No files | Recognised, but no files found. | Play first, or **Set folders**. |
+| First backup | Never synced on this PC. | **Back up**. |
+| Local only | The server removed the game and refuses its saves. | Nothing, or keep saves in a folder or on WebDAV. |
+| Failed | The last backup or restore failed, or the stored saves could not be checked, for the reason shown. | Fix the cause, then **Try again**. |
 
-**Show** picks the list: **Installed** (the default), **With saves** adds games with stored saves
-that are not installed here, and **All games** lists your whole library. A save can only be
-restored once its game is installed. **Search saves** narrows the list by title.
+The dropdown picks the list: **Installed** (the default), **With saves** adds games with stored
+saves that are not installed here, and **All games** lists your whole library. A save can only be
+restored once its game is installed. The search field narrows the list by title.
 
 Buttons above the list count what needs you: **Review** for a decision only you can make,
 **Failed**, **To restore** and **To back up**. Select one to see only those games. They also
@@ -101,11 +101,13 @@ Expand a game to:
 - **Open folder** where the saves are on this PC
 - **Set folders** or **Choose game**
 
-The **⋯** menu at the top holds the actions for every game at once, each asking first:
+**Back up all** asks first and covers every installed game whose saves were found, even those
+a search or filter hides. An unchanged save is not uploaded again, and a game with a newer save
+elsewhere is left for you to decide.
 
-- **Back up all**: backs up every installed game whose saves were found, one after another.
-  An unchanged save is not uploaded again, and a game with a newer save elsewhere is left for
-  you to decide.
+Open **⋯** for other actions.
+
+- **Find saves on this PC** scans for local saves.
 - **Open backups folder**: opens `Gameyfin/Saves`.
 - **Delete all saves**: removes every stored save for every game. Save files on this PC are
   not touched.

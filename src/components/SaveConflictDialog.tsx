@@ -35,9 +35,9 @@ export function SaveConflictDialog({
           Two versions of your {title} save
         </h2>
         <p className="text-xs leading-relaxed text-foreground/60">
-          This PC and another machine both played since the last sync. Choose which one to
-          play on. Keep both plays on this PC's save and keeps the other for good, so you can
-          restore it later.
+          This PC and {remote.deviceName || "another device"} both have changes.
+          Choosing the cloud save replaces your local files. Keep both continues with this
+          PC's save and protects the other version so you can restore it later.
         </p>
 
         <div className="mt-4 grid grid-cols-2 gap-3">

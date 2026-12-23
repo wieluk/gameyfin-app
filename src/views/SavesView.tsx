@@ -1,8 +1,8 @@
-import { useCallback, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Alert } from "@/components/Alert";
 import { Empty } from "@/components/Empty";
-import { Icon } from "@/components/Icon";
+import { GameListHeader, GameRow, ListFilters, type Tone } from "@/components/GameList";
 import { Modal, ModalFooter, ModalHeader } from "@/components/Modal";
 import { SaveConflictDialog } from "@/components/SaveConflictDialog";
 import { SaveMatchDialog } from "@/components/SaveMatchDialog";
@@ -11,7 +11,7 @@ import { usePreloaded } from "@/lib/usePreloaded";
 import { SaveVersionList } from "@/components/SaveVersionList";
 import { ScanThisPcDialog } from "@/components/ScanThisPcDialog";
 import { OverflowMenu } from "@/components/OverflowMenu";
-import { Button, IconButton, TextInput, ViewHeader } from "@/components/ui";
+import { Button, Select } from "@/components/ui";
 import { backend } from "@/lib/backend";
 import { messageOf } from "@/lib/errors";
 import { formatBytes, formatRelative } from "@/lib/format";
@@ -30,7 +30,6 @@ import {
 } from "@/lib/saveState";
 import { keys, useAppSettings, useEntries, useInvalidate } from "@/lib/queries";
 import { readStored, writeStored } from "@/lib/storage";
-import { PANEL_BODY } from "@/lib/ui";
 import { useAction } from "@/lib/useAction";
 import { useTauriEvent } from "@/lib/useTauriEvent";
 import type { ConflictChoice, SaveSyncState } from "@/types";
@@ -126,6 +125,8 @@ export function SavesView() {
     await queryClient.invalidateQueries({ queryKey: keys.saveOverviewAll });
   }
   const entries = useEntries();
+  const covers = useMemo(() => new Map(entries.data?.map(e => [e.game.id, e.coverUrl])), [entries.data]);
+  const destination = settings.data && DESTINATION[settings.data.saveBackend];
 
   /** The saves folder itself, which is the same for every game on this PC. */
   async function openSavesFolder() {
@@ -232,67 +233,31 @@ export function SavesView() {
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <ViewHeader
-        title="Saves"
-        help="saves"
-        actions={
-          <>
-            <TextInput
-              icon="search"
-              placeholder="Search saves"
-              aria-label="Search saves"
-              value={query}
-              onChange={(e) => { setFilter(null); setQuery(e.target.value); }}
-              className="w-32 lg:w-44"
-            />
-            <ScopePicker value={scope} onChange={chooseScope} />
-            <Button onClick={() => setScanning(true)}>Find saves on this PC</Button>
-            <OverflowMenu
-              label="More save actions"
-              items={[
-                {
-                  label: "Back up all…",
-                  disabled: backupTargets.length === 0,
-                  onSelect: () => {
-                    setNotice(null);
-                    setConfirmBackupAll(true);
-                  },
-                },
-                { label: "Open backups folder", onSelect: () => void openSavesFolder() },
-                {
-                  label: "Delete all saves…",
-                  destructive: true,
-                  onSelect: () => {
-                    setNotice(null);
-                    setConfirmDeleteAll(true);
-                  },
-                },
-              ]}
-            />
-          </>
-        }
-      />
+      <GameListHeader page="saves" query={query} onSearch={value => { setFilter(null); setQuery(value); }}
+        actions={<>
+          <Button icon="cloud" disabled={!backupTargets.length} onClick={() => {
+            setNotice(null);
+            setConfirmBackupAll(true);
+          }}>Back up all</Button>
+          <OverflowMenu label="More save actions" items={[
+            { label: "Find saves on this PC", onSelect: () => setScanning(true) },
+            { label: "Open backups folder", onSelect: () => void openSavesFolder() },
+            { label: "Delete all saves…", destructive: true, onSelect: () => {
+              setNotice(null);
+              setConfirmDeleteAll(true);
+            } },
+          ]} />
+        </>}>
+        <ListFilters label="Filter by save status" total={matches.length} counts={counts}
+          active={active} onChange={setFilter}>
+          {settings.data && !settings.data.saveSyncEnabled && <span className="text-xs text-warning-600">Sync off</span>}
+          <Select aria-label="Show saves for" value={scope} onChange={event => chooseScope(event.target.value as SaveScope)}>
+            {SCOPES.map(([value, name]) => <option key={value} value={value}>{name}</option>)}
+          </Select>
+        </ListFilters>
+      </GameListHeader>
 
-      <div className={`${PANEL_BODY} flex flex-col`}>
-        {matches.length > 0 && (
-          <div role="group" aria-label="Filter by save status" className="mb-4 flex flex-wrap items-center gap-2">
-            <Button pressed={!active} onClick={() => setFilter(null)}>
-              {matches.length} {needle ? (matches.length === 1 ? "match" : "matches") : (matches.length === 1 ? "game" : "games")}
-            </Button>
-            {counts.map(({ label, count }) => (
-              <Button key={label} pressed={active === label} onClick={() => setFilter(active === label ? null : label)}>
-                <span className={`size-2 rounded-full ${label === "Failed" ? "bg-danger" : label === "Review" ? "bg-warning" : "bg-primary"}`} />
-                {label} <strong className="tabular-nums">{count}</strong>
-              </Button>
-            ))}
-            {settings.data && (
-              <span className="ml-auto text-xs text-foreground/65">
-                {settings.data.saveSyncEnabled ? DESTINATION[settings.data.saveBackend] : "Sync off"}
-              </span>
-            )}
-          </div>
-        )}
-
+      <div className="game-body flex flex-col">
         {notice && (
           <p role="status" className="mb-3 text-[0.6875rem] text-success-600">
             {notice}
@@ -321,11 +286,12 @@ export function SavesView() {
             {scope !== "all" && " Show All games to search your whole library."}
           </Empty>
         ) : (
-          <div className="flex flex-col gap-2">
+          <div className="game-list">
             {rows.map((row) => (
               <SaveRow
                 key={row.gameId}
                 row={row}
+                coverUrl={covers.get(row.gameId)}
                 busy={busy.has(row.gameId)}
                 outcome={outcome[row.gameId]}
                 onBackup={() => run(row.gameId, () => backend.backupSaves(row.gameId, false))}
@@ -400,7 +366,9 @@ export function SavesView() {
             description={
               backingUp
                 ? `Backing up ${backingUp.title}, ${backingUp.done + 1} of ${backingUp.total}…`
-                : "Every installed game whose saves Gameyfin has found is backed up, one after another. A save that has not changed is not uploaded again, and a game with a newer save elsewhere is left for you to decide."
+                : <>Back up installed games to {destination ?? "your save location"}, including games hidden by filters.
+                  Unchanged saves and newer versions elsewhere are skipped.
+                  {backupTargets.some(row => row.localOnly) && " Games no longer on the server keep their backups on this PC."}</>
             }
           />
           <ModalFooter>
@@ -474,8 +442,31 @@ export function SavesView() {
   );
 }
 
+function saveStatus(row: SaveOverviewRow): [string, Tone, string] {
+  const { state } = row;
+  const text = describe(state).text;
+  switch (state.kind) {
+    case "conflict": return ["Conflict", "warning", `This PC and ${state.remote.deviceName || "another device"} both have changes`];
+    case "platform-mismatch": return ["Check folders", "warning",
+      `Saved on ${platformLabel(state.remote) || state.remote}. This PC plays it as ${platformLabel(state.local) || state.local}.`];
+    case "unmatched": return ["Unmatched", "warning", text];
+    case "nothing-to-back-up": return ["No files", "warning", text];
+    case "failed": return ["Failed", "error", text];
+    case "remote-newer": return ["Newer save", "active", [state.device || "Another device", state.remoteAt && formatRelative(state.remoteAt)].filter(Boolean).join(" • ")];
+    case "local-newer": return row.localOnly
+      ? ["Local only", "muted", "Backed up on this PC. Your server no longer has this game."]
+      : ["Local changes", "active", state.localAt ? text : "Waiting to upload"];
+    case "never-synced": return ["First backup", "muted", text];
+    case "in-sync": return ["In sync", "success", [row.newestDevice, state.lastSyncedAt && formatRelative(state.lastSyncedAt)].filter(Boolean).join(" • ") || "Backed up"];
+    case "off":
+    case "disabled": return ["Sync off", "muted", text];
+    case "unsupported": return ["Unavailable", "muted", text];
+  }
+}
+
 function SaveRow({
   row,
+  coverUrl,
   busy,
   onBackup,
   onRestore,
@@ -489,6 +480,7 @@ function SaveRow({
   onOpenFolder,
 }: {
   row: SaveOverviewRow;
+  coverUrl?: string | null;
   busy: boolean;
   /** The result of the last button press, which the row state alone does not explain. */
   outcome?: { text: string; ok: boolean };
@@ -503,110 +495,41 @@ function SaveRow({
   onOpenFolder: () => void;
 }) {
   const state = row.state;
-  const summary =
-    row.localOnly && state.kind === "local-newer"
-      ? { text: "Backed up on this PC only. Your server no longer has this game.", tone: "text-foreground/50" }
-      : describe(state);
+  const [status, tone, summary] = saveStatus(row);
+  const folders = state.kind === "platform-mismatch" || state.kind === "nothing-to-back-up";
+  function mainAction() {
+    if (state.kind === "conflict") return <Action label="Resolve" onClick={onResolve} busy={busy} primary />;
+    if (folders) return <Action label="Set folders" onClick={onEditPaths} busy={busy} />;
+    if (state.kind === "unmatched") return <Action label="Choose game" onClick={onIdentify} busy={busy} />;
+    if (!row.installed) return row.versions > 0 ? "Install to restore" : null;
+    switch (state.kind) {
+      case "remote-newer": return <Action label="Restore" onClick={onRestore} busy={busy} primary />;
+      case "failed": return <Action label="Try again" onClick={onBackup} busy={busy} primary />;
+      case "in-sync":
+      case "local-newer":
+      case "never-synced": return <Action label="Back up" onClick={onBackup} busy={busy} />;
+      default: return null;
+    }
+  }
 
   return (
-    <div className="rounded-xl border border-default-200 bg-content1">
-      <div className="flex items-center gap-3 p-3">
-        <IconButton
-          icon="chevron"
-          size="sm"
-          label={expanded ? `Hide ${row.title}'s saves` : `Show ${row.title}'s saves`}
-          aria-expanded={expanded}
-          iconClassName={`h-4 w-4 transition-transform ${expanded ? "rotate-90" : ""}`}
-          onClick={onToggle}
-        />
-        <Icon name="cloud" className="h-4 w-4 shrink-0 text-foreground/65" />
-        <div className="min-w-0 flex-1">
-          <p className="flex items-baseline gap-2 truncate text-sm font-medium">
-            {row.title}
-            {!row.installed && (
-              <span className="shrink-0 text-[0.6875rem] font-normal text-foreground/65">
-                not installed here
-              </span>
-            )}
-          </p>
-          <p className={`truncate text-xs ${summary.tone}`}>{summary.text}</p>
-          {row.versions > 0 && (
-            <p className="truncate text-[0.6875rem] text-foreground/65">
-              {row.versions} {row.versions === 1 ? "version" : "versions"}
-              {row.newestAt ? `, newest ${formatRelative(row.newestAt)}` : ""}
-              {row.newestDevice ? ` from ${row.newestDevice}` : ""}
-              {row.sizeBytes > 0 ? `, ${formatBytes(row.sizeBytes)}` : ""}
-            </p>
-          )}
-          {outcome && (
-            <p
-              role="status"
-              className={`mt-0.5 text-[0.6875rem] leading-relaxed ${
-                outcome.ok ? "text-success-600" : "text-warning-600"
-              }`}
-            >
-              {outcome.text}
-            </p>
-          )}
-        </div>
-
-        <div className="flex shrink-0 gap-2">
-          {state.kind === "conflict" && (
-            <Action label="Resolve" onClick={onResolve} busy={busy} primary />
-          )}
-          {state.kind === "platform-mismatch" && (
-            <>
-              {row.installed && <Action label="Back up" onClick={onBackup} busy={busy} />}
-              <Action label="Set folders" onClick={onEditPaths} busy={busy} primary />
-            </>
-          )}
-          {state.kind === "remote-newer" && row.installed && (
-            <Action label="Restore" onClick={onRestore} busy={busy} primary />
-          )}
-          {(state.kind === "local-newer" || state.kind === "never-synced") && row.installed && (
-            <Action label="Back up" onClick={onBackup} busy={busy} primary />
-          )}
-          {state.kind === "in-sync" && row.installed && (
-            <Action label="Back up" onClick={onBackup} busy={busy} />
-          )}
-          {/* Not forced, so a retry stops at a conflict instead of overwriting a newer save. */}
-          {state.kind === "failed" && row.installed && (
-            <Action label="Try again" onClick={onBackup} busy={busy} />
-          )}
-          {state.kind === "unmatched" && (
-            <>
-              <Action label="Choose game" onClick={onIdentify} busy={busy} primary />
-              {/* For a game in no version of the database, naming the folder is the only way. */}
-              <Action label="Set folders" onClick={onEditPaths} busy={busy} />
-            </>
-          )}
-          {state.kind === "nothing-to-back-up" && (
-            <>
-              <Action label="Choose game" onClick={onIdentify} busy={busy} />
-              <Action label="Set folders" onClick={onEditPaths} busy={busy} primary />
-            </>
-          )}
-          {!row.installed && row.versions > 0 && (
-            <span
-              className="self-center text-[0.6875rem] text-foreground/65"
-              title="A save is restored into the game's own folders, which only exist once it is installed."
-            >
-              Install to restore
-            </span>
-          )}
-        </div>
-      </div>
-
-      {expanded && (
-        <div className="flex flex-col gap-3 border-t border-default-200/60 px-3 py-3">
+    <article>
+      <GameRow title={row.title} url={coverUrl} status={status} tone={tone}
+        action={mainAction()} expanded={expanded} onToggle={onToggle}
+        toggleLabel={`${expanded ? "Hide" : "Show"} ${row.title}'s saves`}
+        summary={<>
+          {!row.installed && "Not installed here • "}{summary}
+          {outcome && <span role="status" className={`block ${outcome.ok ? "text-success-600" : "text-danger-600"}`}>
+            {outcome.text}
+          </span>}
+        </>}>
+        <div className="flex flex-col gap-3 border-t border-default-200/60 p-4">
           <div>
-            <p className="mb-1.5 text-xs text-foreground/55">Stored versions</p>
-            <SaveVersionList
-              gameId={row.gameId}
-              busy={busy}
-              canRestore={row.installed}
-              onRestore={onRestoreVersion}
-            />
+            <p className="mb-1.5 text-xs text-foreground/70">
+              Stored versions ({row.versions}){row.sizeBytes > 0 && ` • Newest version ${formatBytes(row.sizeBytes)}`}
+            </p>
+            <SaveVersionList gameId={row.gameId} busy={busy} canRestore={row.installed}
+              onRestore={onRestoreVersion} />
           </div>
 
           {state.kind === "platform-mismatch" && (
@@ -625,15 +548,15 @@ function SaveRow({
             <Button icon="folder" onClick={onOpenFolder} disabled={busy}>
               Open folder
             </Button>
-            <Action label="Set folders" onClick={onEditPaths} busy={busy} />
-            <Action label="Choose game" onClick={onIdentify} busy={busy} />
-            {state.kind === "conflict" && (
-              <Action label="Resolve" onClick={onResolve} busy={busy} />
+            {!folders && <Action label="Set folders" onClick={onEditPaths} busy={busy} />}
+            {state.kind !== "unmatched" && <Action label="Choose game" onClick={onIdentify} busy={busy} />}
+            {state.kind === "platform-mismatch" && row.installed && (
+              <Action label="Back up" onClick={onBackup} busy={busy} />
             )}
           </div>
         </div>
-      )}
-    </div>
+      </GameRow>
+    </article>
   );
 }
 
@@ -659,31 +582,4 @@ function Action({
 export function countNeedingAttention(rows?: SaveOverviewRow[]): number {
   // The same games as the Review button, so the two never disagree.
   return (rows ?? []).filter((row) => saveFilter(row) === "Review").length;
-}
-
-/** Which games the list shows: one choice of three, not two switches that depend on each other. */
-function ScopePicker({ value, onChange }: { value: SaveScope; onChange: (scope: SaveScope) => void }) {
-  return (
-    <div
-      role="group"
-      aria-label="Show"
-      className="flex shrink-0 items-center gap-0.5 rounded-lg border border-default-200 p-0.5"
-    >
-      {SCOPES.map(([scope, label]) => (
-        <button
-          key={scope}
-          type="button"
-          aria-pressed={value === scope}
-          onClick={() => onChange(scope)}
-          className={`rounded-md px-2.5 py-1 text-xs transition-colors ${
-            value === scope
-              ? "bg-primary/15 font-medium text-primary"
-              : "text-foreground/60 hover:bg-default-100"
-          }`}
-        >
-          {label}
-        </button>
-      ))}
-    </div>
-  );
 }

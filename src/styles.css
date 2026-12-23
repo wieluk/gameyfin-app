@@ -232,3 +232,45 @@ html[data-couch="true"] { --hit-size: 44px; --hit-tuck: -12px -8px; --hit-label:
 :where(label:has([role="switch"]), label:has(input[type="checkbox"]), label:has(input[type="radio"])) {
   min-height: var(--hit-size, revert-layer);
 }
+
+/* The three game lists share columns, even as the actions and progress change. */
+.game-header { padding: 1rem 1.5rem .75rem; }
+.game-header :is(input, select, button) { min-height: var(--hit-size, 34px); }
+.game-filters [aria-pressed] { border: 0; padding-inline: .7rem; }
+.game-filters [aria-pressed="true"] { background: rgb(var(--gf-primary) / .16); }
+.game-filters [aria-pressed] span { opacity: .85; }
+.game-body { min-height: 0; flex: 1; overflow-y: auto; padding: 0 1.5rem 1.25rem; }
+.game-list {
+  border-radius: .8rem;
+  background: rgb(var(--gf-content1));
+  border: 1px solid rgb(var(--gf-default-200) / .85);
+}
+.game-list > article { border-bottom: 1px solid rgb(var(--gf-default-200) / .7); }
+.game-list > article:nth-last-child(1 of :not([hidden])) { border-bottom: 0; }
+.game-list > article:focus-within { background: rgb(var(--gf-primary) / .04); }
+.game-line { gap: .875rem; padding: .7rem .625rem .7rem 1rem; }
+.game-status { width: 9.5rem; }
+.game-action { width: 7rem; }
+.game-action button { width: 100%; min-height: var(--hit-size, 34px); padding-inline: .375rem; }
+@media (max-width: 1080px) {
+  .game-header, .game-body { padding-inline: 1rem; }
+  .game-header h2 { width: auto; min-width: 8rem; }
+  .game-filters [aria-pressed] { padding-inline: .5rem; }
+  .game-line { gap: .5rem; padding: .55rem .25rem .55rem .65rem; }
+  .game-status { width: 8rem; }
+  .game-action { width: 6.5rem; }
+}
+.game-header .game-search { min-width: 7rem; }
+.game-line button[aria-expanded]:hover { color: rgb(var(--gf-primary)); }
+.game-action button { overflow-wrap: anywhere; }
+@media (max-width: 1150px) {
+  .game-header .unlinked-label { display: none; }
+  .game-action { width: 7rem; }
+}
+@media (max-width: 1080px) {
+  html[data-couch="true"] .game-filters .transfer-label { display: none; }
+  html[data-couch="true"] .game-header h2 { min-width: 0; font-size: 1rem; }
+  html[data-couch="true"] .game-line { gap: .35rem; }
+  html[data-couch="true"] .game-status { width: 6rem; }
+  html[data-couch="true"] .game-action { width: 6rem; }
+}

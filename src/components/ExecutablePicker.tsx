@@ -83,7 +83,7 @@ export function ExecutablePicker({
             </option>
           ))}
         </Select>
-        <Button onClick={() => void browse()} title="Pick any file in this game's folder">
+        <Button data-browse onClick={() => void browse()} title="Pick any file in this game's folder">
           Browse…
         </Button>
       </div>

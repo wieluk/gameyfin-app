@@ -12,17 +12,35 @@ import { ShortcutOptions } from "@/components/ShortcutOptions";
 import { TransferProgress } from "@/components/TransferProgress";
 import { useUninstall } from "@/components/useUninstall";
 import { AssignDialog, UntrackedFolders } from "@/components/UntrackedFolders";
-import { Button, IconButton, Switch, TextInput, ViewHeader } from "@/components/ui";
+import { Button, Switch, Select } from "@/components/ui";
 import { installedFiles, isInstalled } from "@/lib/actions";
 import { backend } from "@/lib/backend";
-import { formatInstallProgress, formatPlaytime } from "@/lib/format";
+import { formatBytes, formatInstallProgress, formatPlaytime } from "@/lib/format";
 import { messageOf } from "@/lib/errors";
 import { arranged, defaultSelection, remaining, runOrder, toggled } from "@/lib/setups";
 import type { LibraryEntry } from "@/types";
 import { Empty, NoMatch } from "@/components/Empty";
 import { keys, useEntries } from "@/lib/queries";
 import { useRescanOnOpen } from "@/lib/rescan";
-import { PANEL_BODY } from "@/lib/ui";
+import { GameListHeader, GameRow, ListFilters, type Tone } from "@/components/GameList";
+import { useLibraryRoots } from "@/components/RootChooser";
+import { sortEntries, SORT_LABELS } from "@/lib/sort";
+
+const FILTERS = ["Running", "Needs setup", "Local only"] as const;
+const SORTS = ["title", "recent", "playtime", "size"] as const;
+type Filter = typeof FILTERS[number];
+
+/** A prefix being set up or an installer running, but not a failed attempt. */
+const isWorking = ({ state }: LibraryEntry) =>
+  state.kind === "installed" && !!state.busy && state.busy.kind !== "failed";
+
+function matchesFilter(entry: LibraryEntry, filter: Filter) {
+  switch (filter) {
+    case "Running": return entry.state.kind === "running";
+    case "Needs setup": return entry.state.kind !== "running" && !isWorking(entry) && !installedFiles(entry.state).executable;
+    case "Local only": return !!entry.localOnly;
+  }
+}
 
 /** Games actually present on this machine and ready to play. */
 export function InstalledView() {
@@ -35,38 +53,43 @@ export function InstalledView() {
 
   useRescanOnOpen();
 
-  const installed = useMemo(
-    () =>
-      (entries.data ?? [])
-        .filter(isInstalled)
-        .sort((a, b) => a.game.title.localeCompare(b.game.title)),
-    [entries.data],
-  );
-  // Without games there is no search field, so what was typed must not hide anything.
-  const needle = installed.length > 0 ? query.trim().toLowerCase() : "";
-  const matches = (entry: LibraryEntry) => entry.game.title.toLowerCase().includes(needle);
-
+  const [sort, setSort] = useState<typeof SORTS[number]>("title");
+  const [filter, setFilter] = useState<Filter | null>(null);
+  const roots = useLibraryRoots();
+  const disk = useQuery({ queryKey: keys.diskUsage, queryFn: backend.diskUsage, enabled: sort === "size" });
+  const sizeOf = useMemo(() => {
+    // Under the game's id too, since a running game does not say where it is installed.
+    const sizes = new Map<string | number | null, number | null>((disk.data ?? []).filter(item => item.category === "Games")
+      .flatMap(item => [[item.gameId, item.bytes], [item.path, item.bytes]] as const));
+    return (e: LibraryEntry) => sizes.get(installedFiles(e.state).path ?? e.game.id) ?? null;
+  }, [disk.data]);
+  const installed = useMemo(() => {
+    const games = (entries.data ?? []).filter(isInstalled);
+    if (sort !== "size") return sortEntries(games, sort, "asc");
+    const size = (e: LibraryEntry) => sizeOf(e) ?? -1;
+    return games.sort((a, b) => size(b) - size(a) || a.game.title.localeCompare(b.game.title));
+  }, [entries.data, sort, sizeOf]);
+  const needle = installed.length ? query.trim().toLowerCase() : "";
+  const matches = installed.filter(e => e.game.title.toLowerCase().includes(needle));
+  const counts = FILTERS.map(label => ({ label, count: matches.filter(e => matchesFilter(e, label)).length }));
+  const active = counts.some(c => c.label === filter && c.count) ? filter : null;
+  const visible = new Set(active ? matches.filter(e => matchesFilter(e, active)) : matches);
+  const listError = entries.error ?? (sort === "size" ? disk.error : null);
   const header = (
-    <ViewHeader
-      title="Installed"
-      help="installed"
-      error={error ?? (entries.error ? messageOf(entries.error) : null)}
-      actions={
-        <>
-          {installed.length > 0 && (
-            <TextInput
-              icon="search"
-              placeholder="Search"
-              aria-label="Search installed games"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              className="w-44"
-            />
-          )}
-          <FolderActions folder="installations" needle={needle} onError={setError} />
-        </>
-      }
-    />
+    <GameListHeader page="installed" query={query}
+      onSearch={installed.length ? value => { setQuery(value); setFilter(null); } : undefined}
+      error={error ?? (listError ? messageOf(listError) : null)}
+      actions={<FolderActions folder="installations" needle={needle} onError={setError} />}>
+      {installed.length > 0 && (
+        <ListFilters label="Filter installed games" total={matches.length} counts={counts}
+          active={active} onChange={setFilter}>
+          {sort === "size" && disk.isFetching && <span className="text-xs">Measuring…</span>}
+          <Select aria-label="Sort installed games" value={sort} onChange={e => setSort(e.target.value as typeof sort)}>
+            {SORTS.map(key => <option key={key} value={key}>{SORT_LABELS[key]}</option>)}
+          </Select>
+        </ListFilters>
+      )}
+    </GameListHeader>
   );
 
   if (entries.isLoading) {
@@ -95,19 +118,21 @@ export function InstalledView() {
   return (
     <>
     {header}
-    <div className={PANEL_BODY}>
-      <div className="flex flex-col gap-2">
+    <div className="game-body">
+      <div className="game-list" hidden={!visible.size}>
         {/* Hidden, not removed, so a row keeps its open options and any error while searching. */}
         {installed.map((entry) => (
           <InstalledRow
             key={entry.game.id}
             entry={entry}
             focused={entry.game.id === focused}
-            hidden={!matches(entry)}
+            hidden={!visible.has(entry)}
+            roots={roots.data}
+            size={sort === "size" ? sizeOf(entry) : undefined}
           />
         ))}
       </div>
-      {!installed.some(matches) && <NoMatch>No installed game matches "{query.trim()}"</NoMatch>}
+      {!visible.size && <NoMatch>No installed game matches "{query.trim()}"</NoMatch>}
       <UntrackedFolders folder="installations" needle={needle} />
     </div>
     </>
@@ -119,10 +144,14 @@ const InstalledRow = memo(function InstalledRow({
   entry,
   focused,
   hidden,
+  roots,
+  size,
 }: {
   entry: LibraryEntry;
   focused: boolean;
   hidden: boolean;
+  roots?: { path: string }[];
+  size?: number | null;
 }) {
   const [linking, setLinking] = useState(false);
   const [expanded, setExpanded] = useState(focused);
@@ -170,7 +199,7 @@ const InstalledRow = memo(function InstalledRow({
   const [dismissedCleanup, setDismissedCleanup] = useState(false);
   // A prefix being set up, an installer running, or the last attempt's failure.
   const busy = entry.state.kind === "installed" ? (entry.state.busy ?? null) : null;
-  const working = busy !== null && busy.kind !== "failed";
+  const working = isWorking(entry);
   const canReclaim =
     entry.state.kind === "installed" && (entry.archivePresent || stagingPresent) && !dismissedCleanup;
   // Nothing to play until setup has run.
@@ -179,71 +208,48 @@ const InstalledRow = memo(function InstalledRow({
   const launchFailure =
     entry.state.kind === "failed" && entry.state.stage === "launch" ? entry.state.message : null;
 
+  const root = roots?.find(r =>
+    path?.replaceAll("\\", "/").startsWith(r.path.replaceAll("\\", "/").replace(/\/$/, "") + "/Gameyfin/")
+  )?.path;
+  const [status, tone]: [string, Tone] = running ? ["Running", "active"]
+    : launchFailure || busy?.kind === "failed" ? ["Failed", "error"]
+    : working ? [busy?.kind === "installing" ? "Installing" : "Preparing", "active"]
+    : !executable ? ["Needs setup", "warning"]
+    : entry.localOnly ? ["Local only", "muted"] : ["Ready", "success"];
+  const summary = [
+    formatPlaytime(entry.minutesPlayed), nowRunning?.runtime ?? root,
+    size === null ? "Size unknown" : size !== undefined ? formatBytes(size) : null,
+    entry.localOnly && "No longer on server",
+    canReclaim && "Download can be removed",
+  ].filter(Boolean).join(" • ");
+
+  function setup() {
+    setExpanded(true);
+    requestAnimationFrame(() => row.current?.querySelector<HTMLElement>(
+      needsSetup ? "[data-setup] button" : "select:not(:disabled), [data-browse]",
+    )?.focus());
+  }
+
   return (
-    <article ref={row} hidden={hidden} className="rounded-xl border border-default-200 bg-content1">
-      <div className="flex items-center gap-3 p-3">
-        <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-2">
-            <h3 className="truncate text-sm font-medium text-foreground">{entry.game.title}</h3>
-            {entry.localOnly && <span className="text-xs text-warning-600">No longer on server</span>}
-            {running && (
-              <span className="flex shrink-0 items-center gap-1 rounded-sm bg-success/15 px-1.5 py-0.5 text-[0.625rem] font-medium text-success">
-                <span className="h-1 w-1 animate-pulse rounded-full bg-success" />
-                Running
-              </span>
-            )}
-            {nowRunning?.runtime && (
-              <span
-                className="truncate text-[0.625rem] text-foreground/65"
-                title={nowRunning.runtime}
-              >
-                {nowRunning.runtime}
-              </span>
-            )}
-          </div>
-          <p className="truncate text-xs text-foreground/65" title={path ?? undefined}>
-            {nowRunning?.executable ?? executable ?? path ?? ""}
-          </p>
-        </div>
-
-        <span className="shrink-0 text-xs text-foreground/50">
-          {formatPlaytime(entry.minutesPlayed)}
-        </span>
-
-        {running ? (
-          // A game that will not close leaves the row saying "Playing" forever, with
-          // nothing to press. Stopping ends its Wine prefix, the same way an install does.
-          <Button variant="destructive" icon="close" onClick={() => void stop()}>
-            Stop
-          </Button>
+    <article ref={row} hidden={hidden}>
+      <GameRow title={entry.game.title} url={entry.coverUrl} status={status} tone={tone}
+        summary={<span className="block truncate" title={summary}>
+          {!running && !executable && !working
+            ? needsSetup ? "Run setup to finish installing" : "Choose a launch file"
+            : summary}
+        </span>}
+        expanded={expanded} onToggle={() => setExpanded(!expanded)}
+        toggleLabel={expanded ? "Hide options" : "Show options"}
+        action={running ? (
+          <Button variant="destructive" onClick={() => void stop()}>Stop</Button>
+        ) : entry.state.kind === "failed" && entry.state.elevationRequired ? (
+          <Button variant="primary" onClick={() => void runAsAdministrator("launch")}>Run as administrator</Button>
+        ) : !executable ? (
+          <Button variant="primary" disabled={working} onClick={setup}>Set up</Button>
         ) : (
-          <Button
-            variant="primary"
-            icon="play"
-            iconFilled
-            disabled={!executable || working}
-            title={
-              working
-                ? "Busy with setup"
-                : executable
-                  ? undefined
-                  : "Choose an executable first"
-            }
-            onClick={() => void play()}
-          >
-            Play
-          </Button>
+          <Button variant="primary" icon="play" iconFilled disabled={working} onClick={() => void play()}>Play</Button>
         )}
-
-        <IconButton
-          icon="chevron"
-          size="sm"
-          label={expanded ? "Hide options" : "Show options"}
-          aria-expanded={expanded}
-          iconClassName={`h-4 w-4 transition-transform ${expanded ? "rotate-90" : ""}`}
-          onClick={() => setExpanded((e) => !e)}
-        />
-      </div>
+      />
 
       {launchFailure && (
         <p
@@ -254,8 +260,8 @@ const InstalledRow = memo(function InstalledRow({
         </p>
       )}
 
-      {needsSetup && (
-        <div className="flex flex-wrap items-center gap-2 border-t border-warning/30 bg-warning/10 px-3 py-2">
+      {expanded && needsSetup && (
+        <div data-setup className="flex flex-wrap items-center gap-2 border-t border-warning/30 bg-warning/10 px-3 py-2">
           <span className="text-xs text-warning-600">
             This download contained a setup program. Run it to finish installing.
           </span>
@@ -267,7 +273,7 @@ const InstalledRow = memo(function InstalledRow({
         </div>
       )}
 
-      {canReclaim && (
+      {expanded && canReclaim && (
         <div className="flex flex-wrap items-center gap-2 border-t border-default-200/60 bg-default-100/50 px-3 py-2">
           <span className="text-xs text-foreground/60">
             This game is installed, so its{" "}
@@ -279,7 +285,8 @@ const InstalledRow = memo(function InstalledRow({
               try {
                 if (stagingPresent) await backend.deleteStaging(entry.game.id);
                 if (entry.archivePresent) await backend.deleteDownload(entry.game.id);
-                await queryClient.invalidateQueries({ queryKey: ["entries"] });
+                await queryClient.invalidateQueries({ queryKey: keys.entries });
+                await queryClient.invalidateQueries({ queryKey: keys.diskUsage });
               } catch (e) {
                 setError(messageOf(e));
               }
@@ -346,7 +353,8 @@ const InstalledRow = memo(function InstalledRow({
           onClose={() => setLinking(false)}
           onAssigned={() => { void queryClient.invalidateQueries({queryKey: keys.entries}); }} />}
       </div>}
-      {expanded && (
+      {expanded && running && <p className="px-4 pb-3 text-xs">{nowRunning?.executable && `Running ${nowRunning.executable}. `}Stop the game to change its settings.</p>}
+      {expanded && !running && (
         <Options
           entry={entry}
           installDir={path}
@@ -378,6 +386,8 @@ function Options({
   onUninstall: () => void;
 }) {
   const gameId = entry.game.id;
+  const [advanced, setAdvanced] = useState(false);
+  const [shortcuts, setShortcuts] = useState(false);
   // Installers from the leftover download and the game's folder. The same name can be in both.
   const extraSetups = [...new Set([...setups, ...stagingSetups])];
   // A leftover download can hold programs no name gave away, listed under the setups.
@@ -397,11 +407,19 @@ function Options({
         </div>
       )}
 
-      <LaunchOptions gameId={gameId} title={entry.game.title} />
-
-      <PrefixOptions gameId={gameId} title={entry.game.title} />
-
-      <ShortcutOptions gameId={gameId} />
+      <div className="flex flex-wrap gap-2">
+        <Button aria-expanded={advanced} pressed={advanced} onClick={() => setAdvanced(!advanced)}>
+          Advanced launch settings
+        </Button>
+        <Button aria-expanded={shortcuts} pressed={shortcuts} onClick={() => setShortcuts(!shortcuts)}>
+          Shortcuts
+        </Button>
+      </div>
+      {advanced && <>
+        <LaunchOptions gameId={gameId} title={entry.game.title} />
+        <PrefixOptions gameId={gameId} title={entry.game.title} />
+      </>}
+      {shortcuts && <ShortcutOptions gameId={gameId} />}
 
       {(extraSetups.length > 0 || downloadLeft) && <InstalledSetups gameId={gameId} />}
 

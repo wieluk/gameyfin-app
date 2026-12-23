@@ -4,7 +4,7 @@ import { IconButton } from "@/components/ui";
 import { useDismissOnEscape } from "@/lib/useDismiss";
 import { usePadScope } from "@/lib/usePadScope";
 
-type MenuItem = {
+export type MenuItem = {
   label: string;
   onSelect: () => void;
   /** Drawn in red and set apart below a line. */

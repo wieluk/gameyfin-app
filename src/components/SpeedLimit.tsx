@@ -1,5 +1,6 @@
 import { useState } from "react";
 
+import { messageOf } from "@/lib/errors";
 import { Select, TextInput } from "@/components/ui";
 import { useAppSettings, useSettingsUpdate } from "@/lib/queries";
 
@@ -42,7 +43,7 @@ export function parseLimit(typed: string): number | null {
   return Math.max(Math.round(megabytes * 1024), 1);
 }
 
-export function SpeedLimit() {
+export function SpeedLimit({ onError }: { onError?: (error: string | null) => void }) {
   const settings = useAppSettings();
   const stored = settings.data?.downloadLimitKib ?? 0;
 
@@ -55,9 +56,12 @@ export function SpeedLimit() {
   const isPreset = PRESETS.some((p) => p.kib === current);
 
   async function apply(kib: number) {
+    onError?.(null);
     setValue(kib);
     try {
       await save({ downloadLimitKib: kib });
+    } catch (error) {
+      onError?.(messageOf(error));
     } finally {
       // Whether it stuck or not, the stored value is the truth from here.
       setValue(null);
