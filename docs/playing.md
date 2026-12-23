@@ -33,8 +33,9 @@ Every Windows game gets its own prefix, a small Windows environment in
 are sent there, and repacks and their patches look for the game there. `Z:` is your whole
 file system.
 
-Once a Windows game has run, its options in **Installed** have **Compatibility prefix**,
-with **Wine settings**, **Registry**, **Browse C:**, **Winetricks** and **Delete prefix**.
+Once a Windows game has run, **Advanced launch settings** in its **Installed** options has
+**Compatibility prefix**, with **Wine settings**, **Registry**, **Browse C:**, **Winetricks**
+and **Delete prefix**.
 Compatibility settings exist on Linux only. A deleted prefix is rebuilt on next launch, but
 anything the game kept inside it is gone, including saves that were not backed up.
 Uninstalling a game offers to delete its prefix too. Prefixes kept that way are listed under
@@ -53,7 +54,7 @@ else is needed. A game on Wine needs winetricks installed on this PC.
 
 ### Per-game options
 
-Open a game's options in **Installed**:
+Open a game's options in **Installed** and choose **Advanced launch settings**:
 
 - **Launch options**: flags passed to the game, such as `-windowed`.
 - **Environment variables**: one `KEY=value` per line, the place for fixes copied from
@@ -76,7 +77,7 @@ memory (at least 4 GB) by default. Change it in **Settings, Compatibility**.
 
 ## Shortcuts
 
-In a game's options in **Installed**, add it to:
+On a game's page in **Library**, or under **Shortcuts** in its **Installed** options, add it to:
 
 - **Applications menu** (**Start menu** on Windows)
 - **Desktop**

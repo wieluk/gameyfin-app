@@ -4,12 +4,13 @@
 
 The **Library** page shows every game on your server.
 
-- **Search** by title.
+- **Search** by title or genre.
 - **Filters** opens a row with more ways to narrow the list, and its number says how many are
   on: genre, series, developer, publisher, theme, feature, perspective, keyword,
   platform and rating. Series needs Gameyfin 2.8 or newer. Tags on a game's page are
   clickable and filter by that value.
-- **Sort** by title, last played, playtime or size.
+- **Sort** by title, date added, last updated, release date, rating, last played, playtime or
+  size.
 - **Library**, **Installed only** and **cover size** (small, medium or large) sit in the same
   bar. In a small window they move behind **Filters**.
 
@@ -57,13 +58,11 @@ Finished downloads stay.
   free space. 7z, rar, disc images and other archives are unpacked as soon as the download
   finishes.
 - **Pause** keeps what has arrived and **Resume** carries on from there, also after quitting
-  the app. A failed download resumes the same way with **Retry**. Gameyfin 2.6.1 or
-  newer resumes a single file. A game kept as a folder resumes only on
-  `ghcr.io/wieluk/gameyfin:gameyfin-app`, with **Calculate folder download size** on and
-  compression off in the Direct Download plugin. Otherwise the download starts over.
+  the app. A failed download resumes the same way with **Retry**. This needs
+  Gameyfin 2.6.1 or newer and a game stored as a single file. Anything else starts over.
 - A setup program is saved as it is and waits for **Install**.
 - The speed limit is off by default.
-- **Cancel** stops a download and deletes what has arrived; **Delete download** removes a
+- **Cancel** stops a download and deletes what has arrived; **Delete** removes a
   finished one.
 - Progress shows on the taskbar or dock icon, and a notification tells you when a game is
   ready.

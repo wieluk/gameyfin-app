@@ -1,17 +1,18 @@
 # gameyfin-app
 
-> This app was made with AI.
-
 gameyfin-app is a client for [Gameyfin](https://github.com/gameyfin/gameyfin) on Windows and Linux.
 Browse your server's library, download and install games, play them, and keep your saves
 in sync between PCs.
 
 ## Features
 
-- **Library**: search, filters, sorting, cover sizes, photos and trailers. Stays usable offline.
-- **Downloads**: a speed limit, several games folders and optional auto install.
+- **Library**: search, filters, sorting, favorites, collections, photos and trailers. Stays usable
+  offline.
+- **Downloads**: a queue you can reorder, a speed limit and optional auto install.
 - **Installing**: unpacks archives (including password protected ones), runs setup programs,
   finds the game's executable and uninstalls cleanly.
+- **Storage**: several games folders, what takes up space on each drive, and moving games between
+  them.
 - **Playing**: playtime tracking, and a readable reason when a game crashes on start.
 - **Windows games on Linux**: Proton through umu with per-title fixes, optional GE-Proton and
   Proton-CachyOS, and Gameyfin's own Wine as a fallback, all downloaded when needed. Per-game
@@ -27,13 +28,16 @@ in sync between PCs.
 
 ## Server support
 
-The app works with Gameyfin 2.4 and newer. Four features need server changes that are not
-merged into [Gameyfin](https://github.com/gameyfin/gameyfin) yet: **save sync to the server**
-(a folder or WebDAV share works anywhere), **resuming a paused download** (otherwise it starts
-over), **staying signed in** past the server's four-hour session, and **the server's version**
-in Settings. They are in
+The app works with [Gameyfin](https://github.com/gameyfin/gameyfin) 2.4 and newer. Some features
+need a newer server:
+
+- **2.6**: staying signed in past the server's four-hour session
+- **2.6.1**: resuming a paused download, for games that are a single file
+- **2.8**: filtering by series
+
+**Save sync to the server** is not merged into Gameyfin yet. It needs
 `ghcr.io/wieluk/gameyfin:gameyfin-app`, built from the `integration/gameyfin-app` branch of
-[this fork](https://github.com/wieluk/gameyfin). On a stock server the app leaves them out.
+[this fork](https://github.com/wieluk/gameyfin). A folder or WebDAV share works with any server.
 
 ## Screenshots
 
@@ -61,7 +65,7 @@ npm install
 npm run dev              # frontend only, with fixture data
 npm run fetch-sidecars   # bundled helpers, needed for the Rust tests
 npm run tauri dev        # the full app
-npm run verify           # typecheck, tests and clippy
+npm run verify           # typecheck, tests, docs checks and clippy
 npm run package          # installers for this platform, into build/
 ```
 

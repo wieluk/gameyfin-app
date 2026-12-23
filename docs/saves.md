@@ -96,7 +96,7 @@ Expand a game to:
 
 - see every **stored version** with its date, device, system and size
 - **restore** any version that works on this PC
-- **lock** a version so cleanup never removes it
+- **keep** a version so cleanup never removes it
 - **delete** versions
 - **Open folder** where the saves are on this PC
 - **Set folders** or **Choose game**
@@ -137,7 +137,7 @@ on the wrong save, or after it closes. It shows both side by side:
 
 - **Keep this PC's save**: uploads it. The other stays in the version history.
 - **Keep the cloud save**: restores the other PC's save over this one.
-- **Keep both**: uploads this PC's save and locks the other, so cleanup never removes it.
+- **Keep both**: uploads this PC's save and protects the other from cleanup.
   You can restore either later.
 - **Not now** (or **Decide later**): before a game starts, it does not start.
 
@@ -220,14 +220,14 @@ you only set them once.
 
 ## Move saves
 
-**Settings, Saves, Copy saves here** copies saves between the server, a folder and WebDAV, for
-example when switching location.
+**Settings, Saves, Copy saves here** copies saves into the place they are kept now from another
+one, for example after switching location. Pick the old place under **Copy from**.
 
 - Nothing is deleted from the source, so running it again is safe and only copies what is
   missing.
 - By default only each game's newest save is copied. Tick **Copy every version** for the full
   history.
-- Both locations use their own settings, so set up the new one before copying.
+- Set up both places before copying.
 
 ## Ludusavi version
 
