@@ -17,8 +17,6 @@ pub struct ServerProbe {
     pub url: String,
     /// Whether the server answered as a Gameyfin instance.
     pub reachable: bool,
-    /// True when the server already considers this client signed in.
-    pub authenticated: bool,
     /// Present when the server is reachable but not usable.
     pub message: Option<String>,
 }
@@ -49,13 +47,12 @@ pub fn normalize_url(input: &str) -> Option<String> {
     Some(format!("{}://{}{}", parsed.scheme(), host, port))
 }
 
-/// Asks a URL whether it is a Gameyfin server, and whether we are signed in.
+/// Asks a URL whether it is a Gameyfin server.
 pub async fn probe(http: &reqwest::Client, url: &str) -> ServerProbe {
     let Some(normalized) = normalize_url(url) else {
         return ServerProbe {
             url: url.to_string(),
             reachable: false,
-            authenticated: false,
             message: Some("That does not look like a valid address.".into()),
         };
     };
@@ -67,25 +64,26 @@ pub async fn probe(http: &reqwest::Client, url: &str) -> ServerProbe {
         .body("{}")
         .send()
         .await;
-    let (authenticated, message) = match response {
-        Ok(resp) if resp.status().is_success() => {
-            let body = resp.text().await.unwrap_or_default();
-            (!matches!(body.trim(), "" | "null"), None)
-        }
+    let message = match response {
+        Ok(resp) if resp.status().is_success() => None,
         // Refusing an anonymous caller still proves this is Gameyfin, and signing in fixes it.
-        Ok(resp) if matches!(resp.status().as_u16(), 401 | 403) => (false, None),
+        Ok(resp) if matches!(resp.status().as_u16(), 401 | 403) => None,
         Ok(resp) => {
             let status = resp.status();
-            let asked =
-                format!("The server answered with HTTP {status}. Is this a Gameyfin instance?");
-            (false, Some(asked))
+            Some(format!(
+                "The server answered with HTTP {status}. Is this a Gameyfin instance?"
+            ))
         }
-        Err(e) => (false, Some(friendly_transport_error(&e))),
+        // A server at home often has no https, which reads as if it were down.
+        Err(e) if !url.contains("://") => Some(format!(
+            "{} If it has no https, type http:// in front of the address.",
+            friendly_transport_error(&e)
+        )),
+        Err(e) => Some(friendly_transport_error(&e)),
     };
     ServerProbe {
         url: normalized,
         reachable: message.is_none(),
-        authenticated,
         message,
     }
 }
@@ -120,8 +118,6 @@ const LOGIN_USER_AGENT: &str =
 #[ts(export)]
 pub struct LoginProgress {
     pub host: String,
-    /// True once the window is back on the Gameyfin origin.
-    pub on_server: bool,
 }
 
 /// Opens the sign-in window, with no navigation restriction: an SSO login crosses origins.
@@ -142,11 +138,6 @@ pub fn open_login_window(app: &AppHandle, base_url: &str, direct: bool) -> Resul
     let url = url::Url::parse(&format!("{base_url}{path}"))
         .map_err(|e| format!("could not build the sign-in URL: {e}"))?;
 
-    let server_host = url::Url::parse(base_url)
-        .ok()
-        .and_then(|u| u.host_str().map(str::to_string))
-        .unwrap_or_default();
-
     let mut builder = WebviewWindowBuilder::new(app, LOGIN_WINDOW, WebviewUrl::External(url))
         .title("Sign in to Gameyfin")
         .inner_size(980.0, 800.0)
@@ -160,18 +151,11 @@ pub fn open_login_window(app: &AppHandle, base_url: &str, direct: bool) -> Resul
     }
 
     let handle = app.clone();
-    let host_for_nav = server_host.clone();
     builder = builder.on_navigation(move |url| {
         let host = url.host_str().unwrap_or_default().to_string();
         // Host and path only: the query carries the authorization code and session tokens.
         tracing::info!(%host, path = url.path(), "sign-in window navigating");
-        let _ = handle.emit(
-            "login-progress",
-            LoginProgress {
-                on_server: !host.is_empty() && host == host_for_nav,
-                host,
-            },
-        );
+        let _ = handle.emit("login-progress", LoginProgress { host });
         // Never block: any origin may legitimately appear in an SSO chain.
         true
     });
@@ -357,6 +341,16 @@ mod tests {
         // Nothing left to delete is still success, not an error the user has to read.
         assert!(delete_with_retries(&dir).await);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_assumed_https_is_named_when_nothing_answers() {
+        let http = gameyfin_api::http_client().build().unwrap();
+        // Port 1 refuses at once.
+        let assumed = probe(&http, "127.0.0.1:1").await.message.unwrap();
+        assert!(assumed.contains("type http://"), "{assumed}");
+        let typed = probe(&http, "http://127.0.0.1:1").await.message.unwrap();
+        assert!(!typed.contains("type http://"), "{typed}");
     }
 
     #[test]

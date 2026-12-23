@@ -10,12 +10,14 @@ const settings = { libraryRoot: null as string | null, deviceName: null as strin
 const updateSettings = vi.fn(async (_patch: unknown) => {});
 const keepLibrary = vi.fn(async (_server: string) => {});
 let previous: string[] = [];
+const cancelLogin = vi.fn(async () => {});
+const pollLogin = vi.fn(async () => ({ signedIn: true, windowOpen: false }));
 
 vi.mock("@/lib/backend", () => ({
   backend: {
     beginLogin: async () => {},
-    cancelLogin: async () => {},
-    pollLogin: async () => ({ signedIn: true, windowOpen: false, detail: null }),
+    cancelLogin: () => cancelLogin(),
+    pollLogin: () => pollLogin(),
     getSettings: async () => settings,
     previousServers: async () => previous,
     keepLibrary: (server: string) => keepLibrary(server),
@@ -31,12 +33,14 @@ const POLLED = { timeout: 3000 };
 function show(knownServer: string | null) {
   const onStarted = vi.fn();
   const onComplete = vi.fn();
-  render(
-    <QueryClientProvider client={new QueryClient()}>
+  const client = new QueryClient();
+  const view = () => (
+    <QueryClientProvider client={client}>
       <WelcomeView knownServer={knownServer} onStarted={onStarted} onComplete={onComplete} />
-    </QueryClientProvider>,
+    </QueryClientProvider>
   );
-  return { onStarted, onComplete };
+  const { rerender } = render(view());
+  return { onStarted, onComplete, rerender: () => rerender(view()) };
 }
 
 describe("WelcomeView", () => {
@@ -45,6 +49,8 @@ describe("WelcomeView", () => {
     settings.deviceName = null;
     updateSettings.mockClear();
     keepLibrary.mockClear();
+    cancelLogin.mockClear();
+    pollLogin.mockClear();
     previous = [];
   });
 
@@ -89,5 +95,27 @@ describe("WelcomeView", () => {
     await waitFor(() => expect(folder.value).toBe("/home/me/Games"));
     expect(screen.getByDisplayValue("Living room")).toBeTruthy();
     expect(onComplete).not.toHaveBeenCalled();
+  });
+
+  it("keeps a sign in that finishes while the app re-renders", async () => {
+    let finish = (_: { signedIn: boolean; windowOpen: boolean }) => {};
+    pollLogin.mockImplementationOnce(() => new Promise((resolve) => (finish = resolve)));
+    const { rerender } = show("https://games.example");
+
+    fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+    await waitFor(() => expect(pollLogin).toHaveBeenCalled(), POLLED);
+    rerender();
+    finish({ signedIn: true, windowOpen: false });
+    await screen.findByLabelText("Games folder");
+    expect(pollLogin).toHaveBeenCalledTimes(1);
+  });
+
+  it("closes the login window when a sign in is refused", async () => {
+    pollLogin.mockRejectedValueOnce("Wait for active games to finish.");
+    show("https://games.example");
+
+    fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+    await screen.findByText("Wait for active games to finish.", {}, POLLED);
+    expect(cancelLogin).toHaveBeenCalled();
   });
 });

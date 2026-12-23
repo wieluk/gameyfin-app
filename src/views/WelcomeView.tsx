@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Icon } from "@/components/Icon";
 import { Button, TextInput } from "@/components/ui";
@@ -99,7 +99,7 @@ export function WelcomeView({
 /** Back navigation, present on every step after the first. */
 function BackLink({ onClick, label = "Back" }: { onClick: () => void; label?: string }) {
   return (
-    <Button size="sm" variant="ghost" className="self-start" onClick={onClick}>
+    <Button size="sm" variant="ghost" className="-ml-2.5 self-start" onClick={onClick}>
       ← {label}
     </Button>
   );
@@ -202,11 +202,15 @@ function SignInStep({
 }) {
   const [waiting, setWaiting] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [detail, setDetail] = useState<string | null>(null);
   const [host, setHost] = useState<string | null>(null);
   const [cleared, setCleared] = useState(false);
   const clearing = useAction();
   const queryClient = useQueryClient();
+  // Not a dependency below: a new callback mid-poll would drop its result and poll twice.
+  const done = useRef(onDone);
+  useEffect(() => {
+    done.current = onDone;
+  });
 
   useEffect(() => () => void backend.cancelLogin(), []);
 
@@ -223,8 +227,7 @@ function SignInStep({
       try {
         const result = await backend.pollLogin();
         if (stopped) return;
-        if (result.signedIn) return onDone();
-        setDetail(result.detail);
+        if (result.signedIn) return done.current();
         if (!result.windowOpen) {
           // The user closed the window; waiting any longer would spin forever.
           setWaiting(false);
@@ -235,6 +238,8 @@ function SignInStep({
         if (stopped) return;
         setWaiting(false);
         setError(messageOf(e));
+        // Left open, it would be reused by the next attempt, whichever way that signs in.
+        void backend.cancelLogin();
         return;
       }
       timer = setTimeout(() => void poll(), POLL_INTERVAL_MS);
@@ -245,11 +250,10 @@ function SignInStep({
       stopped = true;
       clearTimeout(timer);
     };
-  }, [waiting, onDone]);
+  }, [waiting]);
 
   async function start(direct = false) {
     setError(null);
-    setDetail(null);
     setCleared(false);
     try {
       await backend.beginLogin(direct);
@@ -261,17 +265,16 @@ function SignInStep({
 
   async function reset() {
     setError(null);
-    setDetail(null);
     setHost(null);
     setWaiting(false);
     setCleared(false);
-    const done = await clearing.run(async () => {
+    const ok = await clearing.run(async () => {
       await backend.resetLogin();
       // It signs out as well as clearing the window's data, so the status is now stale.
       await queryClient.invalidateQueries({ queryKey: keys.status });
       return true;
     });
-    setCleared(Boolean(done));
+    setCleared(Boolean(ok));
   }
 
   return (
@@ -298,12 +301,6 @@ function SignInStep({
               )}
             </div>
           </div>
-
-          {detail && (
-            <p className="rounded-lg border border-warning/30 bg-warning/10 px-3 py-2 text-xs text-warning-600">
-              {detail}
-            </p>
-          )}
 
           <p className="text-[0.6875rem] text-foreground/45">
             A window has opened for your server's login page. Single sign-on providers
@@ -332,13 +329,13 @@ function SignInStep({
           </p>
 
           <div className="mt-1 flex flex-col items-start gap-1.5 border-t border-default-200/60 pt-3">
-            <Button size="sm" variant="ghost" onClick={() => void start(true)}>
+            <Button size="sm" variant="ghost" className="-ml-2.5" onClick={() => void start(true)}>
               Use a username and password instead
             </Button>
             <Button
               size="sm"
               variant="ghost"
-              className="text-left"
+              className="-ml-2.5 text-left"
               onClick={reset}
               disabled={clearing.busy}
             >

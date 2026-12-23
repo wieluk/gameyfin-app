@@ -3,8 +3,4 @@
 /**
  * Progress of the sign-in window, forwarded to the wizard so it can show what is happening.
  */
-export type LoginProgress = { host: string, 
-/**
- * True once the window is back on the Gameyfin origin.
- */
-onServer: boolean, };
+export type LoginProgress = { host: string, };

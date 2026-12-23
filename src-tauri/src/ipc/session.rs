@@ -119,36 +119,33 @@ pub async fn begin_login(
 pub struct LoginPoll {
     pub signed_in: bool,
     pub window_open: bool,
-    /// Cookies exist but do not authenticate yet, usually a proxy still in the way.
-    pub detail: Option<String>,
 }
 
 /// Succeeds only once the harvested cookies actually authenticate.
 #[tauri::command]
 pub async fn poll_login(app: AppHandle, state: State<'_, AppState>) -> CommandResult<LoginPoll> {
-    let window_open = auth_flow::login_window_open(&app);
-    let waiting = |detail: Option<String>| LoginPoll {
+    let waiting = LoginPoll {
         signed_in: false,
-        window_open,
-        detail,
+        window_open: auth_flow::login_window_open(&app),
     };
-
-    let Some(url) = state.settings().server_url else {
-        return Ok(waiting(Some("No server configured.".into())));
-    };
+    let url = state
+        .settings()
+        .server_url
+        .ok_or_else(|| CommandError::msg("No server configured yet."))?;
     let cookies = auth_flow::harvest_cookies(&app, &url);
     if cookies.is_empty() {
-        return Ok(waiting(None));
+        return Ok(waiting);
     }
 
     let candidate = crate::state::cookie_client(&url, cookies.clone()).await?;
-    let user = candidate.user_info().await.ok().flatten();
-    // Only report: navigating the window here restarts an SSO flow and breaks its callback.
-    let Some(user) = user else {
-        return Ok(waiting(Some(format!(
-            "Waiting for the server to accept the session ({} cookies so far).",
-            cookies.len()
-        ))));
+    // Cookies exist from the first page on, so keep waiting. Navigating would break an SSO flow.
+    let user = match candidate.user_info().await {
+        Ok(Some(user)) => user,
+        Ok(None) => return Ok(waiting),
+        Err(e) => {
+            tracing::debug!("the server does not accept the session yet: {e}");
+            return Ok(waiting);
+        }
     };
 
     // Signing back in to the same account must work while its game runs.
@@ -161,15 +158,15 @@ pub async fn poll_login(app: AppHandle, state: State<'_, AppState>) -> CommandRe
     if state.settings().server_url.as_deref() != Some(&url) {
         return Err(CommandError::msg("The server changed. Sign in again."));
     }
-    // An API key this sign-in replaces would otherwise stay listed on the server.
-    let replaced = state
-        .settings()
-        .device_token
-        .filter(|t| gameyfin_api::is_api_key(t));
-    if let Some(old) = replaced {
-        if let Err(e) = candidate.delete_api_token(&old).await {
-            tracing::debug!("could not revoke the replaced API key: {e}");
+    // A token this sign-in replaces would otherwise stay listed on the server.
+    match state.settings().device_token {
+        Some(key) if gameyfin_api::is_api_key(&key) => {
+            if let Err(e) = candidate.delete_api_token(&key).await {
+                tracing::debug!("could not revoke the replaced API key: {e}");
+            }
         }
+        Some(_) => state.revoke_device_token().await,
+        None => {}
     }
     if !same_account {
         state.disconnect();
@@ -197,7 +194,6 @@ pub async fn poll_login(app: AppHandle, state: State<'_, AppState>) -> CommandRe
     Ok(LoginPoll {
         signed_in: true,
         window_open: false,
-        detail: None,
     })
 }
 

@@ -10,10 +10,6 @@ url: string,
  */
 reachable: boolean, 
 /**
- * True when the server already considers this client signed in.
- */
-authenticated: boolean, 
-/**
  * Present when the server is reachable but not usable.
  */
 message: string | null, };
