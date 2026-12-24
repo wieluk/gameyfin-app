@@ -1,6 +1,19 @@
+import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 
-import { videoFile, youtubeId } from "./Trailers";
+import { Trailers, videoFile, youtubeId } from "./Trailers";
+
+describe("Trailers", () => {
+  it("asks nothing of a video host until one is played", () => {
+    const urls = ["https://youtu.be/dQw4w9WgXcQ", "https://video.example/trailer.webm"];
+    const { container } = render(<Trailers urls={urls} title="Celeste" />);
+    expect(container.querySelector("img, iframe, video")).toBeNull();
+
+    fireEvent.click(screen.getAllByText("Play trailer")[0]!);
+    expect(container.querySelector("iframe")?.src).toContain("youtube-nocookie.com");
+    expect(container.querySelector("video")).toBeNull();
+  });
+});
 
 describe("youtubeId", () => {
   it("reads the id from every form the metadata uses", () => {
