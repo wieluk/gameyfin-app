@@ -457,7 +457,9 @@ pub async fn extract_download(
 ) -> CommandResult<()> {
     let state = app.state::<AppState>();
     let library = state.library().clone();
-    let archive = super::downloaded(&library.record(game_id))?;
+    let record = library.record(game_id);
+    let archive = super::downloaded(&record)?;
+    let had_staging = record.existing_staging().is_some();
     let staging = archive
         .parent()
         .ok_or_else(|| CommandError::msg("The download has no folder."))?
@@ -513,7 +515,13 @@ pub async fn extract_download(
                 tracing::info!(game_id, bytes, ?setups, "extraction finished");
                 setups
             }
-            Err(e) => return fail(&app, game_id, Stage::Extract, &title, e).await,
+            Err(e) => {
+                // A rescan would take what did arrive for a finished unpack. The archive is still here.
+                if !had_staging {
+                    let _ = tokio::fs::remove_dir_all(&staging).await;
+                }
+                return fail(&app, game_id, Stage::Extract, &title, e).await;
+            }
         };
 
         if delete_archive {
@@ -526,13 +534,22 @@ pub async fn extract_download(
     Ok(())
 }
 
-/// Opens the disk images an archive brought, and says when the game cannot run on a Mac.
-fn settle_for_mac(dir: &Path) -> Option<String> {
-    if let Err(e) = gameyfin_core::mac::unpack_nested(dir) {
-        return Some(e.to_string());
-    }
-    gameyfin_core::executable::is_only_for_windows(dir)
-        .then(|| gameyfin_core::runtime::NO_WINDOWS_ON_MAC.to_string())
+/// Opens the disk images an archive brought, and says why a Mac could not play what is there.
+/// Without `must_start` a folder with nothing to start passes. Never a problem elsewhere.
+pub async fn settle_for_mac(dir: &Path, must_start: bool) -> CommandResult<()> {
+    let dir = dir.to_path_buf();
+    let problem = off_thread(move || {
+        if let Err(e) = gameyfin_core::mac::unpack_nested(&dir) {
+            return Some(e.to_string());
+        }
+        if gameyfin_core::executable::is_only_for_windows(&dir) {
+            return Some(gameyfin_core::runtime::NO_WINDOWS_ON_MAC.to_string());
+        }
+        (must_start && gameyfin_core::executable::has_nothing_for_a_mac(&dir))
+            .then(|| gameyfin_core::mac::NOTHING_TO_START.to_string())
+    })
+    .await;
+    problem.map_or(Ok(()), |problem| Err(CommandError::msg(problem)))
 }
 
 /// Records unpacked files, then installs them when that is switched on.
@@ -556,9 +573,8 @@ async fn record_extracted(
             }
         })
         .await;
-    let unpacked = staging.clone();
-    if let Some(problem) = off_thread(move || settle_for_mac(&unpacked)).await {
-        return fail(app, game_id, Stage::Install, title, problem).await;
+    if let Err(problem) = settle_for_mac(&staging, true).await {
+        return fail(app, game_id, Stage::Install, title, problem.to_string()).await;
     }
     library.clear_activity(game_id);
 
@@ -1101,6 +1117,21 @@ pub async fn list_executables(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_download_with_nothing_for_a_mac_is_not_installed_over_a_game() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("Manual.pdf"), b"x").unwrap();
+        assert!(settle_for_mac(&root, true).await.is_err());
+        // Nothing would be lost, so someone who knows better may go on.
+        assert!(settle_for_mac(&root, false).await.is_ok());
+
+        std::fs::write(root.join("Game.exe"), b"MZ").unwrap();
+        assert!(settle_for_mac(&root, false).await.is_err());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn storage_only_cleans_the_download_that_was_confirmed() {

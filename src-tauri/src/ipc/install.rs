@@ -8,7 +8,7 @@ use gameyfin_core::Host;
 use serde::Serialize;
 use tauri::{AppHandle, Manager, State};
 
-use super::library::{discard_download_if_asked, extract_download};
+use super::library::{discard_download_if_asked, extract_download, settle_for_mac};
 use super::{claim, contained, downloaded, file_label, notify, notify_state};
 use crate::error::{blocking, off_thread, CommandError, CommandResult, Context};
 use crate::library_state::{
@@ -439,11 +439,10 @@ async fn move_into_place(
     delete_download: Option<bool>,
 ) -> CommandResult<()> {
     let state = app.state::<AppState>();
-    if only_for_windows(source).await {
-        return Err(CommandError::msg(gameyfin_core::windows_runtime_hint()));
-    }
     let _claim = claim(&state, game_id, Activity::installing())?;
     notify_state(app, game_id);
+    // Again, as it may have failed after unpacking. A game that works is only replaced by another.
+    settle_for_mac(source, install_dir.exists()).await?;
     tracing::info!(
         game_id,
         ?source,

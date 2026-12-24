@@ -205,11 +205,11 @@ fn walk(
             if levels == 0 || (skip_excluded && EXCLUDED_DIRS.contains(&name.as_str())) {
                 continue;
             }
-            let app = (host == Host::Mac && has_extension(&path, "app"))
-                .then(|| crate::mac::bundle_program(&path))
-                .flatten();
-            if let Some(program) = app {
-                visit(program);
+            if host == Host::Mac && crate::mac::is_app_folder(&path) {
+                // A broken app starts nothing, and none of its files can stand in for it.
+                if let Some(program) = crate::mac::bundle_program(&path) {
+                    visit(program);
+                }
                 continue;
             }
             if let Err(e) = walk(host, &path, levels - 1, skip_excluded, visit) {
@@ -257,8 +257,12 @@ pub fn candidates(root: &Path, title: &str) -> std::io::Result<Vec<Candidate>> {
 
 fn candidates_on(host: Host, root: &Path, title: &str) -> std::io::Result<Vec<Candidate>> {
     // An app chosen by hand is the root itself, and a helper inside it is never the game.
-    if let Some(path) = root_app(host, root) {
-        return Ok(vec![Candidate { path, score: 0 }]);
+    if host == Host::Mac && crate::mac::is_bundle(root) {
+        let program = crate::mac::bundle_program(root);
+        return Ok(program
+            .map(|path| Candidate { path, score: 0 })
+            .into_iter()
+            .collect());
     }
     let mut candidates = Vec::new();
     walk(host, root, LAUNCH_DEPTH, true, &mut |path| {
@@ -276,22 +280,12 @@ fn candidates_on(host: Host, root: &Path, title: &str) -> std::io::Result<Vec<Ca
     Ok(candidates)
 }
 
-/// The program of the app that `root` itself is, on a Mac.
-fn root_app(host: Host, root: &Path) -> Option<PathBuf> {
-    (host == Host::Mac && crate::mac::is_bundle(root))
-        .then(|| crate::mac::bundle_program(root))
-        .flatten()
-}
-
 /// The one candidate worth launching unattended. `title` rewards a binary resembling it.
 pub fn detect(root: &Path, title: &str) -> std::io::Result<Detection> {
     detect_on(Host::current(), root, title)
 }
 
 fn detect_on(host: Host, root: &Path, title: &str) -> std::io::Result<Detection> {
-    if let Some(program) = root_app(host, root) {
-        return Ok(Detection::Confident(program));
-    }
     // GOG names the program itself, which for a DOS game is an emulator no score would pick.
     if let Some(program) = crate::gog::main_program(root).filter(|path| is_executable(host, path)) {
         return Ok(Detection::Confident(program));
@@ -367,10 +361,22 @@ fn is_only_for_windows_on(host: Host, root: &Path) -> bool {
     walked.is_ok() && windows && candidates_on(host, root, "").is_ok_and(|found| found.is_empty())
 }
 
-/// Whether a folder holds anything `host` could start, or a Windows game to be told about.
-pub(crate) fn has_something_for(host: Host, root: &Path) -> bool {
-    candidates_on(host, root, "").is_ok_and(|found| !found.is_empty())
-        || is_only_for_windows_on(host, root)
+/// Whether a folder holds an app that a Mac can start, uninstallers and the like aside.
+pub(crate) fn has_mac_app(root: &Path) -> bool {
+    let is_in_app = |path: &Path| {
+        crate::mac::is_bundle(root) || crate::mac::bundle_around(root, path).is_some()
+    };
+    candidates_on(Host::Mac, root, "")
+        .is_ok_and(|found| found.iter().any(|candidate| is_in_app(&candidate.path)))
+}
+
+/// Whether a Mac can start nothing in a folder. Elsewhere the user is left to pick a program.
+pub fn has_nothing_for_a_mac(root: &Path) -> bool {
+    has_nothing_for_a_mac_on(Host::current(), root)
+}
+
+fn has_nothing_for_a_mac_on(host: Host, root: &Path) -> bool {
+    host == Host::Mac && candidates_on(host, root, "").is_ok_and(|found| found.is_empty())
 }
 
 /// Score a file, or `None` if it is not a launch candidate at all.
@@ -915,6 +921,27 @@ mod tests {
         assert_eq!(offered.len(), 1);
         assert_eq!(offered[0].path, program);
         assert!(!is_only_for_windows_on(Host::Mac, &app));
+    }
+
+    #[test]
+    fn a_broken_app_never_offers_one_of_its_files() {
+        let t = Tree::new("broken-app");
+        t.file("Hades.app/Contents/Info.plist")
+            .file("Hades.app/Contents/Resources/start.sh")
+            .file("Hades.app/Contents/MacOS/one")
+            .file("Hades.app/Contents/MacOS/two");
+        // Seen from the folder it is in, and chosen by hand.
+        for root in [t.path().to_path_buf(), t.path().join("Hades.app")] {
+            let found = detect_on(Host::Mac, &root, "Hades").unwrap();
+            assert_eq!(found, Detection::None);
+            assert!(has_nothing_for_a_mac_on(Host::Mac, &root));
+        }
+        assert!(!has_mac_app(t.path()));
+
+        // A folder that only has the name is searched like any other.
+        t.app("Tools.app/Hades.app", "main");
+        assert!(has_mac_app(t.path()));
+        assert!(!has_nothing_for_a_mac_on(Host::Mac, t.path()));
     }
 
     #[test]

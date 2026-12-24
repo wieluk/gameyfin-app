@@ -17,7 +17,7 @@ const SEARCH_DEPTH: usize = 6;
 /// How many images and packages can sit inside each other, such as a package in an image.
 const MAX_LAYERS: usize = 4;
 
-const NOTHING_TO_START: &str = "This download holds no app that Gameyfin can start. Open it \
+pub const NOTHING_TO_START: &str = "This download holds no app that Gameyfin can start. Open it \
      yourself, then choose Installed it yourself.";
 
 const NO_APP: &str = "This installer package holds no app that Gameyfin can put in your games \
@@ -40,6 +40,11 @@ fn info(bundle: &Path) -> Info {
 
 pub(crate) fn is_bundle(dir: &Path) -> bool {
     dir.join("Contents/Info.plist").is_file() && dir.join("Contents/MacOS").is_dir()
+}
+
+/// Named as an app and built like one, though perhaps incomplete. Any folder can end in `.app`.
+pub(crate) fn is_app_folder(dir: &Path) -> bool {
+    has_extension(dir, "app") && dir.join("Contents").is_dir()
 }
 
 /// The program inside a bundle. Started directly, so it can be waited for and stopped.
@@ -67,7 +72,7 @@ pub(crate) fn bundle_around<'a>(root: &Path, program: &'a Path) -> Option<&'a Pa
         .ancestors()
         .skip(1)
         .take_while(|dir| *dir != root && dir.starts_with(root))
-        .filter(|dir| has_extension(dir, "app"))
+        .filter(|dir| is_app_folder(dir))
         .last()
 }
 
@@ -154,36 +159,71 @@ fn take_apps(unpacked: &Path, target: &Path) -> CoreResult<()> {
     Ok(())
 }
 
+/// Images and packages in a download that can still be unpacked, by content too, since games
+/// also call their own data `.pkg`.
+fn containers(dir: &Path) -> Vec<PathBuf> {
+    find(dir, &|path| {
+        (has_extension(path, "dmg") || has_extension(path, "pkg"))
+            && File::open(path)
+                .and_then(|mut file| container(&mut file))
+                .is_ok_and(|kind| kind.is_some())
+    })
+}
+
+/// Moves everything in `from` into `to`. Folders are joined, except apps, which are one thing.
+fn merge(from: &Path, to: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        let is_folder = |path: &Path| path.is_dir() && !path.is_symlink();
+        if is_folder(&target) {
+            if is_folder(&entry.path()) && !has_extension(&target, "app") {
+                merge(&entry.path(), &target)?;
+                continue;
+            }
+            std::fs::remove_dir_all(&target)?;
+        }
+        std::fs::rename(entry.path(), &target)?;
+    }
+    Ok(())
+}
+
 /// Unpacks images and packages that came inside an archive or each other, until there is an app.
-/// `unpack` puts one into the folder. What brings no app, such as DLC, is left where it is.
+/// `unpack` puts one into a folder. What brings no app, such as DLC, is left where it is.
 fn unpack_nested_with(
     dir: &Path,
     mut unpack: impl FnMut(&Path, &Path) -> CoreResult<()>,
 ) -> CoreResult<()> {
-    let mut opened = false;
+    let has_app = || crate::executable::has_mac_app(dir);
+    // Apart from the rest until complete, so half an app never passes for a whole one.
+    let work = dir.join(".unpacking");
+    let clear = || match std::fs::remove_dir_all(&work) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    };
+    clear()?;
     let mut failed: Vec<PathBuf> = Vec::new();
     let mut failure = None;
     for _ in 0..MAX_LAYERS {
-        if !find(dir, &is_bundle).is_empty() {
+        if has_app() {
             return Ok(());
         }
-        // By content too, since games also call their own data `.pkg`.
-        let containers = find(dir, &|path| {
-            (has_extension(path, "dmg") || has_extension(path, "pkg"))
-                && !failed.iter().any(|known| known == path)
-                && File::open(path)
-                    .and_then(|mut file| container(&mut file))
-                    .is_ok_and(|kind| kind.is_some())
-        });
-        if containers.is_empty() {
+        let mut waiting = containers(dir);
+        waiting.retain(|container| !failed.contains(container));
+        if waiting.is_empty() {
             break;
         }
-        for container in containers {
-            match unpack(&container, dir) {
-                // A copy that was unpacked would only double the space the game needs.
+        for container in waiting {
+            std::fs::create_dir_all(&work)?;
+            match unpack(&container, &work) {
                 Ok(()) => {
-                    std::fs::remove_file(&container)?;
-                    opened = true;
+                    let inside = container.strip_prefix(dir).unwrap_or(&container);
+                    let replaced = work.join(inside).exists();
+                    merge(&work, dir)?;
+                    // A copy that was unpacked would only double the space the game needs.
+                    if !replaced {
+                        std::fs::remove_file(&container)?;
+                    }
                 }
                 Err(e) => {
                     tracing::warn!(?container, error = %e, "could not unpack it");
@@ -191,19 +231,17 @@ fn unpack_nested_with(
                     failed.push(container);
                 }
             }
+            clear()?;
         }
     }
-    if !find(dir, &is_bundle).is_empty() {
+    if has_app() {
         return Ok(());
     }
-    if let Some(e) = failure {
-        return Err(e);
+    match failure {
+        Some(e) => Err(e),
+        None if !containers(dir).is_empty() => Err(CoreError::Other(NOTHING_TO_START.into())),
+        None => Ok(()),
     }
-    // Opening them all and finding nothing must not pass for an install.
-    if opened && !crate::executable::has_something_for(Host::Mac, dir) {
-        return Err(CoreError::Other(NOTHING_TO_START.into()));
-    }
-    Ok(())
 }
 
 /// As [`unpack_nested_with`], with this system's own tools. Nothing to do on any other.
@@ -490,42 +528,63 @@ mod tests {
         let game = t.file("Game/game.dmg", &image(b""));
         let dlc = t.file("Game/game_dlc_1.dmg", &image(b""));
         let data = t.file("Game/data.pkg", &[0; 2048]);
-        unpack_nested_with(&t.0, |container, dir| {
-            assert_eq!(dir, t.0);
+        unpack_nested_with(&t.0, |container, _| {
             if *container == dlc {
                 return Err(CoreError::Other(NO_APP.into()));
             }
             assert_eq!(*container, game);
-            t.bundle("Game.app", "Game");
+            t.bundle(".unpacking/Game.app", "Game");
+            t.file(".unpacking/Game/Manual.txt", b"x");
             Ok(())
         })
         .unwrap();
         assert!(!game.exists() && dlc.exists() && data.exists());
+        assert!(t.0.join("Game/Manual.txt").is_file(), "folders are joined");
+        assert!(!t.0.join(".unpacking").exists());
 
         // Now that there is an app, whatever else came along is left alone.
         unpack_nested_with(&t.0, |_, _| panic!("nothing to unpack")).unwrap();
     }
 
     #[test]
+    fn an_image_that_fails_halfway_leaves_no_half_app_and_can_be_tried_again() {
+        let t = Folder::new("halfway");
+        let game = t.file("game.dmg", &image(b""));
+        for _ in 0..2 {
+            let result = unpack_nested_with(&t.0, |_, _| {
+                t.bundle(".unpacking/Game.app", "Game");
+                Err(CoreError::Other("disk full".into()))
+            });
+            assert!(result.is_err());
+            assert!(game.exists() && !t.0.join("Game.app").exists());
+            assert!(!t.0.join(".unpacking").exists());
+        }
+        unpack_nested_with(&t.0, |_, _| {
+            t.bundle(".unpacking/Game.app", "Game");
+            Ok(())
+        })
+        .unwrap();
+        assert!(!game.exists() && t.0.join("Game.app/Contents/MacOS/play").is_file());
+    }
+
+    #[test]
     fn a_package_inside_an_image_is_unpacked_too() {
         let t = Folder::new("layers");
-        let outer = t.file("Game/game.dmg", &image(b""));
-        let inner = t.0.join("Install.pkg");
-        let mut package = b"xar!".to_vec();
-        package.resize(2048, 0);
+        // Named like the image it is in, which must not make it go with that.
+        let outer = t.file("Game.dmg", &image(b"outer"));
         let mut order = Vec::new();
         unpack_nested_with(&t.0, |container, _| {
-            order.push(container.to_path_buf());
-            if *container == outer {
-                t.file("Install.pkg", &package);
+            order.push(std::fs::read(container).unwrap()[..5].to_vec());
+            if order.len() == 1 {
+                t.file(".unpacking/Game.dmg", &image(b"inner"));
             } else {
-                t.bundle("Game.app", "Game");
+                t.bundle(".unpacking/Game.app", "Game");
             }
             Ok(())
         })
         .unwrap();
-        assert_eq!(order, [outer.clone(), inner.clone()]);
-        assert!(!outer.exists() && !inner.exists());
+        assert_eq!(order, [b"outer", b"inner"]);
+        assert!(!outer.exists());
     }
 
     #[test]
@@ -535,29 +594,11 @@ mod tests {
         let mut opened = 0;
         let result = unpack_nested_with(&t.0, |_, _| {
             opened += 1;
-            t.file(&format!("next/{opened}.dmg"), &image(b""));
+            t.file(&format!(".unpacking/next/{opened}.dmg"), &image(b""));
             Ok(())
         });
         assert!(result.is_err());
         assert_eq!(opened, MAX_LAYERS);
-
-        // Opened without trouble, yet only a manual came out.
-        let t = Folder::new("manual");
-        t.file("game.dmg", &image(b""));
-        let result = unpack_nested_with(&t.0, |_, _| {
-            t.file("Manual.txt", b"x");
-            Ok(())
-        });
-        assert!(result.is_err());
-
-        // A Windows game is left for the caller, who names that as the reason.
-        let t = Folder::new("windows");
-        t.file("game.dmg", &image(b""));
-        unpack_nested_with(&t.0, |_, _| {
-            t.file("Game.exe", b"MZ");
-            Ok(())
-        })
-        .unwrap();
     }
 
     /// Runs one of the system's packing tools. `hdiutil` is at times busy, and then works again.

@@ -22,10 +22,11 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const OUT = join(ROOT, "build");
 const BUNDLE_DIR = join(ROOT, "target", "release", "bundle");
 
-/** Bundle types worth attempting per platform. Must match `bundle.targets` in tauri.conf.json. */
+/** Bundle types worth attempting per platform. Must match `bundle.targets` in Tauri's config. */
 const BUNDLES = {
   linux: ["deb", "rpm"],
   win32: ["nsis"],
+  darwin: ["app", "dmg"],
 };
 
 const platform = process.platform;
@@ -90,7 +91,7 @@ if (!existsSync(BUNDLE_DIR)) {
 rmSync(OUT, { recursive: true, force: true });
 mkdirSync(OUT, { recursive: true });
 
-const INSTALLER = /\.(deb|rpm|exe)$/i;
+const INSTALLER = /\.(deb|rpm|exe|dmg)$/i;
 const collected = [];
 const stale = [];
 

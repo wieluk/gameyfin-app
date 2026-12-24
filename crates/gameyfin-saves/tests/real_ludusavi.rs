@@ -13,6 +13,11 @@ use gameyfin_saves::{resolve, GameIdentity, Ludusavi, TitleMatch};
 /// Steam AppID for Celeste, a stable, long-standing manifest entry.
 const CELESTE_APP_ID: u32 = 504230;
 
+/// A skipped test reads as a passed one, so nothing may be skipped there.
+fn in_ci() -> bool {
+    std::env::var_os("CI").is_some()
+}
+
 fn binary() -> Option<PathBuf> {
     let triple = if cfg!(windows) {
         "x86_64-pc-windows-msvc.exe"
@@ -24,11 +29,7 @@ fn binary() -> Option<PathBuf> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../src-tauri/binaries")
         .join(format!("ludusavi-{triple}"));
-    // A skipped test reads as a passed one, so CI has to have it.
-    assert!(
-        path.exists() || std::env::var_os("CI").is_none(),
-        "no bundled ludusavi at {path:?}"
-    );
+    assert!(path.exists() || !in_ci(), "no bundled ludusavi at {path:?}");
     path.exists().then_some(path)
 }
 
@@ -43,23 +44,21 @@ fn shared_config_dir() -> Option<&'static PathBuf> {
         std::fs::create_dir_all(&dir).expect("create shared config dir");
 
         // Fetched once before any test races for it. A cached one is left alone.
-        let status = std::process::Command::new(&binary)
-            .args(["--config", &dir.to_string_lossy(), "manifest", "update"])
-            .output();
-        match status {
-            Ok(out) if out.status.success() => Some(dir),
-            Ok(out) => {
-                eprintln!(
-                    "manifest update failed: {}",
-                    String::from_utf8_lossy(&out.stderr)
-                );
-                None
+        let mut problem = String::new();
+        for _ in 0..3 {
+            let out = std::process::Command::new(&binary)
+                .args(["--config", &dir.to_string_lossy(), "manifest", "update"])
+                .output()
+                .unwrap_or_else(|e| panic!("could not run {binary:?}: {e}"));
+            if out.status.success() {
+                return Some(dir);
             }
-            Err(e) => {
-                eprintln!("could not run ludusavi: {e}");
-                None
-            }
+            problem = String::from_utf8_lossy(&out.stderr).into_owned();
         }
+        // Skipping is only for working offline.
+        assert!(!in_ci(), "manifest update failed: {problem}");
+        eprintln!("manifest update failed: {problem}");
+        None
     })
     .as_ref()
 }
