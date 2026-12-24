@@ -55,22 +55,12 @@ const EMPTY: Record<SaveScope, { title: string; text: string }> = {
 };
 
 const SCOPE_KEY = "gameyfin.saves.scope";
-/** The two switches the scope used to be, read once so an existing choice carries over. */
-const OLD_SCOPE_KEYS = ["gameyfin.saves.show-all", "gameyfin.saves.show-all-games"] as const;
 
 const SCOPES: [SaveScope, string][] = [
   ["installed", "Installed"],
   ["with-saves", "With saves"],
   ["all", "All games"],
 ];
-
-function storedScope(): SaveScope {
-  const [allSaves, allGames] = OLD_SCOPE_KEYS.map((key) => readStored(key, false));
-  return readStored<SaveScope>(
-    SCOPE_KEY,
-    allGames ? "all" : allSaves ? "with-saves" : "installed",
-  );
-}
 
 const DESTINATION: Record<string, string> = {
   server: "the Gameyfin server",
@@ -81,7 +71,7 @@ const DESTINATION: Record<string, string> = {
 export function SavesView() {
   const invalidate = useInvalidate();
   const settings = useAppSettings();
-  const [scope, setScope] = useState<SaveScope>(storedScope);
+  const [scope, setScope] = useState(() => readStored<SaveScope>(SCOPE_KEY, "installed"));
   const [query, setQuery] = useState("");
   const overview = useSaveOverview(scope);
   const all = overview.data ?? [];

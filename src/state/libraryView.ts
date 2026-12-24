@@ -96,13 +96,8 @@ function savedPart(view: Partial<SavedView>): SavedView {
 }
 
 function load(): SavedView {
-  // The legacy `presence` filter: only its "installed" value maps onto the checkbox.
-  const { presence, ...stored } = readStored<Partial<SavedView> & { presence?: string }>(STORAGE_KEY, {});
-  return savedPart({
-    installedOnly: presence === "installed",
-    ...stored,
-    facets: { ...NO_FACETS, ...stored.facets },
-  });
+  const stored = readStored<Partial<SavedView>>(STORAGE_KEY, {});
+  return savedPart({ ...stored, facets: { ...NO_FACETS, ...stored.facets } });
 }
 
 export const useLibraryView = create<LibraryView>((set, get) => {

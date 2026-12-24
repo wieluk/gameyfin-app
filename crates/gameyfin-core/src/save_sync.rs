@@ -26,7 +26,6 @@ pub struct LocalSaveState {
     #[serde(default)]
     pub custom_paths: Vec<String>,
     /// The version this machine last restored from or uploaded, as the store names it.
-    #[serde(deserialize_with = "gameyfin_api::saves::lenient_optional_id")]
     pub last_synced_save_id: Option<String>,
     /// Content hash of the last backup taken here.
     pub last_backup_hash: Option<String>,
@@ -992,16 +991,6 @@ mod first_start_tests {
 
         version.platform = "WINDOWS".into();
         assert!(restorable_here(&version, &on(Some("laptop"))));
-    }
-
-    #[test]
-    fn a_record_from_before_declines_were_per_version_still_loads() {
-        // The legacy permanent flag is dropped, so that PC is asked once more.
-        let old: LocalSaveState =
-            serde_json::from_str(r#"{"ludusaviTitle":"Celeste","pullOfferAnswered":true}"#)
-                .unwrap();
-        assert_eq!(Some("Celeste".to_string()), old.ludusavi_title);
-        assert_eq!(None, old.pull_offer_declined);
     }
 }
 

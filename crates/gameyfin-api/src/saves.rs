@@ -81,7 +81,7 @@ fn lenient_id<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::E
     Value::deserialize(deserializer).map(id_text)
 }
 
-pub fn lenient_optional_id<'de, D: Deserializer<'de>>(
+fn lenient_optional_id<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<String>, D::Error> {
     Ok(Option::<Value>::deserialize(deserializer)?.map(id_text))

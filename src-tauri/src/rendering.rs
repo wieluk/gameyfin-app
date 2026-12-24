@@ -21,8 +21,6 @@ struct Prefs {
     software: bool,
     /// Set by a start that died before drawing, rather than chosen.
     fell_back: bool,
-    /// A fallback from before the NVIDIA fix got its one more try with it.
-    nvidia_retried: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, ts_rs::TS)]
@@ -44,7 +42,7 @@ struct Startup {
     dir: PathBuf,
     gpu: bool,
     from_environment: bool,
-    /// What to keep for the next start: a fallback after a crash, or a retry on NVIDIA.
+    /// What to keep for the next start: a fallback after a crash.
     persist: Option<Prefs>,
     boot: Option<String>,
 }
@@ -57,29 +55,16 @@ struct Decision {
     prefs: Prefs,
     /// The last start died before drawing, on this boot.
     crashed: bool,
-    /// An NVIDIA machine that fell back without the fix tries the GPU once more.
-    retry: bool,
 }
 
 /// A marker from an earlier boot only means the machine went down with a hidden window.
-fn decide(mut prefs: Prefs, pending: Option<&str>, boot: Option<&str>, nvidia: bool) -> Decision {
+fn decide(mut prefs: Prefs, pending: Option<&str>, boot: Option<&str>) -> Decision {
     let crashed = !prefs.software && pending.is_some_and(|p| p.trim() == boot.unwrap_or(""));
-    let retry = !crashed && nvidia && prefs.software && prefs.fell_back && !prefs.nvidia_retried;
     if crashed {
         prefs.software = true;
         prefs.fell_back = true;
-    } else if retry {
-        prefs = Prefs {
-            software: false,
-            fell_back: false,
-            nvidia_retried: true,
-        };
     }
-    Decision {
-        prefs,
-        crashed,
-        retry,
-    }
+    Decision { prefs, crashed }
 }
 
 /// The proprietary driver, whose module the sandbox can see too.
@@ -112,7 +97,7 @@ pub fn prepare(dir: PathBuf) {
         return;
     }
     let nvidia = nvidia_loaded();
-    let startup = start(dir, std::env::var_os(ENV), boot_id(), nvidia);
+    let startup = start(dir, std::env::var_os(ENV), boot_id());
     if !startup.gpu && !startup.from_environment {
         std::env::set_var(ENV, "1");
     }
@@ -126,12 +111,7 @@ pub fn prepare(dir: PathBuf) {
 }
 
 /// [`prepare`] without the process-wide parts, so a crashed start can be replayed in a test.
-fn start(
-    dir: PathBuf,
-    env: Option<std::ffi::OsString>,
-    boot: Option<String>,
-    nvidia: bool,
-) -> Startup {
+fn start(dir: PathBuf, env: Option<std::ffi::OsString>, boot: Option<String>) -> Startup {
     if let Some(value) = env {
         let gpu = value == "0";
         tracing::info!(gpu, "{ENV} is set outside the app");
@@ -145,22 +125,14 @@ fn start(
     }
 
     let pending = std::fs::read_to_string(dir.join(PENDING_FILE)).ok();
-    let decision = decide(
-        read_prefs(&dir),
-        pending.as_deref(),
-        boot.as_deref(),
-        nvidia,
-    );
+    let decision = decide(read_prefs(&dir), pending.as_deref(), boot.as_deref());
     let gpu = !decision.prefs.software;
-    if decision.retry {
-        tracing::info!("trying the GPU again on NVIDIA, now with explicit sync off");
-    }
     tracing::info!(gpu, "renderer chosen");
     Startup {
         dir,
         gpu,
         from_environment: false,
-        persist: (decision.crashed || decision.retry).then_some(decision.prefs),
+        persist: decision.crashed.then_some(decision.prefs),
         boot,
     }
 }
@@ -247,7 +219,6 @@ pub async fn set_gpu_rendering(on: bool) -> CommandResult<Option<RenderingStatus
         Prefs {
             software: !on,
             fell_back: false,
-            ..read_prefs(&startup.dir)
         },
     )
     .map_err(|e| crate::error::CommandError::Message(format!("could not save: {e}")))?;
@@ -268,21 +239,20 @@ mod tests {
 
     #[test]
     fn a_clean_last_start_keeps_the_gpu() {
-        let decision = decide(Prefs::default(), None, BOOT, false);
+        let decision = decide(Prefs::default(), None, BOOT);
         assert!(!decision.crashed);
         assert!(!decision.prefs.software);
     }
 
     #[test]
     fn a_start_that_died_on_this_boot_falls_back() {
-        let decision = decide(Prefs::default(), Some("boot-a\n"), BOOT, false);
+        let decision = decide(Prefs::default(), Some("boot-a\n"), BOOT);
         assert!(decision.crashed);
         assert_eq!(
             decision.prefs,
             Prefs {
                 software: true,
                 fell_back: true,
-                nvidia_retried: false
             }
         );
     }
@@ -290,7 +260,7 @@ mod tests {
     #[test]
     fn a_marker_from_an_earlier_boot_is_a_shutdown_not_a_crash() {
         // Started hidden in the tray, never drawn, then the machine was turned off.
-        let decision = decide(Prefs::default(), Some("boot-old"), BOOT, false);
+        let decision = decide(Prefs::default(), Some("boot-old"), BOOT);
         assert!(!decision.crashed);
         assert!(!decision.prefs.software);
     }
@@ -301,14 +271,14 @@ mod tests {
             software: true,
             ..Prefs::default()
         };
-        let decision = decide(chosen, Some("boot-a"), BOOT, false);
+        let decision = decide(chosen, Some("boot-a"), BOOT);
         assert!(!decision.crashed);
         assert_eq!(decision.prefs, chosen);
     }
 
     #[test]
     fn without_a_boot_id_any_leftover_marker_counts() {
-        assert!(decide(Prefs::default(), Some(""), None, false).crashed);
+        assert!(decide(Prefs::default(), Some(""), None).crashed);
     }
 
     fn scratch(name: &str) -> PathBuf {
@@ -324,7 +294,7 @@ mod tests {
 
     /// A start of the copy that keeps running, which reaches Tauri's setup.
     fn run(dir: &Path) -> Startup {
-        let startup = start(dir.to_path_buf(), None, boot(), false);
+        let startup = start(dir.to_path_buf(), None, boot());
         arm(&startup);
         startup
     }
@@ -334,7 +304,7 @@ mod tests {
         let dir = scratch("duplicate");
         settle(&run(&dir));
         // Launched again while running: it exits from the single-instance check, skipping exit handlers.
-        start(dir.clone(), None, boot(), false);
+        start(dir.clone(), None, boot());
         assert!(run(&dir).gpu);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -344,7 +314,7 @@ mod tests {
         let dir = scratch("double-click");
         let first = run(&dir);
         // Sees the first copy's mark before it drew, and would read it as a crash.
-        assert!(!start(dir.clone(), None, boot(), false).gpu);
+        assert!(!start(dir.clone(), None, boot()).gpu);
         settle(&first);
         assert!(run(&dir).gpu);
         let _ = std::fs::remove_dir_all(&dir);
@@ -383,58 +353,11 @@ mod tests {
     #[test]
     fn the_environment_wins_and_touches_nothing() {
         let dir = scratch("env");
-        let startup = start(dir.clone(), Some("1".into()), boot(), false);
+        let startup = start(dir.clone(), Some("1".into()), boot());
         arm(&startup);
         assert!(!startup.gpu && startup.from_environment);
-        assert!(start(dir.clone(), Some("0".into()), boot(), false).gpu);
+        assert!(start(dir.clone(), Some("0".into()), boot()).gpu);
         assert!(!dir.exists());
-    }
-
-    #[test]
-    fn a_fallback_from_before_the_nvidia_fix_gets_one_more_try() {
-        let dir = scratch("nvidia");
-        let start_on = |nvidia| {
-            let startup = start(dir.clone(), None, boot(), nvidia);
-            arm(&startup);
-            startup
-        };
-        write_prefs(
-            &dir,
-            Prefs {
-                software: true,
-                fell_back: true,
-                ..Prefs::default()
-            },
-        )
-        .unwrap();
-        // Not on another GPU: what fell back stays in software there.
-        assert!(!start_on(false).gpu);
-        assert!(start_on(true).gpu);
-        // That try died too, so software stays for good.
-        assert!(!start_on(true).gpu);
-        assert!(!start_on(true).gpu);
-        assert!(read_prefs(&dir).nvidia_retried);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_retry_that_draws_keeps_the_gpu() {
-        let dir = scratch("nvidia-drew");
-        write_prefs(
-            &dir,
-            Prefs {
-                software: true,
-                fell_back: true,
-                ..Prefs::default()
-            },
-        )
-        .unwrap();
-        let retry = start(dir.clone(), None, boot(), true);
-        arm(&retry);
-        settle(&retry);
-        let next = start(dir.clone(), None, boot(), true);
-        assert!(next.gpu && next.persist.is_none());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -444,7 +367,6 @@ mod tests {
         let prefs = Prefs {
             software: true,
             fell_back: true,
-            nvidia_retried: true,
         };
         write_prefs(&dir, prefs).unwrap();
         assert_eq!(read_prefs(&dir), prefs);

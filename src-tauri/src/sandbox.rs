@@ -117,27 +117,6 @@ pub fn set_autostart(app: &tauri::AppHandle, enabled: bool) -> CommandResult<()>
     Ok(())
 }
 
-/// Replaces an entry an older version wrote with the path inside the sandbox.
-pub fn repair_autostart(app: &tauri::AppHandle) {
-    if !gameyfin_core::runtime::in_flatpak() {
-        return;
-    }
-    let broken = entry_file(app)
-        .ok()
-        .and_then(|file| std::fs::read_to_string(file).ok())
-        .is_some_and(|text| names_the_sandbox(&text));
-    if broken {
-        match set_autostart(app, true) {
-            Ok(()) => tracing::info!("repaired the entry that starts Gameyfin at login"),
-            Err(e) => tracing::warn!("could not repair the entry that starts Gameyfin: {e}"),
-        }
-    }
-}
-
-fn names_the_sandbox(entry: &str) -> bool {
-    entry.lines().any(|line| line.starts_with("Exec=/app/"))
-}
-
 /// Where the plugin puts it, so its own `disable` still finds it.
 fn entry_file(app: &tauri::AppHandle) -> CommandResult<PathBuf> {
     Ok(crate::integrations::home()?
@@ -206,9 +185,5 @@ mod tests {
     fn a_login_starts_the_flatpak_through_flatpak() {
         let entry = entry("org.gameyfin.gameyfin-app");
         assert!(entry.contains("Exec=/usr/bin/flatpak run org.gameyfin.gameyfin-app --hidden\n"));
-        assert!(!names_the_sandbox(&entry));
-        assert!(names_the_sandbox(
-            "[Desktop Entry]\nExec=/app/bin/gameyfin-app --hidden\n"
-        ));
     }
 }
