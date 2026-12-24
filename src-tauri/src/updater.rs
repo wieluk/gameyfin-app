@@ -538,12 +538,15 @@ async fn self_install(app: &AppHandle) -> CommandResult<UpdateOutcome> {
 }
 
 /// Runs on the host. Waits for this sandbox to close, or the new copy hands over to it.
-const FLATPAK_RELAUNCH: &str = r#"i=0
-while [ "$i" -lt 50 ] && flatpak ps --columns=application | grep -qx "$1"; do
-  sleep 0.2
-  i=$((i + 1))
-done
-exec flatpak run "$1""#;
+/// In the background: `flatpak-spawn` keeps the sandbox open until the script returns.
+const FLATPAK_RELAUNCH: &str = r#"{
+  i=0
+  while [ "$i" -lt 50 ] && flatpak ps --columns=application | grep -qx "$1"; do
+    sleep 0.2
+    i=$((i + 1))
+  done
+  exec flatpak run "$1"
+} &"#;
 
 /// Starts the updated copy. Async, so the exit handlers release the single-instance lock.
 #[tauri::command]
@@ -567,6 +570,22 @@ pub async fn restart_app(app: tauri::AppHandle) -> CommandResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_relaunch_script_does_not_hold_the_sandbox_open() {
+        // Stands in for the host's flatpak, where this app never closes.
+        let script = format!("flatpak() {{ echo org.example.App; }}\n{FLATPAK_RELAUNCH}");
+        let started = std::time::Instant::now();
+        let status = std::process::Command::new("sh")
+            .args(["-c", &script, "sh", "org.example.App"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
 
     #[test]
     fn a_release_is_announced_once() {
