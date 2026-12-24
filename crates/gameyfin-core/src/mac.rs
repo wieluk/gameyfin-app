@@ -262,7 +262,7 @@ mod tools {
     use std::ffi::OsStr;
     use std::io::Write;
     use std::path::{Path, PathBuf};
-    use std::process::{Command, Stdio};
+    use std::process::{Command, Output, Stdio};
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use crate::error::{CoreError, CoreResult};
@@ -285,6 +285,24 @@ mod tools {
         )))
     }
 
+    /// One try at opening an image below `dir`.
+    fn open(image: &Path, dir: &Path) -> std::io::Result<Output> {
+        let mut child = Command::new("/usr/bin/hdiutil")
+            .args(["attach", "-readonly", "-nobrowse", "-noautoopen"])
+            .arg("-mountrandom")
+            .arg(dir)
+            .arg(image)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        // Declines a licence shown on opening: agreeing to one is up to the user.
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(b"qn\n");
+        }
+        child.wait_with_output()
+    }
+
     /// An attached image, detached on drop.
     struct Mounted {
         dir: PathBuf,
@@ -305,20 +323,16 @@ mod tools {
                 volumes: Vec::new(),
             };
 
-            let mut child = Command::new("/usr/bin/hdiutil")
-                .args(["attach", "-readonly", "-nobrowse", "-noautoopen"])
-                .arg("-mountrandom")
-                .arg(&mounted.dir)
-                .arg(image)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .spawn()?;
-            // Declines a licence shown on opening: agreeing to one is up to the user.
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(b"qn\n");
+            let mut output = open(image, &mounted.dir)?;
+            for _ in 0..4 {
+                // `hdiutil` is at times busy, and then works again.
+                let reason = String::from_utf8_lossy(&output.stderr);
+                if output.status.success() || !reason.contains("temporarily unavailable") {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                output = open(image, &mounted.dir)?;
             }
-            let output = child.wait_with_output()?;
             mounted.volumes = std::fs::read_dir(&mounted.dir)?
                 .flatten()
                 .map(|entry| entry.path())
