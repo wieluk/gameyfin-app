@@ -11,6 +11,8 @@ mod images;
 mod integrations;
 mod ipc;
 mod library_state;
+#[cfg(target_os = "macos")]
+mod menu;
 mod notify;
 mod open;
 mod persist;
@@ -249,6 +251,8 @@ pub fn run() {
         .manage(AppState::default())
         .manage(notify::Inbox::default())
         .setup(move |app| {
+            #[cfg(target_os = "macos")]
+            menu::install(app.handle())?;
             tray::install(app.handle())?;
             tray::guard_window(app.handle());
             // Early, while the launcher's token is still fresh.
@@ -379,6 +383,11 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building Gameyfin")
         .run(|_app, event| {
+            // A click on the Dock icon, which is how a Mac brings a hidden window back.
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen { .. } = event {
+                tray::reveal(_app, None);
+            }
             if let tauri::RunEvent::Exit = event {
                 rendering::settled();
             }

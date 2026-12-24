@@ -1,5 +1,5 @@
 import { DraftArea, DraftInput, FormField, SwitchField } from "@/components/ui";
-import { isWindows } from "@/lib/platform";
+import { isMac, usesProton } from "@/lib/platform";
 import { useAppSettings } from "@/lib/queries";
 import { Section, useSettingSaver } from "./controls";
 
@@ -41,12 +41,16 @@ export function AutomationSection() {
 
       <SwitchField
         label="Install automatically when a download finishes"
-        hint="Install games when their download finishes, running Inno Setup and NSIS installers silently."
+        hint={
+          isMac
+            ? "Install games when their download finishes."
+            : "Install games when their download finishes, running Inno Setup and NSIS installers silently."
+        }
         checked={autoInstall}
         onChange={(next) => save({ autoInstall: next })}
       />
       {/* Wine's sound is switched off for the installer alone; Windows has no such switch. */}
-      {!isWindows && (
+      {usesProton && (
         <SwitchField
           label="Mute installers"
           hint="Run Windows installers without sound, so a repack's music stays quiet. The game keeps its sound."
@@ -61,30 +65,34 @@ export function AutomationSection() {
         checked={settings.data?.deleteDownloadAfterInstall ?? false}
         onChange={(next) => save({ deleteDownloadAfterInstall: next })}
       />
-      <FormField
-        label="Inno Setup options"
-        htmlFor="inno-setup-arguments"
-        hint="Silent install switches for Inno Setup, used by automatic installs and by Install silently. Empty for the default."
-      >
-        <DraftInput
-          id="inno-setup-arguments"
-          mono
-          stored={settings.data?.innoSetupArguments}
-          onCommit={(innoSetupArguments) => save({ innoSetupArguments })}
-        />
-      </FormField>
-      <FormField
-        label="NSIS options"
-        htmlFor="nsis-arguments"
-        hint="Silent install switches for NSIS, used by automatic installs and by Install silently. Empty for the default."
-      >
-        <DraftInput
-          id="nsis-arguments"
-          mono
-          stored={settings.data?.nsisArguments}
-          onCommit={(nsisArguments) => save({ nsisArguments })}
-        />
-      </FormField>
+      {!isMac && (
+        <>
+          <FormField
+            label="Inno Setup options"
+            htmlFor="inno-setup-arguments"
+            hint="Silent install switches for Inno Setup, used by automatic installs and by Install silently. Empty for the default."
+          >
+            <DraftInput
+              id="inno-setup-arguments"
+              mono
+              stored={settings.data?.innoSetupArguments}
+              onCommit={(innoSetupArguments) => save({ innoSetupArguments })}
+            />
+          </FormField>
+          <FormField
+            label="NSIS options"
+            htmlFor="nsis-arguments"
+            hint="Silent install switches for NSIS, used by automatic installs and by Install silently. Empty for the default."
+          >
+            <DraftInput
+              id="nsis-arguments"
+              mono
+              stored={settings.data?.nsisArguments}
+              onCommit={(nsisArguments) => save({ nsisArguments })}
+            />
+          </FormField>
+        </>
+      )}
       <FormField
         label="Never offer these executables"
         htmlFor="ignored-executables"

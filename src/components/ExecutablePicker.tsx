@@ -3,6 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { Alert } from "@/components/Alert";
 import { Button, FormField, Select } from "@/components/ui";
 import { backend } from "@/lib/backend";
+import { programLabel } from "@/lib/platform";
 import { keys, useInvalidate } from "@/lib/queries";
 import { useAction } from "@/lib/useAction";
 
@@ -63,10 +64,10 @@ export function ExecutablePicker({
             {executables.isLoading ? "Scanning…" : "Choose an executable…"}
           </option>
           {/* Kept in the list so the box is not blank about a file that is gone. */}
-          {missing && <option value={chosen as string}>{chosen} (missing)</option>}
+          {missing && <option value={chosen as string}>{programLabel(chosen as string)} (missing)</option>}
           {listed.map((exe) => (
             <option key={exe} value={exe}>
-              {exe}
+              {programLabel(exe)}
             </option>
           ))}
         </Select>

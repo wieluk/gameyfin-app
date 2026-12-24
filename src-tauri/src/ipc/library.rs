@@ -526,6 +526,15 @@ pub async fn extract_download(
     Ok(())
 }
 
+/// Opens the disk images an archive brought, and says when the game cannot run on a Mac.
+fn settle_for_mac(dir: &Path) -> Option<String> {
+    if let Err(e) = gameyfin_core::mac::unpack_nested(dir) {
+        return Some(e.to_string());
+    }
+    gameyfin_core::executable::is_only_for_windows(dir)
+        .then(|| gameyfin_core::runtime::NO_WINDOWS_ON_MAC.to_string())
+}
+
 /// Records unpacked files, then installs them when that is switched on.
 async fn record_extracted(
     app: &AppHandle,
@@ -547,6 +556,10 @@ async fn record_extracted(
             }
         })
         .await;
+    let unpacked = staging.clone();
+    if let Some(problem) = off_thread(move || settle_for_mac(&unpacked)).await {
+        return fail(app, game_id, Stage::Install, title, problem).await;
+    }
     library.clear_activity(game_id);
 
     if app.state::<AppState>().settings().auto_install {
@@ -1015,7 +1028,8 @@ pub async fn set_game_executable(
         .record(game_id)
         .install_dir
         .ok_or_else(|| CommandError::msg("This game is not installed."))?;
-    let relative = relative_choice(&dir, &executable)?;
+    let chosen = program_of(Path::new(&executable));
+    let relative = relative_choice(&dir, &chosen.to_string_lossy())?;
     if !super::contained(&dir, &relative)?.is_file() {
         return Err(CommandError::msg(format!("{executable} is not a file.")));
     }
@@ -1025,6 +1039,14 @@ pub async fn set_game_executable(
         .await;
     notify(&app);
     Ok(())
+}
+
+/// The program behind a chosen file. A Mac's file picker answers with the whole app.
+fn program_of(chosen: &Path) -> PathBuf {
+    let app = cfg!(target_os = "macos") && chosen.extension().is_some_and(|e| e == "app");
+    app.then(|| gameyfin_core::mac::bundle_program(chosen))
+        .flatten()
+        .unwrap_or_else(|| chosen.to_path_buf())
 }
 
 /// The path to store for a chosen file, relative since the folder can move.

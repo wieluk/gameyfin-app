@@ -3,7 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 
 import { Button, FormField, Radio, Select, SwitchField, TextField, TextInput } from "@/components/ui";
 import { backend } from "@/lib/backend";
-import { isWindows } from "@/lib/platform";
+import { usesProton } from "@/lib/platform";
 import { formatBytes, formatRelative, plural } from "@/lib/format";
 import { keys, useAppSettings, useInvalidate, useSaveToolStatus } from "@/lib/queries";
 import { useAction } from "@/lib/useAction";
@@ -141,7 +141,7 @@ function FolderFields({ onChanged }: { onChanged?: () => void }) {
         <TextInput mono placeholder="No folder chosen" readOnly value={folder} />
         <Button onClick={() => void browse()}>Browse…</Button>
       </div>
-      {!isWindows && (
+      {usesProton && (
         <p className={HINT}>In the Flatpak build the folder has to be inside your home directory.</p>
       )}
     </div>

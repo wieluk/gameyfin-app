@@ -41,6 +41,12 @@ const SIDECARS = {
         member: "ludusavi.exe",
         sha256: "f47a8ad8c708f01d2eb124704973beffab205e292f5287a10fc4a101f8d68706",
       },
+      "darwin-arm64": {
+        triple: "aarch64-apple-darwin",
+        asset: (v) => `ludusavi-v${v}-mac.tar.gz`,
+        member: "ludusavi",
+        sha256: "5787e64d4c795180ab485535cae0b0ef6ee14d4fbe3813797a86913a37cc47f1",
+      },
     },
     // Ask the binary rather than trusting its presence, so a version bump replaces the old build.
     installed: (binary) => {

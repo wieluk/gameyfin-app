@@ -1,5 +1,5 @@
 name: Bundle
-description: Builds the app with tauri-action. Shared by the Linux and Windows bundle jobs in release.yml.
+description: Builds the app with tauri-action. Shared by the bundle jobs in release.yml.
 
 inputs:
   github-token:
@@ -10,6 +10,10 @@ inputs:
   signing-key-password:
     required: false
     default: ""
+  upload:
+    description: Whether a tag run adds the packages to the draft release.
+    required: false
+    default: "true"
 
 runs:
   using: composite
@@ -58,7 +62,7 @@ runs:
         TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ inputs.signing-key-password }}
       with:
         args: ${{ github.event_name == 'pull_request' && '--config pr-build.json' || '' }}
-        tagName: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
+        tagName: ${{ inputs.upload == 'true' && startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
         releaseName: gameyfin-app ${{ github.ref_name }}
         releaseDraft: true
         releaseAssetNamePattern: gameyfin-app_[version]_[arch][setup][ext]

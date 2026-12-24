@@ -10,6 +10,11 @@ game's card in **Library** and on its row in **Installed**.
 With save sync on, a newer save from another PC is restored before the game starts and your
 save is backed up after it closes. See [Save sync](saves.md).
 
+## Mac
+
+Gameyfin starts Mac games directly. Windows games do not run on a Mac yet. Games made for Intel
+Macs need Rosetta, which macOS offers to install.
+
 ## Windows games on Linux
 
 Gameyfin runs Windows games the way Steam does. You do not need Steam installed.

@@ -2,6 +2,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::host::Host;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WindowsRuntime {
     /// umu-launcher running a Proton build inside the Steam Runtime container.
@@ -60,6 +62,9 @@ fn extra_search_dirs() -> Vec<PathBuf> {
         PathBuf::from("/app/bin"),
         PathBuf::from("/var/lib/flatpak/exports/bin"),
     ];
+    if cfg!(target_os = "macos") {
+        dirs.push(PathBuf::from("/opt/homebrew/bin"));
+    }
     if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
         dirs.push(home.join(".local/bin"));
         dirs.push(home.join(".local/share/flatpak/exports/bin"));
@@ -311,8 +316,19 @@ pub fn install_command(package: &str) -> String {
     }
 }
 
+/// Said wherever a Mac meets a Windows program.
+pub const NO_WINDOWS_ON_MAC: &str =
+    "This is a Windows game. Gameyfin cannot run Windows games on a Mac yet.";
+
 /// What to say when neither Proton nor Wine could be set up.
 pub fn windows_runtime_hint() -> String {
+    windows_runtime_hint_on(Host::current())
+}
+
+fn windows_runtime_hint_on(host: Host) -> String {
+    if !host.runs_windows_programs() {
+        return NO_WINDOWS_ON_MAC.to_string();
+    }
     format!(
         "Windows games need Proton or Wine, and Gameyfin could not set up either. Check the \
          connection and try again. Proton also needs python3 3.10 or newer: {}.",
@@ -369,8 +385,9 @@ mod tests {
 
     #[test]
     fn the_hint_names_something_to_install() {
-        let hint = windows_runtime_hint();
+        let hint = windows_runtime_hint_on(Host::Linux);
         assert!(hint.contains("python3"), "got: {hint}");
+        assert_eq!(windows_runtime_hint_on(Host::Mac), NO_WINDOWS_ON_MAC);
     }
 
     #[test]

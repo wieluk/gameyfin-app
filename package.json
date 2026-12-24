@@ -103,7 +103,8 @@
       "rustup",
       "Scumm",
       "Syncthing",
-      "Winetricks"
+      "Winetricks",
+      "xattr"
     ],
     "useGitignore": true
   },

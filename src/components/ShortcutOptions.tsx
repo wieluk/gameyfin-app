@@ -4,7 +4,7 @@ import { useQuery } from "@tanstack/react-query";
 import { Alert } from "@/components/Alert";
 import { Button } from "@/components/ui";
 import { backend, type ShortcutLocation } from "@/lib/backend";
-import { isWindows } from "@/lib/platform";
+import { isMac, isWindows } from "@/lib/platform";
 import { useAction } from "@/lib/useAction";
 
 /** Where a game can be started from. Shortcuts go through Gameyfin, so playtime still counts. */
@@ -39,6 +39,8 @@ export function ShortcutOptions({
 
   const data = status.data;
   const size = inline ? "md" : "sm";
+  // Only Steam takes a shortcut on a Mac so far.
+  if (isMac && !data?.steamAvailable) return null;
 
   return (
     <div>
@@ -51,22 +53,26 @@ export function ShortcutOptions({
           Add to
         </span>
         <div className="flex flex-wrap gap-1.5">
-          <Toggle
-            size={size}
-            label={isWindows ? "Start menu" : "Applications menu"}
-            on={data?.menu ?? false}
-            busy={busy === "menu"}
-            disabled={!data}
-            onClick={() => void toggle("menu", !data?.menu)}
-          />
-          <Toggle
-            size={size}
-            label="Desktop"
-            on={data?.desktop ?? false}
-            busy={busy === "desktop"}
-            disabled={!data}
-            onClick={() => void toggle("desktop", !data?.desktop)}
-          />
+          {!isMac && (
+            <>
+              <Toggle
+                size={size}
+                label={isWindows ? "Start menu" : "Applications menu"}
+                on={data?.menu ?? false}
+                busy={busy === "menu"}
+                disabled={!data}
+                onClick={() => void toggle("menu", !data?.menu)}
+              />
+              <Toggle
+                size={size}
+                label="Desktop"
+                on={data?.desktop ?? false}
+                busy={busy === "desktop"}
+                disabled={!data}
+                onClick={() => void toggle("desktop", !data?.desktop)}
+              />
+            </>
+          )}
           {data?.steamAvailable && (
             <Toggle
               size={size}

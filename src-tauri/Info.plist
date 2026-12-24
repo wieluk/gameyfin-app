@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Merged into the Mac app's own. A home server is often plain http, which is refused by default. -->
+<plist version="1.0">
+<dict>
+  <key>NSAppTransportSecurity</key>
+  <dict>
+    <key>NSAllowsArbitraryLoads</key>
+    <true/>
+  </dict>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>Gameyfin connects to your server, which can be in your home network.</string>
+  <!-- macOS asks in Gameyfin's name for the games it starts, and ends them without these. -->
+  <key>NSMicrophoneUsageDescription</key>
+  <string>A game you started wants to use the microphone.</string>
+  <key>NSCameraUsageDescription</key>
+  <string>A game you started wants to use the camera.</string>
+</dict>
+</plist>

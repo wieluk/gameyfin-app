@@ -1,8 +1,8 @@
 # gameyfin-app
 
-gameyfin-app is a client for [Gameyfin](https://github.com/gameyfin/gameyfin) on Windows and Linux.
-Browse your server's library, download and install games, play them, and keep your saves
-in sync between PCs.
+gameyfin-app is a client for [Gameyfin](https://github.com/gameyfin/gameyfin) on Windows and Linux,
+with an experimental version for Macs with Apple Silicon. Browse your server's library, download
+and install games, play them, and keep your saves in sync between PCs.
 
 ## Features
 
@@ -17,6 +17,8 @@ in sync between PCs.
 - **Windows games on Linux**: Proton through umu with per-title fixes, optional GE-Proton and
   Proton-CachyOS, and Gameyfin's own Wine as a fallback, all downloaded when needed. Per-game
   launch options, prefixes and winetricks.
+- **Mac games on a Mac**: installs apps from archives, disk images and packages. Windows games do
+  not run there yet.
 - **Save sync**: saves are backed up with [Ludusavi](https://github.com/mtkennerly/ludusavi)
   after you play and restored before you start. They can be kept on the Gameyfin server,
   in a folder or on a WebDAV share, with version history, conflict handling and
@@ -52,7 +54,7 @@ need a newer server:
 ## Install
 
 Download a build from the [releases](https://github.com/wieluk/gameyfin-app/releases) page:
-`.exe` for Windows, `.deb`, `.rpm` or `.flatpak` for Linux.
+`.exe` for Windows, `.deb`, `.rpm` or `.flatpak` for Linux, `.dmg` for Macs with Apple Silicon.
 See [Getting started](docs/getting-started.md) for first-time setup.
 
 ## Documentation

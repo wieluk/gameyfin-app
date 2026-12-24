@@ -1,5 +1,6 @@
 /** The single seam between the UI and the Rust core. In a plain browser calls answer from fixtures. */
 
+import { isMac } from "@/lib/platform";
 import type { AppNotification } from "@/bindings/AppNotification";
 import type { Collection } from "@/bindings/Collection";
 import type { ConflictChoice } from "@/bindings/ConflictChoice";
@@ -295,7 +296,8 @@ export const backend = {
     return pick({
       directory: false,
       defaultPath: startIn,
-      filters: [
+      // A Mac's picker shows an app as one file, and greys out what no filter names.
+      filters: isMac ? undefined : [
         { name: "Programs", extensions: ["exe", "msi", "sh", "AppImage", "x86_64"] },
         { name: "All files", extensions: ["*"] },
       ],

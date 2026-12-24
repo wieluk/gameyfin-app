@@ -76,7 +76,7 @@ About**). What happens next depends on how you installed it:
 
 | Install | Updates |
 | --- | --- |
-| Windows `.exe` | Gameyfin downloads and applies the update itself. |
+| Windows `.exe`, macOS | Gameyfin downloads and applies the update itself. |
 | Flatpak | Updates come from the Flatpak repository; the button runs the same update. |
 | `.deb`, `.rpm` | Your package manager owns the files, so Gameyfin only tells you a new version exists. |
 

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { useSearchParams } from "react-router-dom";
-import { isWindows } from "@/lib/platform";
+import { usesProton } from "@/lib/platform";
 import { readStored, writeStored } from "@/lib/storage";
 import { PANEL_BODY } from "@/lib/ui";
 import { IconButton } from "@/components/ui";
@@ -32,20 +32,20 @@ type TabId =
 const TAB_KEY = "gameyfin.settings.tab";
 
 /** The panes, in order; a list so adding one is a single entry plus a branch below. */
-const TABS: Array<{ id: TabId; label: string; hideOnWindows?: boolean }> = [
+const TABS: Array<{ id: TabId; label: string; protonOnly?: boolean }> = [
   { id: "account", label: "Account" },
   { id: "library", label: "Library" },
   { id: "storage", label: "Storage" },
   { id: "interface", label: "Interface" },
-  // Nothing to configure here on Windows, which runs its own programs.
-  { id: "compatibility", label: "Compatibility", hideOnWindows: true },
+  // Nothing to configure where only the system's own programs run.
+  { id: "compatibility", label: "Compatibility", protonOnly: true },
   { id: "saves", label: "Saves" },
   { id: "diagnostics", label: "Diagnostics" },
   { id: "about", label: "About" },
 ];
 
 export function SettingsView({ onSignedOut }: { onSignedOut: () => void }) {
-  const tabs = TABS.filter((tab) => !(isWindows && tab.hideOnWindows));
+  const tabs = TABS.filter((tab) => usesProton || !tab.protonOnly);
 
   // A link such as a notification's can name the pane, so it opens on it rather than switching after.
   const [params, setParams] = useSearchParams();

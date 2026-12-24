@@ -4,6 +4,7 @@ import { LaunchAtEndHint, SetupPicker } from "./SetupList";
 import { backend } from "@/lib/backend";
 import { useFlash } from "@/lib/useFlash";
 import { plural } from "@/lib/format";
+import { isMac } from "@/lib/platform";
 import { keys, useAppSettings, useInvalidate } from "@/lib/queries";
 import { coversEverything } from "@/lib/setups";
 import { useAction } from "@/lib/useAction";
@@ -88,7 +89,10 @@ export function InstallDialog({
 
   const locate = () =>
     start("locate", async () => {
-      const chosen = await backend.pickFolder(plan.defaultInstallDir);
+      // An app counts as a file in a Mac's picker, so choosing a folder could not reach it.
+      const chosen = isMac
+        ? await backend.pickFile("/Applications")
+        : await backend.pickFolder(plan.defaultInstallDir);
       if (!chosen) return false;
       await backend.locateInstall(gameId, chosen);
     });
@@ -150,7 +154,8 @@ export function InstallDialog({
       </header>
 
       <div className={PANEL_BODY}>
-        {plan.options.length === 0 && !hasSetups && (
+        {plan.unsupported && <Alert className="mb-3">{plan.unsupported}</Alert>}
+        {plan.options.length === 0 && !hasSetups && !plan.unsupported && (
           <Alert>
             This app cannot install a {plan.payload} yet. Install it yourself, then
             point the app at the folder below.
@@ -235,9 +240,11 @@ export function InstallDialog({
             Do it manually
           </p>
           <div className="grid gap-2 sm:grid-cols-2">
-            <ManualOption title="Choose a setup program" onClick={() => void chooseSetup()}>
-              For when the right installer was not found.
-            </ManualOption>
+            {!isMac && (
+              <ManualOption title="Choose a setup program" onClick={() => void chooseSetup()}>
+                For when the right installer was not found.
+              </ManualOption>
+            )}
             <ManualOption title="Installed it yourself" onClick={() => void locate()}>
               Show the app where the game lives.
             </ManualOption>

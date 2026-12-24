@@ -1403,6 +1403,7 @@ dependencies = [
  "libc",
  "liblzma",
  "mockito",
+ "plist",
  "reqwest",
  "serde",
  "serde_json",

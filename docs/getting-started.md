@@ -10,9 +10,24 @@ Download a build from the [releases](https://github.com/wieluk/gameyfin-app/rele
 | Debian, Ubuntu | `.deb` | Needs Ubuntu 24.04 or Debian 13 or newer. Gameyfin tells you when a new version is out; install it the same way. |
 | Fedora, openSUSE | `.rpm` | Needs Fedora 40, openSUSE Leap 16 or Tumbleweed, or newer. Updates work as with `.deb`. |
 | Any Linux | `.flatpak` | Works on older distributions too, since it brings its own libraries. |
+| macOS 13.3 or newer | `.dmg` | Experimental, Apple Silicon only, and runs Mac games only. See [macOS](#macos-first-start). |
 
 The `.deb` and `.rpm` need glibc 2.39 or newer and WebKitGTK 4.1. On anything older, use the
 Flatpak.
+
+### macOS: first start
+
+Drag Gameyfin into **Applications**. It is not registered with Apple, so macOS blocks the first
+start:
+
+1. Open Gameyfin and close the warning.
+2. Go to **System Settings, Privacy & Security**, scroll down and choose **Open Anyway**.
+
+If that button does not appear, run this in Terminal and open Gameyfin again:
+
+```bash
+xattr -dr com.apple.quarantine /Applications/Gameyfin.app
+```
 
 ### Flatpak: updates
 

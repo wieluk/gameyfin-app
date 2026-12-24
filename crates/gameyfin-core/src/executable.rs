@@ -2,6 +2,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::host::Host;
+
 /// Directories that never contain the game itself.
 const EXCLUDED_DIRS: &[&str] = &[
     "_commonredist",
@@ -168,17 +170,25 @@ fn find_programs(
     wanted: impl Fn(&Path) -> bool,
 ) -> std::io::Result<Vec<PathBuf>> {
     let mut found = Vec::new();
-    walk(root, max_depth, skip_excluded, &mut |path| {
-        if wanted(&path) {
-            found.push(path);
-        }
-    })?;
+    walk(
+        Host::current(),
+        root,
+        max_depth,
+        skip_excluded,
+        &mut |path| {
+            if wanted(&path) {
+                found.push(path);
+            }
+        },
+    )?;
     found.sort_by_cached_key(|p| (depth_below(root, p), p.clone()));
     Ok(found)
 }
 
 /// Walks a game folder. Only the top must be readable, so one locked subfolder hides nothing.
+/// On a Mac an app is its program, as the rest of what is inside starts nothing.
 fn walk(
+    host: Host,
     dir: &Path,
     levels: usize,
     skip_excluded: bool,
@@ -195,7 +205,14 @@ fn walk(
             if levels == 0 || (skip_excluded && EXCLUDED_DIRS.contains(&name.as_str())) {
                 continue;
             }
-            if let Err(e) = walk(&path, levels - 1, skip_excluded, visit) {
+            let app = (host == Host::Mac && has_extension(&path, "app"))
+                .then(|| crate::mac::bundle_program(&path))
+                .flatten();
+            if let Some(program) = app {
+                visit(program);
+                continue;
+            }
+            if let Err(e) = walk(host, &path, levels - 1, skip_excluded, visit) {
                 tracing::debug!(?path, error = %e, "skipping a folder that cannot be read");
             }
         } else if file_type.is_file() || (file_type.is_symlink() && path.is_file()) {
@@ -235,9 +252,17 @@ const DECISIVE_MARGIN: i32 = 15;
 
 /// Every launch candidate under `root`, best first, so a picker can offer the runner-up.
 pub fn candidates(root: &Path, title: &str) -> std::io::Result<Vec<Candidate>> {
+    candidates_on(Host::current(), root, title)
+}
+
+fn candidates_on(host: Host, root: &Path, title: &str) -> std::io::Result<Vec<Candidate>> {
+    // An app chosen by hand is the root itself, and a helper inside it is never the game.
+    if let Some(path) = root_app(host, root) {
+        return Ok(vec![Candidate { path, score: 0 }]);
+    }
     let mut candidates = Vec::new();
-    walk(root, LAUNCH_DEPTH, true, &mut |path| {
-        if let Some(score) = score_file(root, &path, title) {
+    walk(host, root, LAUNCH_DEPTH, true, &mut |path| {
+        if let Some(score) = score_file(host, root, &path, title) {
             candidates.push(Candidate { path, score });
         }
     })?;
@@ -251,13 +276,27 @@ pub fn candidates(root: &Path, title: &str) -> std::io::Result<Vec<Candidate>> {
     Ok(candidates)
 }
 
+/// The program of the app that `root` itself is, on a Mac.
+fn root_app(host: Host, root: &Path) -> Option<PathBuf> {
+    (host == Host::Mac && crate::mac::is_bundle(root))
+        .then(|| crate::mac::bundle_program(root))
+        .flatten()
+}
+
 /// The one candidate worth launching unattended. `title` rewards a binary resembling it.
 pub fn detect(root: &Path, title: &str) -> std::io::Result<Detection> {
-    // GOG names the program itself, which for a DOS game is an emulator no score would pick.
-    if let Some(program) = crate::gog::main_program(root).filter(|path| is_executable(path)) {
+    detect_on(Host::current(), root, title)
+}
+
+fn detect_on(host: Host, root: &Path, title: &str) -> std::io::Result<Detection> {
+    if let Some(program) = root_app(host, root) {
         return Ok(Detection::Confident(program));
     }
-    let mut candidates = candidates(root, title)?;
+    // GOG names the program itself, which for a DOS game is an emulator no score would pick.
+    if let Some(program) = crate::gog::main_program(root).filter(|path| is_executable(host, path)) {
+        return Ok(Detection::Confident(program));
+    }
+    let mut candidates = candidates_on(host, root, title)?;
 
     let decisive = match candidates.as_slice() {
         [] => return Ok(Detection::None),
@@ -267,7 +306,7 @@ pub fn detect(root: &Path, title: &str) -> std::io::Result<Detection> {
     if decisive {
         return Ok(Detection::Confident(candidates.swap_remove(0).path));
     }
-    if let Some(path) = named_after_title(root, &candidates, title) {
+    if let Some(path) = named_after_title(host, root, &candidates, title) {
         return Ok(Detection::Confident(path));
     }
 
@@ -275,7 +314,12 @@ pub fn detect(root: &Path, title: &str) -> std::io::Result<Detection> {
 }
 
 /// A program named exactly after the game, the shallowest one. A tie is left to the user.
-fn named_after_title(root: &Path, candidates: &[Candidate], title: &str) -> Option<PathBuf> {
+fn named_after_title(
+    host: Host,
+    root: &Path,
+    candidates: &[Candidate],
+    title: &str,
+) -> Option<PathBuf> {
     let title = normalize(title);
     if title.is_empty() {
         return None;
@@ -284,7 +328,8 @@ fn named_after_title(root: &Path, candidates: &[Candidate], title: &str) -> Opti
         .iter()
         .map(|c| c.path.as_path())
         .filter(|p| {
-            p.file_stem()
+            shown(host, root, p)
+                .file_stem()
                 .is_some_and(|s| normalize(&s.to_string_lossy()) == title)
         })
         .collect();
@@ -298,11 +343,43 @@ fn named_after_title(root: &Path, candidates: &[Candidate], title: &str) -> Opti
     }
 }
 
+/// What a program is judged by: on a Mac the app it is in, whose name and place are the game's.
+fn shown<'a>(host: Host, root: &Path, program: &'a Path) -> &'a Path {
+    match host {
+        Host::Mac => crate::mac::bundle_around(root, program).unwrap_or(program),
+        _ => program,
+    }
+}
+
+/// Whether a folder holds a game for Windows and nothing this system can start.
+pub fn is_only_for_windows(root: &Path) -> bool {
+    is_only_for_windows_on(Host::current(), root)
+}
+
+fn is_only_for_windows_on(host: Host, root: &Path) -> bool {
+    if host.runs_windows_programs() {
+        return false;
+    }
+    let mut windows = false;
+    let walked = walk(host, root, LAUNCH_DEPTH, false, &mut |path| {
+        windows |= is_windows_runnable(&path);
+    });
+    walked.is_ok() && windows && candidates_on(host, root, "").is_ok_and(|found| found.is_empty())
+}
+
+/// Whether a folder holds anything `host` could start, or a Windows game to be told about.
+pub(crate) fn has_something_for(host: Host, root: &Path) -> bool {
+    candidates_on(host, root, "").is_ok_and(|found| !found.is_empty())
+        || is_only_for_windows_on(host, root)
+}
+
 /// Score a file, or `None` if it is not a launch candidate at all.
-fn score_file(root: &Path, path: &Path, title: &str) -> Option<i32> {
-    if !is_executable(path) {
+fn score_file(host: Host, root: &Path, path: &Path, title: &str) -> Option<i32> {
+    let app = shown(host, root, path);
+    if app == path && !is_executable(host, path) {
         return None;
     }
+    let path = app;
 
     let stem = path.file_stem()?.to_string_lossy().to_ascii_lowercase();
 
@@ -349,12 +426,17 @@ fn score_file(root: &Path, path: &Path, title: &str) -> Option<i32> {
     Some(score)
 }
 
-/// Whether a file looks launchable on either platform (Windows executables run via Proton).
-fn is_executable(path: &Path) -> bool {
-    match path
+/// Whether a file looks launchable. Linux runs Windows programs too, through Proton.
+fn is_executable(host: Host, path: &Path) -> bool {
+    let extension = path
         .extension()
-        .map(|e| e.to_string_lossy().to_ascii_lowercase())
-    {
+        .map(|e| e.to_string_lossy().to_ascii_lowercase());
+    match extension {
+        #[cfg(unix)]
+        None if host == Host::Mac => {
+            crate::runtime::is_executable_file(path) && crate::extract::is_native_program(path)
+        }
+        Some(ext) if host == Host::Mac => matches!(ext.as_str(), "sh" | "command"),
         Some(ext) => matches!(ext.as_str(), "exe" | "x86_64" | "x86" | "sh" | "appimage"),
         // Extensionless: only interesting if the OS marks it executable.
         None => cfg!(unix) && crate::runtime::is_executable_file(path),
@@ -440,6 +522,11 @@ pub fn is_32bit_windows_program(path: &Path) -> bool {
 mod tests {
     use super::*;
 
+    /// These games are for Windows and Linux, whatever the tests run on.
+    fn detect(root: &Path, title: &str) -> std::io::Result<Detection> {
+        detect_on(Host::Linux, root, title)
+    }
+
     /// A file with just enough of a PE header to read its machine field.
     fn fake_pe(dir: &std::path::Path, name: &str, machine: u16) -> PathBuf {
         let mut bytes = vec![0u8; 0x100];
@@ -492,6 +579,17 @@ mod tests {
             let p = self.0.join(rel);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(&p, b"x").unwrap();
+            self
+        }
+
+        /// A Mac app whose description names `program`.
+        fn app(&self, rel: &str, program: &str) -> &Self {
+            let plist = format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\
+                 <key>CFBundleExecutable</key><string>{program}</string></dict></plist>"
+            );
+            self.file(&format!("{rel}/Contents/MacOS/{program}"));
+            std::fs::write(self.0.join(rel).join("Contents/Info.plist"), plist).unwrap();
             self
         }
 
@@ -645,7 +743,7 @@ mod tests {
         t.file("Celeste.exe").file("locked/secret.exe");
         let locked = t.path().join("locked");
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
-        let found = candidates(t.path(), "Celeste");
+        let found = candidates_on(Host::Linux, t.path(), "Celeste");
         // Restored first, so the tree can be cleaned up whatever the assertion says.
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(found
@@ -682,6 +780,69 @@ mod tests {
         let found = find_installers(t.path()).unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0], t.path().join("setup.exe"));
+    }
+
+    #[test]
+    fn a_mac_app_is_judged_by_its_own_name_and_place() {
+        let t = Tree::new("mac-app");
+        t.app("Hollow Knight.app", "hk_bin")
+            .file("Hollow Knight.app/Contents/MacOS/crash_reporter")
+            .file("Hollow Knight.app/Contents/Resources/tool.sh")
+            .app("Extras/Uninstaller.app", "un")
+            .file("Hollow Knight.exe");
+        let found = candidates_on(Host::Mac, t.path(), "Hollow Knight").unwrap();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(
+            found[0].path,
+            t.path().join("Hollow Knight.app/Contents/MacOS/hk_bin")
+        );
+        assert_eq!(found[0].score, 70, "top of the folder, and named like it");
+    }
+
+    #[test]
+    fn of_two_mac_apps_the_one_named_after_the_game_wins() {
+        let t = Tree::new("mac-two");
+        t.app("Config Tool.app", "main").app("Hades.app", "main");
+        let d = detect_on(Host::Mac, t.path(), "Hades").unwrap();
+        assert!(d
+            .confident()
+            .unwrap()
+            .starts_with(t.path().join("Hades.app")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_loose_mac_program_is_found_but_a_linux_one_is_not() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let t = Tree::new("mac-loose");
+        t.file("Game.x86_64").file("data");
+        assert_eq!(
+            candidates_on(Host::Mac, t.path(), "Game").unwrap(),
+            Vec::new()
+        );
+        let script = t.path().join("game");
+        std::fs::write(&script, b"#!/bin/sh").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            detect_on(Host::Mac, t.path(), "Game").unwrap(),
+            Detection::Confident(script)
+        );
+    }
+
+    #[test]
+    fn a_windows_only_game_is_recognised_on_a_mac() {
+        let t = Tree::new("mac-windows-only");
+        t.file("setup.exe").file("data.bin");
+        assert!(is_only_for_windows_on(Host::Mac, t.path()));
+        assert!(!is_only_for_windows_on(Host::Linux, t.path()));
+        // With a Mac app beside it, the game can be played.
+        t.app("Game.app", "game");
+        assert!(!is_only_for_windows_on(Host::Mac, t.path()));
+
+        let data = Tree::new("mac-data-only");
+        data.file("readme.txt");
+        assert!(!is_only_for_windows_on(Host::Mac, data.path()));
     }
 
     #[test]
@@ -736,6 +897,24 @@ mod tests {
             Detection::Ambiguous(c) => assert_eq!(c.len(), 2),
             other => panic!("expected ambiguous, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn an_app_chosen_by_hand_starts_its_own_program_and_not_a_helper() {
+        let t = Tree::new("root-app");
+        t.app("Hades.app", "Launch")
+            .app("Hades.app/Contents/Frameworks/Hades.app", "Hades")
+            .file("Hades.app/Contents/Resources/start.sh");
+        let app = t.path().join("Hades.app");
+        let program = app.join("Contents/MacOS/Launch");
+        assert_eq!(
+            detect_on(Host::Mac, &app, "Hades").unwrap(),
+            Detection::Confident(program.clone())
+        );
+        let offered = candidates_on(Host::Mac, &app, "Hades").unwrap();
+        assert_eq!(offered.len(), 1);
+        assert_eq!(offered[0].path, program);
+        assert!(!is_only_for_windows_on(Host::Mac, &app));
     }
 
     #[test]

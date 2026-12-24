@@ -14,4 +14,8 @@ setups: Array<SetupProgram>,
 /**
  * Where a file picker should start: the unpacked files, else the download folder.
  */
-browseDir: string | null, };
+browseDir: string | null, 
+/**
+ * Why nothing here can run on this system, whatever way it is installed.
+ */
+unsupported: string | null, };

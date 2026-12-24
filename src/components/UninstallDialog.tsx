@@ -5,7 +5,7 @@ import { Alert } from "@/components/Alert";
 import { Button, Checkbox } from "@/components/ui";
 import { backend } from "@/lib/backend";
 import { formatBytes } from "@/lib/format";
-import { isWindows } from "@/lib/platform";
+import { usesProton } from "@/lib/platform";
 import { keys } from "@/lib/queries";
 import { useAction } from "@/lib/useAction";
 import { HINT } from "@/lib/ui";
@@ -43,7 +43,7 @@ export function UninstallDialog({
   const prefixes = useQuery({
     queryKey: keys.prefixes,
     queryFn: () => backend.listPrefixes(),
-    enabled: !isWindows,
+    enabled: usesProton,
   });
   const prefix = prefixes.data?.find((entry) => entry.gameId === gameId);
 

@@ -1,8 +1,9 @@
-//! App updates: Windows replaces itself, a Flatpak asks the host, deb and rpm only tell.
+//! App updates: Windows and macOS replace themselves, a Flatpak asks the host, deb and rpm only tell.
 
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
+use gameyfin_core::Host;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -22,7 +23,7 @@ const RELEASES_PAGE: &str = "https://github.com/wieluk/gameyfin-app/releases/lat
 #[serde(rename_all = "kebab-case")]
 #[ts(export)]
 pub enum Channel {
-    /// Tauri's signed updater replaces the bundle in place. NSIS.
+    /// Tauri's signed updater replaces the bundle in place. NSIS and the Mac app.
     SelfInstall,
     /// `flatpak update`, run on the host because we are inside the sandbox.
     Flatpak,
@@ -47,7 +48,7 @@ pub fn detect_channel() -> Channel {
     if std::env::var_os("FLATPAK_ID").is_some() {
         return Channel::Flatpak;
     }
-    if cfg!(windows) {
+    if cfg!(any(windows, target_os = "macos")) {
         return Channel::SelfInstall;
     }
     // Any other Linux release build is owned by apt or dnf, so it can only report a release.
@@ -132,6 +133,21 @@ struct Release {
     prerelease: bool,
     #[serde(default)]
     draft: bool,
+    #[serde(default)]
+    assets: Vec<Asset>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Asset {
+    name: String,
+}
+
+impl Release {
+    /// A release goes out without the Mac build when that failed its checks.
+    fn is_for(&self, host: Host) -> bool {
+        let is_mac_update = |asset: &Asset| asset.name.ends_with(".app.tar.gz");
+        host != Host::Mac || self.assets.iter().any(is_mac_update)
+    }
 }
 
 /// Non-semver counts as "not newer", or a bad tag would nag forever.
@@ -252,7 +268,7 @@ pub async fn check(state: &AppState) -> UpdateStatus {
     };
 
     // `releases/latest` excludes both already, but a wrong offer would be costly.
-    if release.draft || release.prerelease {
+    if release.draft || release.prerelease || !release.is_for(Host::current()) {
         return status;
     }
 
@@ -570,6 +586,18 @@ mod tests {
 
         status.available = false;
         assert_eq!(unannounced(&status, None), None);
+    }
+
+    #[test]
+    fn a_release_without_a_mac_build_is_not_offered_on_a_mac() {
+        let release = |assets: &str| -> Release {
+            serde_json::from_str(&format!(r#"{{"tag_name":"v2.0.0","assets":[{assets}]}}"#))
+                .unwrap()
+        };
+        let without = release(r#"{"name":"gameyfin-app_2.0.0_x64-setup.exe"}"#);
+        let with = release(r#"{"name":"gameyfin-app_2.0.0_aarch64.app.tar.gz"}"#);
+        assert!(!without.is_for(Host::Mac) && with.is_for(Host::Mac));
+        assert!(without.is_for(Host::Windows) && without.is_for(Host::Linux));
     }
 
     #[test]

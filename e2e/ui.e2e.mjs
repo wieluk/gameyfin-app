@@ -62,7 +62,7 @@ afterEach(async () => {
  * Opens `route` with `setup` run in the page first. `setup` fills `window.__handlers`: a
  * command name to a function of its arguments, answering in place of the built-in fixtures.
  */
-async function open(route, setup = () => {}, { viewport = { width: 1280, height: 800 }, windows = false, arg } = {}) {
+async function open(route, setup = () => {}, { viewport = { width: 1280, height: 800 }, platform, arg } = {}) {
   const context = await browser.newContext({ viewport });
   page = await context.newPage();
   errors = [];
@@ -70,14 +70,14 @@ async function open(route, setup = () => {}, { viewport = { width: 1280, height:
   page.on("console", (m) => m.type() === "error" && errors.push(m.text()));
 
   await page.addInitScript(
-    ([source, fixtures, win, a]) => {
+    ([source, fixtures, os, a]) => {
       window.__handlers = {};
       window.__calls = [];
-      if (win) Object.defineProperty(navigator, "platform", { get: () => "Win32" });
+      if (os) Object.defineProperty(navigator, "platform", { get: () => os });
       // Setups run here with no imports, so the shared fixtures come along as source.
       new Function("arg", `const allSaveStatesInPage = ${fixtures}; (${source})(arg);`)(a);
     },
-    [setup.toString(), allSaveStates.toString(), windows, arg],
+    [setup.toString(), allSaveStates.toString(), platform, arg],
   );
   // Commands the test answers go to its handlers; the rest keep the built-in fixtures.
   await page.route("**/src/lib/mock.ts*", async (r) => {
@@ -290,6 +290,7 @@ describe("Install dialog", () => {
       windowsInstallPath: "C:\\Games\\Hades",
       defaultInstallDir: "/games/Hades",
       browseDir: "/games/dl/hades",
+      unsupported: null,
       setups: [
         { path: recognised ? "setup.exe" : "Hades.exe", role: recognised ? "game" : "other", matched: recognised, recommended: recognised, silent: false, superseded: false, installed: false },
       ],
@@ -417,7 +418,8 @@ describe("layouts", () => {
     { name: "dark-1280", viewport: { width: 1280, height: 800 } },
     { name: "smallest-940", viewport: { width: 940, height: 600 } },
     { name: "light-940", viewport: { width: 940, height: 600 }, light: true },
-    { name: "windows-940", viewport: { width: 940, height: 600 }, windows: true },
+    { name: "windows-940", viewport: { width: 940, height: 600 }, platform: "Win32" },
+    { name: "mac-940", viewport: { width: 940, height: 600 }, platform: "MacIntel" },
     { name: "controller-1280", viewport: { width: 1280, height: 800 }, couch: true },
   ];
   for (const v of variants) {
@@ -433,7 +435,7 @@ describe("layouts", () => {
             allSaveStatesInPage();
             if (opts.light) window.__handlers.get_settings = (_, answers) => ({ ...answers.get_settings, theme: "light" });
           },
-          { viewport: v.viewport, windows: v.windows, arg: { light: v.light } },
+          { viewport: v.viewport, platform: v.platform, arg: { light: v.light } },
         );
         await page.getByText(ready).first().waitFor();
         if (v.couch) {

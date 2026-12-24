@@ -1,4 +1,5 @@
 import { isMockBackend } from "@/lib/backend";
+import { isMac } from "@/lib/platform";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 
 /** Resize grips for a window without decorations, using `startResizeDragging`. */
@@ -27,7 +28,8 @@ const GRIPS: Grip[] = [
 
 export function ResizeHandles() {
   // Outside Tauri (browser dev) the window is the browser's; grips would do nothing.
-  if (isMockBackend) return null;
+  // On a Mac the window keeps its own frame.
+  if (isMockBackend || isMac) return null;
 
   return (
     <>

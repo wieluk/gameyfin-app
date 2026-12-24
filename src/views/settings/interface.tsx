@@ -3,6 +3,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { Button, FormField, Select, SwitchField } from "@/components/ui";
 import { backend } from "@/lib/backend";
+import { usesProton } from "@/lib/platform";
 import { keys, useAppSettings } from "@/lib/queries";
 import { useAction } from "@/lib/useAction";
 import { HINT } from "@/lib/ui";
@@ -76,7 +77,7 @@ export function NotificationSection() {
   const enabled = settings.data?.notifyEnabled ?? true;
 
   // Each kind, in the order they are listed under the main switch.
-  const kinds: Array<{ key: NotifyKey; label: string; hint?: string }> = [
+  const kinds: Array<{ key: NotifyKey; label: string; hint?: string; hidden?: boolean }> = [
     {
       key: "notifyTransfers",
       label: "Downloads and installs",
@@ -92,6 +93,7 @@ export function NotificationSection() {
       key: "notifyProton",
       label: "New Proton versions",
       hint: "For the Proton builds you have downloaded.",
+      hidden: !usesProton,
     },
     {
       key: "notifySignIn",
@@ -124,7 +126,7 @@ export function NotificationSection() {
         checked={enabled}
         onChange={(next) => save({ notifyEnabled: next })}
       >
-        {kinds.map((kind) => (
+        {kinds.filter((kind) => !kind.hidden).map((kind) => (
           <SwitchField
             key={kind.key}
             label={kind.label}

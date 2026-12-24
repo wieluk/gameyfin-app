@@ -12,6 +12,7 @@ on:
   pull_request:
     paths:
       - "src-tauri/tauri*.json"
+      - "src-tauri/Info.plist"
       - "src-tauri/icons/**"
       - "flatpak/**"
       - "LICENSE"
@@ -130,6 +131,76 @@ jobs:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           signing-key: ${{ github.event_name != 'pull_request' && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
           signing-key-password: ${{ github.event_name != 'pull_request' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
+
+  # Apple Silicon only, signed without an Apple account, so users approve it once by hand.
+  bundle-macos:
+    name: bundle (macos-15)
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/bundle
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          signing-key: ${{ github.event_name != 'pull_request' && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
+          signing-key-password: ${{ github.event_name != 'pull_request' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
+          # `publish` adds it, and only once the checks below have passed.
+          upload: "false"
+
+      # Installed from the disk image as a user would. A broken signature shows as "damaged".
+      - name: Start the packaged app
+        run: |
+          set -euo pipefail
+          hdiutil attach -nobrowse -mountpoint /tmp/gameyfin-dmg target/release/bundle/dmg/*.dmg
+          ditto /tmp/gameyfin-dmg/Gameyfin.app /Applications/Gameyfin.app
+          hdiutil detach /tmp/gameyfin-dmg
+          codesign --verify --deep --strict --verbose=2 /Applications/Gameyfin.app
+          /Applications/Gameyfin.app/Contents/MacOS/ludusavi --version
+          test -s /Applications/Gameyfin.app/Contents/Resources/licenses/unrar.txt
+
+          open /Applications/Gameyfin.app
+          log="$HOME/Library/Logs/org.gameyfin.gameyfin-app"
+          for _ in $(seq 30); do
+            grep -qs "stored session restored" "$log"/gameyfin.log* && break
+            sleep 1
+          done
+          grep "stored session restored" "$log"/gameyfin.log*
+          sleep 5
+          screencapture -x mac-window.png || true
+          pgrep -x gameyfin-app
+      # What the in-app updater installs is packed separately from the disk image.
+      - name: Collect what a release gets
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          set -euo pipefail
+          name="gameyfin-app_${GITHUB_REF_NAME#v}_aarch64"
+          mkdir mac-release update-check
+          cp target/release/bundle/dmg/*.dmg "mac-release/$name.dmg"
+          cp target/release/bundle/macos/Gameyfin.app.tar.gz "mac-release/$name.app.tar.gz"
+          cp target/release/bundle/macos/Gameyfin.app.tar.gz.sig "mac-release/$name.app.tar.gz.sig"
+          tar -xzf "mac-release/$name.app.tar.gz" -C update-check
+          codesign --verify --deep --strict --verbose=2 update-check/Gameyfin.app
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: startsWith(github.ref, 'refs/tags/')
+        with:
+          name: macos-release
+          path: mac-release/*
+          if-no-files-found: error
+          retention-days: 7
+      - name: Show what the app logged
+        if: failure()
+        run: cat ~/Library/Logs/org.gameyfin.gameyfin-app/gameyfin.log* || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: macos-bundle
+          path: |
+            target/release/bundle/dmg/*.dmg
+            mac-window.png
+          retention-days: 7
 
   flatpak:
     name: flatpak
@@ -312,7 +383,8 @@ jobs:
 
   publish:
     name: publish
-    needs: [test, bundle-linux, bundle-windows, flatpak, pages]
+    # Waits for the Mac build. While that is experimental, a failed one is left out of the release.
+    needs: [test, bundle-linux, bundle-windows, bundle-macos, flatpak, pages]
     if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/') && contains(fromJSON('["success", "skipped"]'), needs.test.result) && needs.bundle-linux.result == 'success' && needs.bundle-windows.result == 'success' && needs.flatpak.result == 'success' && needs.pages.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -324,6 +396,30 @@ jobs:
           persist-credentials: false
           # Release notes come from the commits since the previous tag.
           fetch-depth: 0
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        if: needs.bundle-macos.result == 'success'
+        with:
+          name: macos-release
+          path: mac-release
+      # Here rather than in the Mac job, as nothing else writes to latest.json any more.
+      - name: Add the Mac build to the draft release
+        if: needs.bundle-macos.result == 'success'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          update="gameyfin-app_${TAG#v}_aarch64.app.tar.gz"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern latest.json --output before.json
+          jq --rawfile signature "mac-release/$update.sig" \
+            --arg url "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$update" \
+            '.platforms["darwin-aarch64"] = {signature: ($signature | rtrimstr("\n")), url: $url}' \
+            before.json > latest.json
+          gh release upload "$TAG" mac-release/* latest.json --repo "$GITHUB_REPOSITORY" --clobber
+      - name: Say that the Mac build is missing
+        if: needs.bundle-macos.result != 'success'
+        run: echo "::warning::The Mac build failed its checks, so this release goes out without it."
 
       - name: Publish the draft release
         env:

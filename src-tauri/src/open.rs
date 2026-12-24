@@ -14,6 +14,17 @@ pub fn folder(app: &AppHandle, dir: &Path) -> CommandResult<()> {
             return Ok(());
         }
     }
+    // Opening an app starts it, without playtime or save sync. Finder shows where it is instead.
+    #[cfg(target_os = "macos")]
+    if dir
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+    {
+        return app
+            .opener()
+            .reveal_item_in_dir(dir)
+            .context(format!("could not show {}", dir.display()));
+    }
     app.opener()
         .open_path(dir.to_string_lossy(), None::<&str>)
         .context(format!("could not open {}", dir.display()))

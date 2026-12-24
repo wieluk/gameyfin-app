@@ -8,17 +8,22 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::error::{CoreError, CoreResult};
+use crate::host::Host;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArchiveKind {
     Zip,
     SevenZip,
-    /// RAR. Unpacked by UnRAR on Windows, and by an installed tool elsewhere.
+    /// RAR. Unpacked by UnRAR on Windows and macOS, and by an installed tool on Linux.
     Rar,
     /// A tar, optionally compressed. How Linux builds of a game usually arrive.
     Tar(TarCompression),
-    /// An ISO 9660 or UDF disc image. Unpacked by 7-Zip elsewhere, and by mounting it on Windows.
+    /// An ISO 9660 or UDF disc image. Unpacked by 7-Zip on Linux, and by mounting it elsewhere.
     DiscImage,
+    /// A `.dmg`, opened by macOS itself. Not recognised anywhere else.
+    MacDiskImage,
+    /// A `.pkg`, whose app is taken out without running it. Not recognised anywhere else.
+    MacPackage,
     /// A plain file that is not an archive, such as a bare executable.
     None,
 }
@@ -51,6 +56,8 @@ impl ArchiveKind {
             ArchiveKind::Tar(TarCompression::Zstd) => "tar.zst",
             ArchiveKind::Tar(TarCompression::Bzip2) => "tar.bz2",
             ArchiveKind::DiscImage => "disc image",
+            ArchiveKind::MacDiskImage => "Mac disk image",
+            ArchiveKind::MacPackage => "Mac installer package",
             ArchiveKind::None => "not an archive",
         }
     }
@@ -58,6 +65,9 @@ impl ArchiveKind {
 
 pub fn detect(path: &Path) -> CoreResult<ArchiveKind> {
     let mut file = File::open(path)?;
+    if let Some(kind) = mac_container(&mut file)? {
+        return Ok(kind);
+    }
     let mut magic = [0u8; 8];
     let read = file.read(&mut magic)?;
     let kind = detect_bytes(&magic[..read]);
@@ -109,6 +119,16 @@ fn disc_format(file: &mut File) -> CoreResult<Option<DiscFormat>> {
     } else {
         named(b"CD001").then_some(DiscFormat::Iso9660)
     })
+}
+
+/// A Mac's own formats. Looked for first, as a disk image can start like a compressed tar.
+pub(crate) fn mac_container(file: &mut File) -> CoreResult<Option<ArchiveKind>> {
+    if Host::current() != Host::Mac {
+        return Ok(None);
+    }
+    let kind = crate::mac::container(file)?;
+    file.seek(SeekFrom::Start(0))?;
+    Ok(kind)
 }
 
 pub(crate) fn detect_bytes(magic: &[u8]) -> ArchiveKind {
@@ -255,13 +275,22 @@ pub(crate) fn apply_mode(target: &Path, mode: Option<u32>) {
 #[cfg(not(unix))]
 pub(crate) fn apply_mode(_target: &Path, _mode: Option<u32>) {}
 
-/// Whether a file is an ELF program or a script with a shebang.
+/// Whether a file is a program of this system or a script with a shebang.
 #[cfg(unix)]
-fn is_native_program(path: &Path) -> bool {
-    let mut head = Vec::with_capacity(4);
+pub(crate) fn is_native_program(path: &Path) -> bool {
+    let mut head = Vec::with_capacity(8);
     File::open(path)
-        .and_then(|file| file.take(4).read_to_end(&mut head))
-        .is_ok_and(|_| head.starts_with(b"#!") || head == [0x7F, b'E', b'L', b'F'])
+        .and_then(|file| file.take(8).read_to_end(&mut head))
+        .is_ok_and(|_| head.starts_with(b"#!") || runs_natively(Host::current(), &head))
+}
+
+/// Whether these first bytes are a program made for `host`.
+#[cfg(unix)]
+fn runs_natively(host: Host, head: &[u8]) -> bool {
+    match host {
+        Host::Mac => crate::mac::is_mach_o(head),
+        _ => head.starts_with(&[0x7F, b'E', b'L', b'F']),
+    }
 }
 
 /// Marks a program that lost its executable bit on the way here as runnable again.
@@ -446,6 +475,9 @@ where
         ArchiveKind::SevenZip => extract_7z(archive, destination, password, &mut on_progress),
         ArchiveKind::Rar => {
             let written = extract_rar(archive, destination, password, &mut on_progress)?;
+            // A link in it may lead out, whichever tool unpacked it.
+            #[cfg(target_os = "macos")]
+            drop_links_leaving(destination, destination)?;
             // Packed on Windows, it carries no modes for the tools to restore.
             #[cfg(unix)]
             make_writable(destination)?;
@@ -455,7 +487,15 @@ where
             extract_tar(archive, destination, compression, &mut on_progress)
         }
         ArchiveKind::DiscImage => extract_disc_image(archive, destination, &mut on_progress),
-        ArchiveKind::None => Err(CoreError::UnsupportedArchive {
+        #[cfg(target_os = "macos")]
+        ArchiveKind::MacDiskImage => {
+            crate::mac::extract_image(archive, destination, &mut on_progress)
+        }
+        #[cfg(target_os = "macos")]
+        ArchiveKind::MacPackage => {
+            crate::mac::extract_package(archive, destination, &mut on_progress)
+        }
+        _ => Err(CoreError::UnsupportedArchive {
             path: archive.display().to_string(),
         }),
     }
@@ -812,8 +852,8 @@ fn place_link(_link: &Path, resolved: &Path, target: &Path) {
     }
 }
 
-/// Unpacks a RAR in-process with UnRAR: Windows often has no tool that can.
-#[cfg(windows)]
+/// Unpacks a RAR in-process with UnRAR: Windows and macOS have no tool that reads every one.
+#[cfg(any(windows, target_os = "macos"))]
 fn extract_rar<F>(
     archive: &Path,
     destination: &Path,
@@ -835,7 +875,7 @@ where
     })
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn open_rar<'a>(archive: &'a Path, password: Option<&'a str>) -> unrar::Archive<'a> {
     match password {
         Some(password) => unrar::Archive::with_password(archive, password),
@@ -844,7 +884,7 @@ fn open_rar<'a>(archive: &'a Path, password: Option<&'a str>) -> unrar::Archive<
 }
 
 /// The total unpacked size. `None` when encrypted headers get no password.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn rar_unpacked_size(archive: &Path, password: Option<&str>) -> Option<u64> {
     let listing = open_rar(archive, password).open_for_listing().ok()?;
     listing
@@ -853,7 +893,7 @@ fn rar_unpacked_size(archive: &Path, password: Option<&str>) -> Option<u64> {
 }
 
 /// Entry by entry rather than UnRAR's own paths, so every name goes through [`safe_join`].
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn unrar_into(archive: &Path, destination: &Path, password: Option<&str>) -> CoreResult<()> {
     let mut cursor = open_rar(archive, password)
         .open_for_processing()
@@ -882,7 +922,7 @@ fn unrar_into(archive: &Path, destination: &Path, password: Option<&str>) -> Cor
     Ok(())
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn unrar_error(e: unrar::error::UnrarError) -> CoreError {
     use unrar::error::Code;
     match e.code {
@@ -892,7 +932,7 @@ fn unrar_error(e: unrar::error::UnrarError) -> CoreError {
 }
 
 /// External programs that can unpack a RAR, in order of preference.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 const RAR_TOOLS: &[(&str, &[&str])] = &[
     ("unar", &["-force-overwrite", "-quiet", "-output-directory"]),
     ("7zz", &["x", "-y", "-o"]),
@@ -903,11 +943,11 @@ const RAR_TOOLS: &[(&str, &[&str])] = &[
 ];
 
 /// Tools that unpack into the working directory instead of taking an output flag.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 const EXTRACTS_INTO_WORKING_DIR: &[&str] = &["unrar", "bsdtar"];
 
 /// Every installed tool from [`RAR_TOOLS`]: Debian's `p7zip` is there but lacks the codec.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn installed_rar_tools() -> Vec<(&'static str, &'static [&'static str])> {
     RAR_TOOLS
         .iter()
@@ -917,7 +957,7 @@ fn installed_rar_tools() -> Vec<(&'static str, &'static [&'static str])> {
 }
 
 /// What to install for RAR. `unar` first, since it needs no separate codec.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn rar_tool_hint() -> String {
     format!(
         "RAR archives need an external tool. Install unar, for example `{}`. The 7z in \
@@ -928,7 +968,7 @@ pub fn rar_tool_hint() -> String {
 }
 
 /// Tries the installed RAR tools in turn. Each takes a password differently, so none is passed.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn extract_rar<F>(
     archive: &Path,
     destination: &Path,
@@ -966,7 +1006,7 @@ where
 }
 
 /// Unpacks with one named tool, a RAR or a disc image.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn run_unpack_tool<F>(
     tool: &str,
     flags: &[&str],
@@ -1039,8 +1079,8 @@ where
 }
 
 /// Removes links below `dir` that lead out of `root`, as an external tool may have made them.
-#[cfg(not(windows))]
-fn drop_links_leaving(root: &Path, dir: &Path) -> CoreResult<()> {
+#[cfg(unix)]
+pub(crate) fn drop_links_leaving(root: &Path, dir: &Path) -> CoreResult<()> {
     let real_root = root.canonicalize()?;
     for entry in std::fs::read_dir(dir)? {
         let path = entry?.path();
@@ -1067,10 +1107,10 @@ fn drop_links_leaving(root: &Path, dir: &Path) -> CoreResult<()> {
 }
 
 /// 7-Zip reads both formats. bsdtar and unar miss UDF, which most DVD-sized games use.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 const DISC_IMAGE_TOOLS: &[&str] = &["7zz", "7z"];
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn disc_image_tool_hint() -> String {
     format!(
         "Disc images need 7-Zip. Install it, for example `{}`.",
@@ -1079,7 +1119,7 @@ fn disc_image_tool_hint() -> String {
 }
 
 /// Named, since 7-Zip guesses without an extension and may pick a bridge disc's ISO side.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn extract_disc_image<F>(image: &Path, destination: &Path, on_progress: &mut F) -> CoreResult<u64>
 where
     F: FnMut(ExtractProgress),
@@ -1102,6 +1142,15 @@ where
     )?;
     make_writable(destination)?;
     Ok(written)
+}
+
+/// macOS opens discs and disk images alike.
+#[cfg(target_os = "macos")]
+fn extract_disc_image<F>(image: &Path, destination: &Path, on_progress: &mut F) -> CoreResult<u64>
+where
+    F: FnMut(ExtractProgress),
+{
+    crate::mac::extract_image(image, destination, on_progress)
 }
 
 /// Windows reads ISO and UDF itself, so the image is mounted and its files copied out.
@@ -1221,7 +1270,7 @@ fn run_powershell(script: &str, image: &Path) -> CoreResult<String> {
 /// A disc marks everything read-only, which would stop patches, saves and uninstalling.
 // Windows has only the one read-only flag, so clearing it grants nothing beyond the owner.
 #[cfg_attr(windows, allow(clippy::permissions_set_readonly_false))]
-fn make_writable(dir: &Path) -> CoreResult<()> {
+pub(crate) fn make_writable(dir: &Path) -> CoreResult<()> {
     for entry in std::fs::read_dir(dir)? {
         let path = entry?.path();
         let meta = path.symlink_metadata()?;
@@ -1251,7 +1300,7 @@ fn make_writable(dir: &Path) -> CoreResult<()> {
 }
 
 /// Runs a silent unpack on its own thread, sampling the destination's size meanwhile.
-fn with_sampled_progress<F>(
+pub(crate) fn with_sampled_progress<F>(
     destination: &Path,
     expected: u64,
     on_progress: &mut F,
@@ -1480,13 +1529,30 @@ mod tests {
         std::fs::metadata(path).unwrap().permissions().mode() & 0o777
     }
 
+    /// How a program of the system the tests run on starts.
+    #[cfg(unix)]
+    const NATIVE: &[u8] = if cfg!(target_os = "macos") {
+        &[0xCF, 0xFA, 0xED, 0xFE, 0x0C, 0, 0, 1]
+    } else {
+        b"\x7FELF\x02\x01\x01\0"
+    };
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_is_told_by_the_system_it_was_made_for() {
+        let (elf, mach_o) = (b"\x7FELF\x02\x01\x01\0", b"\xCF\xFA\xED\xFE\x0C\0\0\x01");
+        for (host, own, other) in [(Host::Linux, elf, mach_o), (Host::Mac, mach_o, elf)] {
+            assert!(runs_natively(host, own), "{host:?}");
+            assert!(!runs_natively(host, other), "{host:?}");
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_program_is_runnable_even_when_the_archive_carries_no_modes() {
         let dir = scratch("nomodes");
-        let elf = [0x7F, b'E', b'L', b'F', 2, 1];
         for (name, data) in [
-            ("game", &elf[..]),
+            ("game", NATIVE),
             ("start.sh", b"#!/bin/sh\n"),
             ("a.txt", b"hi"),
         ] {
@@ -1517,7 +1583,7 @@ mod tests {
                 ("lib/libfoo.so", b"libfoo.so.1", Some(0o120_777)),
                 ("lib/libfoo.so.1", b"library", Some(0o644)),
                 ("escape", b"../../outside", Some(0o120_777)),
-                ("game", b"\x7FELF", None),
+                ("game", NATIVE, None),
             ],
         );
         extract(&archive, &out, |_| {}).unwrap();

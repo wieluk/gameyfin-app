@@ -11,7 +11,7 @@ pub mod untracked;
 
 use std::path::{Path, PathBuf};
 
-use gameyfin_core::InstallLayout;
+use gameyfin_core::{Host, InstallLayout};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -187,6 +187,12 @@ pub fn safe_game_folder(state: &AppState, dir: &Path) -> CommandResult<()> {
         .flatten()
         .map(|p| resolve(&p))
         .collect();
+    // Where every other app lives, for someone pointing at a game they installed there.
+    if cfg!(target_os = "macos") {
+        protected.push("/Applications".into());
+        protected
+            .extend(crate::integrations::home().map(|home| resolve(&home.join("Applications"))));
+    }
     for root in state.settings().library_roots() {
         let layout = InstallLayout::new(&root);
         protected.extend(
@@ -202,6 +208,9 @@ pub fn safe_game_folder(state: &AppState, dir: &Path) -> CommandResult<()> {
 }
 
 pub fn ensure_windows_program(program: &Path, what: &str) -> CommandResult<()> {
+    if gameyfin_core::needs_proton(program) && !Host::current().runs_windows_programs() {
+        return Err(CommandError::msg(gameyfin_core::runtime::NO_WINDOWS_ON_MAC));
+    }
     if gameyfin_core::needs_proton(program) && !gameyfin_core::looks_like_windows_program(program) {
         tracing::error!(?program, "not a Windows program");
         return Err(CommandError::msg(format!(

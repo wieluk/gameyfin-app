@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
+use gameyfin_core::Host;
 use serde::{Deserialize, Serialize};
 
 use crate::progress::TransferProgress;
@@ -157,11 +158,17 @@ impl GameRecord {
 
 /// Setup programs inside a directory, relative to it. Walks the tree, so call it rarely.
 pub fn scan_setups(dir: &Path) -> Vec<String> {
+    if !Host::current().runs_windows_programs() {
+        return Vec::new();
+    }
     all_relative_to(gameyfin_core::executable::find_installers(dir), dir)
 }
 
 /// Setup and update programs in a download, relative to it.
 pub fn scan_download_setups(dir: &Path) -> Vec<String> {
+    if !Host::current().runs_windows_programs() {
+        return Vec::new();
+    }
     all_relative_to(gameyfin_core::executable::find_download_setups(dir), dir)
 }
 

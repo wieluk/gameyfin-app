@@ -5,7 +5,7 @@ import { Alert } from "@/components/Alert";
 import { describeFix, FixPickerDialog } from "@/components/FixPickerDialog";
 import { Button, DraftArea, DraftInput, FormField, Select, SwitchField } from "@/components/ui";
 import { backend } from "@/lib/backend";
-import { isWindows } from "@/lib/platform";
+import { isMac, usesProton } from "@/lib/platform";
 import { keys } from "@/lib/queries";
 import { useAction } from "@/lib/useAction";
 import { useFlash } from "@/lib/useFlash";
@@ -82,9 +82,9 @@ export function LaunchOptions({ gameId, title }: { gameId: number; title: string
         label="Environment variables"
         htmlFor={`launch-env-${gameId}`}
         hint={
-          isWindows
-            ? "One KEY=value per line, set when the game starts."
-            : "One KEY=value per line, set when the game starts. This is where a fix copied from ProtonDB goes."
+          usesProton
+            ? "One KEY=value per line, set when the game starts. This is where a fix copied from ProtonDB goes."
+            : "One KEY=value per line, set when the game starts."
         }
       >
         <DraftArea
@@ -93,11 +93,11 @@ export function LaunchOptions({ gameId, title }: { gameId: number; title: string
           rows={3}
           stored={data?.launchEnvironment ?? ""}
           onCommit={(launchEnvironment) => apply({ launchEnvironment })}
-          placeholder={isWindows ? "KEY=value" : "DXVK_HUD=fps"}
+          placeholder={usesProton ? "DXVK_HUD=fps" : "KEY=value"}
         />
       </FormField>
 
-      {!isWindows && (data?.protonBuilds.length ?? 0) > 1 && (
+      {usesProton && (data?.protonBuilds.length ?? 0) > 1 && (
         <FormField label="Proton build" htmlFor={`proton-build-${gameId}`}>
           <Select
             id={`proton-build-${gameId}`}
@@ -117,7 +117,7 @@ export function LaunchOptions({ gameId, title }: { gameId: number; title: string
         </FormField>
       )}
 
-      {!isWindows && data?.automaticFix && (
+      {usesProton && data?.automaticFix && (
         <FormField
           label="Proton fix"
           hint="The per-title workaround Proton applies. Automatic looks the game up in the list under Settings, Compatibility."
@@ -148,7 +148,7 @@ export function LaunchOptions({ gameId, title }: { gameId: number; title: string
         </FormField>
       )}
 
-      {!isWindows && (
+      {usesProton && (
         <div className="flex flex-col gap-2 pt-1">
           <SwitchField
             label="Wayland"
@@ -182,6 +182,8 @@ export function LaunchOptions({ gameId, title }: { gameId: number; title: string
 /** Flags for the game's setup program, for an install that has yet to run. */
 export function SetupOptions({ gameId, hint }: { gameId: number; hint?: string }) {
   const { data, apply, status } = useGameOptions(gameId);
+  // No setup program runs on a Mac.
+  if (isMac) return null;
   return (
     <div className="flex flex-col gap-1">
       <FormField label="Setup options" htmlFor={`installer-args-${gameId}`} hint={hint}>

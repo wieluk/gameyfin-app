@@ -150,6 +150,7 @@ Saves carry the system they were made on:
 | **Windows** | a game on Windows |
 | **Windows, on Proton** | a Windows game on Linux, through Proton or Wine |
 | **Linux** | a native Linux build |
+| **Mac** | a Mac build |
 
 **Windows and Proton saves are interchangeable.** A Windows game on Linux keeps its saves in
 Windows-style folders inside its prefix, and Gameyfin maps that prefix's user folder onto the
@@ -161,7 +162,7 @@ placeholders and filled in with this PC's own paths on restore. The same goes fo
 Documents folder OneDrive has moved on Windows, and for folders a Wine prefix links into
 your Linux home.
 
-**Windows or Proton to a native Linux build** does not map on its own, because the save
+**Windows or Proton to a native Linux or Mac build** does not map on its own, because the save
 folders are completely different. Each system then keeps its own line of saves: a native
 Linux PC syncs with other native Linux PCs and ignores the Windows saves, and the other way
 round. Saves that do not work on this PC are greyed out in its version list.

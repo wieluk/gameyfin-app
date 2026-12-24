@@ -145,7 +145,13 @@ pub fn open_login_window(app: &AppHandle, base_url: &str, direct: bool) -> Resul
         .focused(true)
         .user_agent(LOGIN_USER_AGENT);
 
+    // A Mac has one store for the whole app, which clearing the sign-in could not empty.
+    #[cfg(target_os = "macos")]
+    {
+        builder = builder.incognito(true);
+    }
     // Kept apart from the main app's store, so "remember this device" can be honoured.
+    #[cfg(not(target_os = "macos"))]
     if let Ok(root) = app.path().app_data_dir() {
         builder = builder.data_directory(profile_dir(&root));
     }

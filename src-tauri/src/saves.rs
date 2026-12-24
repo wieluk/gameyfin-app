@@ -9,7 +9,7 @@ use gameyfin_api::saves::{SaveVersion, UploadOutcome};
 use gameyfin_api::ApiError;
 use gameyfin_core::save_store::{FolderStore, SaveStore, ServerStore, WebDavStore};
 use gameyfin_core::save_sync::{self, LocalSaveState, SaveSync, SaveSyncState, ThisPc};
-use gameyfin_core::{prefix, save_tool, ConflictChoice, InstallLayout};
+use gameyfin_core::{prefix, save_tool, ConflictChoice, Host, InstallLayout};
 use gameyfin_saves::api::{ApiOutput, ScanGame};
 use gameyfin_saves::config::{Redirect, RedirectKind};
 use gameyfin_saves::staging::retitle;
@@ -119,10 +119,18 @@ impl GameContext {
 }
 
 /// Whether a game runs as a Windows program here. `None` over a guess, which would mistag saves.
-fn runs_as_windows(record: &GameRecord, install_dir: &Path, prefix_dir: &Path) -> Option<bool> {
-    // Everything runs as a Windows program on Windows, and `needs_proton` says so too.
-    if cfg!(windows) {
-        return Some(true);
+fn runs_as_windows(
+    host: Host,
+    record: &GameRecord,
+    install_dir: &Path,
+    prefix_dir: &Path,
+) -> Option<bool> {
+    match host {
+        // Everything runs as a Windows program there, and `needs_proton` says so too.
+        Host::Windows => return Some(true),
+        // Nothing does, and there are no prefixes.
+        Host::Mac => return Some(false),
+        Host::Linux => {}
     }
     if let Some(executable) = &record.executable {
         let absolute = install_dir.join(executable);
@@ -155,7 +163,7 @@ async fn context(state: &AppState, game_id: i64) -> CommandResult<GameContext> {
         .clone()
         .unwrap_or_else(|| layout.install_dir(game_id, &game.title));
     let prefix_dir = layout.prefix_dir(game_id);
-    let runs_as_windows = runs_as_windows(&record, &install_dir, &prefix_dir);
+    let runs_as_windows = runs_as_windows(Host::current(), &record, &install_dir, &prefix_dir);
 
     Ok(GameContext {
         game_id,
@@ -687,6 +695,32 @@ fn device_name(settings: &Settings) -> Option<String> {
 }
 
 /// `HOSTNAME` is a shell variable a desktop entry lacks, so Linux reads `/etc/hostname`.
+#[cfg(windows)]
+fn system_name() -> Option<String> {
+    None
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn system_name() -> Option<String> {
+    let text = std::fs::read_to_string("/etc/hostname").ok()?;
+    Some(text.trim().to_string()).filter(|name| !name.is_empty())
+}
+
+/// The name under System Settings, General, Sharing. Asked for once, as it starts a program.
+#[cfg(target_os = "macos")]
+fn system_name() -> Option<String> {
+    static NAME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| {
+        let printed = std::process::Command::new("/usr/sbin/scutil")
+            .args(["--get", "ComputerName"])
+            .output()
+            .ok()?;
+        let name = String::from_utf8_lossy(&printed.stdout).trim().to_string();
+        (!name.is_empty()).then_some(name)
+    })
+    .clone()
+}
+
 pub(crate) fn hostname() -> Option<String> {
     if let Some(name) = std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
@@ -695,11 +729,7 @@ pub(crate) fn hostname() -> Option<String> {
     {
         return Some(name.trim().to_string());
     }
-    #[cfg(not(windows))]
-    if let Ok(text) = std::fs::read_to_string("/etc/hostname") {
-        return Some(text.trim().to_string()).filter(|name| !name.is_empty());
-    }
-    None
+    system_name()
 }
 
 /// What a backup scan captured. "Found nothing" and "never tried" are different answers.
@@ -2067,6 +2097,14 @@ fn save_roots(context: &GameContext) -> Vec<(PathBuf, usize)> {
     }
     home()
         .map(|home| {
+            if cfg!(target_os = "macos") {
+                return vec![
+                    (home.join("Library/Application Support"), 2),
+                    (home.join("Library/Containers"), 1),
+                    (home.join("Documents"), 3),
+                    (home, 1),
+                ];
+            }
             vec![
                 (home.join(".local/share"), 2),
                 (home.join(".config"), 2),
@@ -3276,7 +3314,7 @@ mod tests {
         };
         assert_eq!(
             Some(true),
-            runs_as_windows(&record, &install, &dir.join("prefix"))
+            runs_as_windows(Host::Linux, &record, &install, &dir.join("prefix"))
         );
 
         let native = GameRecord {
@@ -3286,8 +3324,13 @@ mod tests {
         std::fs::write(install.join("bin/game"), b"\x7fELF").unwrap();
         assert_eq!(
             Some(false),
-            runs_as_windows(&native, &install, &dir.join("prefix"))
+            runs_as_windows(Host::Linux, &native, &install, &dir.join("prefix"))
         );
+        // Whatever a folder holds, a Mac only ever starts Mac games.
+        for (host, windows) in [(Host::Mac, false), (Host::Windows, true)] {
+            let found = runs_as_windows(host, &record, &install, &dir.join("prefix"));
+            assert_eq!(Some(windows), found);
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -3301,13 +3344,16 @@ mod tests {
             executable: Some("Game.exe".into()),
             ..Default::default()
         };
-        assert_eq!(Some(true), runs_as_windows(&deleted, &install, &prefix));
+        assert_eq!(
+            Some(true),
+            runs_as_windows(Host::Linux, &deleted, &install, &prefix)
+        );
 
         // Nothing recorded, but a booted prefix means a Windows game.
         std::fs::create_dir_all(prefix.join("pfx/drive_c")).unwrap();
         assert_eq!(
             Some(true),
-            runs_as_windows(&GameRecord::default(), &install, &prefix)
+            runs_as_windows(Host::Linux, &GameRecord::default(), &install, &prefix)
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -3315,7 +3361,12 @@ mod tests {
     #[test]
     fn a_game_with_nothing_on_disk_is_not_guessed_at() {
         let dir = scratch("unknown");
-        let unknown = runs_as_windows(&GameRecord::default(), &dir.join("install"), &dir.join("p"));
+        let unknown = runs_as_windows(
+            Host::Linux,
+            &GameRecord::default(),
+            &dir.join("install"),
+            &dir.join("p"),
+        );
         assert_eq!(None, unknown);
 
         // An unknown platform matches everything, so it never reports a mismatch.
@@ -3334,13 +3385,13 @@ mod tests {
         record.saves.platform = Some(SavePlatform::Proton);
         assert_eq!(
             Some(true),
-            runs_as_windows(&record, &dir.join("install"), &dir.join("p"))
+            runs_as_windows(Host::Linux, &record, &dir.join("install"), &dir.join("p"))
         );
 
         record.saves.platform = Some(SavePlatform::Linux);
         assert_eq!(
             Some(false),
-            runs_as_windows(&record, &dir.join("install"), &dir.join("p"))
+            runs_as_windows(Host::Linux, &record, &dir.join("install"), &dir.join("p"))
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }

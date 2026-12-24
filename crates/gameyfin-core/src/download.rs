@@ -176,6 +176,12 @@ fn nearest_existing(path: &Path) -> Option<&Path> {
     path.ancestors().find(|path| path.exists())
 }
 
+/// Counts of blocks and their size, which macOS and Linux give different types.
+#[cfg(unix)]
+fn blocks(count: impl Into<u64>) -> u64 {
+    count.into()
+}
+
 #[cfg(unix)]
 pub fn disk_space(path: &Path) -> Option<DiskSpace> {
     use std::os::unix::ffi::OsStrExt;
@@ -190,8 +196,8 @@ pub fn disk_space(path: &Path) -> Option<DiskSpace> {
         stat
     };
     Some(DiskSpace {
-        available: stat.f_bavail.saturating_mul(stat.f_frsize),
-        total: stat.f_blocks.saturating_mul(stat.f_frsize),
+        available: blocks(stat.f_bavail).saturating_mul(blocks(stat.f_frsize)),
+        total: blocks(stat.f_blocks).saturating_mul(blocks(stat.f_frsize)),
     })
 }
 
@@ -568,7 +574,11 @@ impl Downloader {
         let mut stream = response.bytes_stream();
         let mut head = Vec::new();
         // A resumed transfer continues a file, so only a whole body is unpacked.
-        if let Some(dir) = unpack_into.filter(|_| mode != StartMode::Resumed) {
+        // A disk image can start like a compressed tar, and is only told apart by its end.
+        let is_image = filename
+            .as_deref()
+            .is_some_and(|name| crate::executable::has_extension(Path::new(name), "dmg"));
+        if let Some(dir) = unpack_into.filter(|_| mode != StartMode::Resumed && !is_image) {
             let mut seen = 0;
             while seen < SNIFF_BYTES {
                 match stream.next().await {

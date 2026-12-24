@@ -6,6 +6,7 @@ use std::path::Path;
 
 use crate::error::CoreResult;
 use crate::extract::ArchiveKind;
+use crate::host::Host;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Payload {
@@ -15,6 +16,7 @@ pub enum Payload {
     /// A `.msi`, which installs a game and is never the game itself.
     WindowsPackage,
     LinuxExecutable,
+    MacExecutable,
     /// A shell script, typically a GOG/itch Linux installer.
     ShellScript,
     Unknown,
@@ -27,9 +29,14 @@ impl Payload {
             Payload::WindowsExecutable => "Windows program",
             Payload::WindowsPackage => "Windows installer package",
             Payload::LinuxExecutable => "Linux program",
+            Payload::MacExecutable => "Mac program",
             Payload::ShellScript => "shell script",
             Payload::Unknown => "file of an unknown type",
         }
+    }
+
+    pub fn is_windows(self) -> bool {
+        matches!(self, Payload::WindowsExecutable | Payload::WindowsPackage)
     }
 
     pub fn is_archive(self) -> bool {
@@ -39,6 +46,9 @@ impl Payload {
 
 pub fn classify(path: &Path) -> CoreResult<Payload> {
     let mut file = File::open(path)?;
+    if let Some(kind) = crate::extract::mac_container(&mut file)? {
+        return Ok(Payload::Archive(kind));
+    }
     let mut head = [0u8; 8];
     let read = file.read(&mut head)?;
 
@@ -74,6 +84,9 @@ fn classify_head(head: &[u8]) -> Payload {
     }
     if head.starts_with(&[0x7F, b'E', b'L', b'F']) {
         return Payload::LinuxExecutable;
+    }
+    if crate::mac::is_mach_o(head) {
+        return Payload::MacExecutable;
     }
     // DOS/PE header. Self-extracting archives too, so those are run, not unpacked.
     if head.starts_with(b"MZ") {
@@ -124,20 +137,20 @@ impl InstallMethod {
 }
 
 /// The install methods that make sense for a payload on this platform, best first.
-pub fn methods_for(payload: Payload, windows_host: bool) -> Vec<InstallMethod> {
-    let installer = if windows_host {
-        InstallMethod::RunWindowsInstaller
-    } else {
-        InstallMethod::RunWindowsInstallerViaProton
+pub fn methods_for(payload: Payload, host: Host) -> Vec<InstallMethod> {
+    let installer = match host {
+        Host::Windows => InstallMethod::RunWindowsInstaller,
+        _ => InstallMethod::RunWindowsInstallerViaProton,
     };
     match payload {
         Payload::Archive(_) => vec![InstallMethod::Extract],
         // Most downloaded `.exe` files are installers, but plenty are the game itself.
+        _ if payload.is_windows() && !host.runs_windows_programs() => Vec::new(),
         Payload::WindowsExecutable => vec![installer, InstallMethod::CopyExecutable],
         Payload::WindowsPackage => vec![installer],
-        Payload::LinuxExecutable | Payload::ShellScript if !windows_host => {
-            vec![InstallMethod::CopyExecutable]
-        }
+        Payload::LinuxExecutable if host == Host::Linux => vec![InstallMethod::CopyExecutable],
+        Payload::MacExecutable if host == Host::Mac => vec![InstallMethod::CopyExecutable],
+        Payload::ShellScript if host != Host::Windows => vec![InstallMethod::CopyExecutable],
         // Offering nothing is clearer than offering something that will fail.
         _ => Vec::new(),
     }
@@ -160,6 +173,16 @@ mod tests {
             // A game arriving as an installer, not an archive.
             (b"MZ\x90\x00", Payload::WindowsExecutable),
             (&[0x7F, b'E', b'L', b'F', 2], Payload::LinuxExecutable),
+            (
+                &[0xCF, 0xFA, 0xED, 0xFE, 12, 0, 0, 1],
+                Payload::MacExecutable,
+            ),
+            (
+                &[0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 2],
+                Payload::MacExecutable,
+            ),
+            // A Java class, which starts like a Mac program for several processors.
+            (&[0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 61], Payload::Unknown),
             (b"#!/bin/sh", Payload::ShellScript),
             // A shebang means an interpreter runs the file whatever follows it.
             (b"#!/bin/bash\x7FELF", Payload::ShellScript),
@@ -184,11 +207,11 @@ mod tests {
         assert_eq!(classify(&document).unwrap(), Payload::Unknown);
         assert!(crate::looks_like_windows_program(&package));
         assert_eq!(
-            methods_for(Payload::WindowsPackage, true),
+            methods_for(Payload::WindowsPackage, Host::Windows),
             [InstallMethod::RunWindowsInstaller]
         );
         assert_eq!(
-            methods_for(Payload::WindowsPackage, false),
+            methods_for(Payload::WindowsPackage, Host::Linux),
             [InstallMethod::RunWindowsInstallerViaProton]
         );
         std::fs::remove_dir_all(&dir).unwrap();
@@ -197,32 +220,38 @@ mod tests {
     #[test]
     fn each_payload_offers_the_right_install_methods() {
         use InstallMethod::*;
-        // `windows` is the host: a Windows installer runs natively there, a Linux binary never.
-        for (payload, windows, expected) in [
-            (Payload::Archive(ArchiveKind::Zip), false, vec![Extract]),
+        // A Windows installer runs natively on Windows, and a program of one system on no other.
+        use Host::{Linux, Mac, Windows};
+        for (payload, host, expected) in [
+            (Payload::Archive(ArchiveKind::Zip), Linux, vec![Extract]),
             (
                 Payload::WindowsExecutable,
-                true,
+                Windows,
                 vec![RunWindowsInstaller, CopyExecutable],
             ),
             (
                 Payload::WindowsExecutable,
-                false,
+                Linux,
                 vec![RunWindowsInstallerViaProton, CopyExecutable],
             ),
-            (Payload::LinuxExecutable, true, vec![]),
-            (Payload::LinuxExecutable, false, vec![CopyExecutable]),
+            (Payload::LinuxExecutable, Windows, vec![]),
+            (Payload::LinuxExecutable, Linux, vec![CopyExecutable]),
             (
                 Payload::Archive(ArchiveKind::DiscImage),
-                true,
+                Windows,
                 vec![Extract],
             ),
-            (Payload::Unknown, false, vec![]),
+            (Payload::Unknown, Linux, vec![]),
+            (Payload::WindowsExecutable, Mac, vec![]),
+            (Payload::WindowsPackage, Mac, vec![]),
+            (Payload::LinuxExecutable, Mac, vec![]),
+            (Payload::MacExecutable, Mac, vec![CopyExecutable]),
+            (Payload::MacExecutable, Linux, vec![]),
         ] {
             assert_eq!(
-                methods_for(payload, windows),
+                methods_for(payload, host),
                 expected,
-                "{payload:?} on windows={windows}"
+                "{payload:?} on {host:?}"
             );
         }
     }

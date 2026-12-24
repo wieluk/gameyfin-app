@@ -6,7 +6,7 @@ import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { Button, Checkbox, TextInput } from "@/components/ui";
 import { backend } from "@/lib/backend";
 import { formatBytes, plural } from "@/lib/format";
-import { isWindows } from "@/lib/platform";
+import { usesProton } from "@/lib/platform";
 import { keys } from "@/lib/queries";
 import { useAction } from "@/lib/useAction";
 import { HINT } from "@/lib/ui";
@@ -43,12 +43,12 @@ export function PrefixOptions({ gameId, title }: { gameId: number; title: string
   const prefixes = useQuery({
     queryKey: keys.prefixes,
     queryFn: () => backend.listPrefixes(),
-    enabled: !isWindows,
+    enabled: usesProton,
   });
   const options = useQuery({
     queryKey: keys.gameOptions(gameId),
     queryFn: () => backend.gameOptions(gameId),
-    enabled: !isWindows,
+    enabled: usesProton,
   });
   const suggested = options.data?.suggestedWinetricks ?? [];
   const suggestionKey = suggested.join(" ");
@@ -57,7 +57,7 @@ export function PrefixOptions({ gameId, title }: { gameId: number; title: string
   useEffect(() => setChosen(null), [suggestionKey]);
 
   const prefix = prefixes.data?.find((entry) => entry.gameId === gameId);
-  if (isWindows || !prefix) return null;
+  if (!usesProton || !prefix) return null;
 
   const selected = chosen ?? new Set(suggested);
   // A suggestion the list does not name still gets its own box.

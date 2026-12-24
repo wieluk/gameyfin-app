@@ -93,8 +93,13 @@ Gameyfin looks at what was downloaded and handles it:
 | Download | What happens |
 | --- | --- |
 | **Archive** (zip, 7z, rar, tar) or **disc image** (iso, udf) | Unpacked into `Gameyfin/Installations`. Encrypted archives use the password from **Settings, Library, Automation**. On Linux outside the Flatpak, rar needs `unar` and disc images need 7-Zip. Windows mounts a disc image to copy its files. |
+| **Mac app, disk image or package** (app, dmg, pkg) | On a Mac, the app is taken out and put into `Gameyfin/Installations`. A package's own installer is not run, so it never asks for your password. |
 | **Setup program** | Run for you, on Linux inside the game's prefix. Common installer types are told where to install, so the game ends up where Gameyfin can find it. The row shows how much it has written. |
 | **Game files** | Moved into place as they are. |
+
+On a Mac only Mac games can be installed. When a download holds a Windows version, Gameyfin says
+so. If a disk image asks you to accept a licence, open it yourself, drag the game out and pick it
+with **Installed it yourself**.
 
 When you install by hand, the dialog shows each way to install as its own card with its own
 button, such as running the setup programs or moving the files into place. They are

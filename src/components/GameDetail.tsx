@@ -8,6 +8,7 @@ import { Icon } from "./Icon";
 import { ShortcutOptions } from "./ShortcutOptions";
 import { installedFiles, isInstalled, primaryAction } from "@/lib/actions";
 import { backend } from "@/lib/backend";
+import { isMac } from "@/lib/platform";
 import { keys, useInvalidate } from "@/lib/queries";
 import { useAction } from "@/lib/useAction";
 import { formatBytes, formatPlaytime, formatRelative } from "@/lib/format";
@@ -21,6 +22,11 @@ import { usePadScope } from "@/lib/usePadScope";
 import { Summary } from "@/components/Summary";
 import { blurhashBackground } from "@/lib/blurhash";
 import { scaledSrcSet } from "@/lib/artwork";
+
+/** Whether the server lists platforms without a Mac among them. An empty list says nothing. */
+export function mayLackMacVersion(platforms: string[]): boolean {
+  return platforms.length > 0 && !platforms.some((name) => /^mac/i.test(name));
+}
 
 /** Game details as a dialog over the library, so the grid keeps its scroll and filters. */
 export function GameDetail({
@@ -103,6 +109,11 @@ export function GameDetail({
             <Alert className="mb-5">{state.message}</Alert>
           )}
           {stop.error && <Alert className="mb-5">{stop.error}</Alert>}
+          {isMac && !isInstalled(entry) && mayLackMacVersion(game.platforms) && (
+            <Alert className="mb-5">
+              This game is not listed for Mac. If its files are for Windows, it cannot run here.
+            </Alert>
+          )}
 
           {game.comment?.trim() && <Note text={game.comment} />}
 

@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use gameyfin_core::setups::SetupRole;
+use gameyfin_core::Host;
 use serde::Serialize;
 use tauri::{AppHandle, Manager, State};
 
@@ -43,6 +44,8 @@ pub struct InstallPlan {
     pub setups: Vec<SetupProgram>,
     /// Where a file picker should start: the unpacked files, else the download folder.
     pub browse_dir: Option<String>,
+    /// Why nothing here can run on this system, whatever way it is installed.
+    pub unsupported: Option<String>,
 }
 
 /// A setup program that came with a game, as the chooser offers it.
@@ -86,25 +89,33 @@ pub async fn install_options(
         blocked_by,
     };
 
-    let (payload, options, setups) = if record.existing_staging().is_some() {
-        let options = vec![option(
-            InstallMethod::CopyExecutable,
-            "move".into(),
-            "Move into your games folder".into(),
-            None,
-        )];
+    let (payload, options, setups, windows_only) = if let Some(staging) = record.existing_staging()
+    {
+        let windows_only = only_for_windows(&staging).await;
+        // Moving it would list a game as installed that cannot start here.
+        let options = if windows_only {
+            Vec::new()
+        } else {
+            vec![option(
+                InstallMethod::CopyExecutable,
+                "move".into(),
+                "Move into your games folder".into(),
+                None,
+            )]
+        };
         let setups = setup_programs(&state, game_id).await;
         (
             "unpacked files".to_string(),
             options,
             setups.into_iter().map(|(setup, _)| setup).collect(),
+            windows_only,
         )
     } else {
         let payload = inspect(downloaded(&record)?).await?;
         let methods = if payload.is_archive() {
             vec![InstallMethod::Extract]
         } else {
-            gameyfin_core::methods_for(payload, cfg!(windows))
+            gameyfin_core::methods_for(payload, Host::current())
         };
         let options = methods
             .into_iter()
@@ -118,7 +129,13 @@ pub async fn install_options(
                 )
             })
             .collect();
-        (payload.label().to_string(), options, Vec::new())
+        let windows_only = payload.is_windows() && !Host::current().runs_windows_programs();
+        (
+            payload.label().to_string(),
+            options,
+            Vec::new(),
+            windows_only,
+        )
     };
 
     let needs_install_path =
@@ -134,7 +151,14 @@ pub async fn install_options(
         default_install_dir: install_dir.to_string_lossy().into_owned(),
         browse_dir: browse_dir_for(&record),
         setups,
+        unsupported: windows_only.then(gameyfin_core::windows_runtime_hint),
     })
+}
+
+/// Whether unpacked files are a Windows game on a system that cannot run one.
+async fn only_for_windows(dir: &Path) -> bool {
+    let dir = dir.to_path_buf();
+    off_thread(move || gameyfin_core::executable::is_only_for_windows(&dir)).await
 }
 
 async fn inspect(download: PathBuf) -> CommandResult<gameyfin_core::Payload> {
@@ -231,7 +255,10 @@ async fn other_programs(
     record: &GameRecord,
     known: &[(String, PathBuf)],
 ) -> Vec<(SetupProgram, PathBuf)> {
-    let Some(dir) = record.existing_staging() else {
+    let Some(dir) = record
+        .existing_staging()
+        .filter(|_| Host::current().runs_windows_programs())
+    else {
         return Vec::new();
     };
     let scan = dir.clone();
@@ -274,8 +301,10 @@ async fn windows_runtime(
     state: &AppState,
     game_id: i64,
 ) -> (Option<gameyfin_core::WindowsRuntime>, bool) {
-    if cfg!(windows) {
-        return (None, true);
+    match Host::current() {
+        Host::Windows => return (None, true),
+        Host::Mac => return (None, false),
+        Host::Linux => {}
     }
     let ctx = crate::proton::runtime_context(state, Some(game_id), None).await;
     // umu downloads a Proton build on first run, so it counts before one exists.
@@ -327,9 +356,9 @@ fn browse_dir_for(record: &GameRecord) -> Option<String> {
         .map(|d| d.to_string_lossy().into_owned())
 }
 
-/// The game's folder as a program in its prefix sees it; `None` on Windows.
+/// The game's folder as a program in its prefix sees it; `None` without prefixes.
 fn windows_install_path(title: &str) -> Option<String> {
-    (!cfg!(windows)).then(|| gameyfin_core::prefix::game_windows_path(title))
+    (Host::current() == Host::Linux).then(|| gameyfin_core::prefix::game_windows_path(title))
 }
 
 /// `method` is `extract`, `move`, or a payload method key. Setups go through `install_setups`.
@@ -363,6 +392,9 @@ pub async fn install_game(
     }
 
     let archive = downloaded(&record)?;
+    if inspect(archive.clone()).await?.is_windows() && !Host::current().runs_windows_programs() {
+        return Err(CommandError::msg(gameyfin_core::windows_runtime_hint()));
+    }
     match gameyfin_core::InstallMethod::from_key(&method) {
         Some(gameyfin_core::InstallMethod::CopyExecutable) => {
             copy_executable(&app, game_id, &archive, &install_dir, delete_download).await
@@ -387,7 +419,7 @@ async fn default_method(state: &AppState, game_id: i64) -> CommandResult<String>
     if payload.is_archive() {
         return Ok("extract".to_string());
     }
-    gameyfin_core::methods_for(payload, cfg!(windows))
+    gameyfin_core::methods_for(payload, Host::current())
         .first()
         .map(|method| method.key().to_string())
         .ok_or_else(|| {
@@ -407,6 +439,9 @@ async fn move_into_place(
     delete_download: Option<bool>,
 ) -> CommandResult<()> {
     let state = app.state::<AppState>();
+    if only_for_windows(source).await {
+        return Err(CommandError::msg(gameyfin_core::windows_runtime_hint()));
+    }
     let _claim = claim(&state, game_id, Activity::installing())?;
     notify_state(app, game_id);
     tracing::info!(
@@ -1476,7 +1511,7 @@ pub async fn auto_install_download(
         return extract_download(app, game_id, None).await;
     }
 
-    let method = gameyfin_core::methods_for(payload, cfg!(windows))
+    let method = gameyfin_core::methods_for(payload, Host::current())
         .into_iter()
         .next();
     tracing::info!(game_id, ?payload, ?method, "the download is not an archive");
@@ -1486,6 +1521,9 @@ pub async fn auto_install_download(
             copy_executable(app, game_id, &archive, &install_dir, None).await
         }
         Some(_) => auto_run_setups(app, game_id, title, vec![SetupStep::game(archive)]).await,
+        None if payload.is_windows() => {
+            Err(CommandError::msg(gameyfin_core::windows_runtime_hint()))
+        }
         None => {
             let body = format!(
                 "{title} is a {}. Choose how to install it in Downloads.",
@@ -1716,7 +1754,7 @@ pub async fn find_game_uninstaller(
         .library()
         .record(game_id)
         .install_dir
-        .filter(|d| d.is_dir())
+        .filter(|d| d.is_dir() && Host::current().runs_windows_programs())
     else {
         return Ok(None);
     };
@@ -1758,7 +1796,7 @@ pub async fn uninstall_game(
         };
         // A setup-installed game's own uninstaller also clears its registry entries and shortcuts.
         if run_uninstaller.unwrap_or(true) {
-            if let Some(program) = chosen.or_else(|| gameyfin_core::find_uninstaller(&dir)) {
+            if let Some(program) = chosen.or_else(|| own_uninstaller(&dir)) {
                 tracing::info!(game_id, ?program, "running the game's uninstaller");
                 let exe = record
                     .executable
@@ -1801,6 +1839,14 @@ pub async fn uninstall_game(
     state.library().clear_activity(game_id);
     notify(&app);
     prefix_removed
+}
+
+/// The uninstaller that came with a game, where one can run.
+fn own_uninstaller(dir: &Path) -> Option<PathBuf> {
+    Host::current()
+        .runs_windows_programs()
+        .then(|| gameyfin_core::find_uninstaller(dir))
+        .flatten()
 }
 
 /// Some uninstallers exit successfully even if the user pressed Cancel.

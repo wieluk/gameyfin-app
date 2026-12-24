@@ -349,7 +349,7 @@ pub struct PrefixEntry {
 /// Listed from the folders of every games folder, so a prefix left by a removed game shows.
 #[tauri::command]
 pub async fn list_prefixes(state: State<'_, AppState>) -> CommandResult<Vec<PrefixEntry>> {
-    if cfg!(windows) {
+    if cfg!(not(target_os = "linux")) {
         return Ok(Vec::new());
     }
     let roots = state.settings().library_roots();

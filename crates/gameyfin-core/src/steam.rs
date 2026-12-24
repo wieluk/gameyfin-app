@@ -337,11 +337,12 @@ fn shortcuts_map(document: &mut Value) -> &mut Vec<(String, Value)> {
 
 /// Where Steam might be under home. The Flatpak keeps `userdata` in its sandbox.
 #[cfg(not(windows))]
-const STEAM_ROOTS: [&str; 4] = [
+const STEAM_ROOTS: [&str; 5] = [
     ".local/share/Steam",
     ".steam/steam",
     ".steam/root",
     ".var/app/com.valvesoftware.Steam/data/Steam",
+    "Library/Application Support/Steam",
 ];
 
 /// Every folder Steam might be installed in, most likely first.
