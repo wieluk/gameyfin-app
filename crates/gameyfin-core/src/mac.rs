@@ -560,6 +560,80 @@ mod tests {
         .unwrap();
     }
 
+    /// Runs one of the system's packing tools. `hdiutil` is at times busy, and then works again.
+    #[cfg(target_os = "macos")]
+    fn pack(program: &str, args: &[&str], paths: &[&Path]) {
+        for attempt in 1.. {
+            let output = std::process::Command::new(program)
+                .args(args)
+                .args(paths)
+                .output()
+                .unwrap();
+            if output.status.success() {
+                return;
+            }
+            let reason = String::from_utf8_lossy(&output.stderr).into_owned();
+            assert!(attempt < 5, "{program}: {reason}");
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    const NEW_IMAGE: &[&str] = &[
+        "create",
+        "-format",
+        "UDZO",
+        "-volname",
+        "Game",
+        "-srcfolder",
+    ];
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_app_is_copied_out_of_a_real_image() {
+        let t = Folder::new("real-image");
+        t.bundle("image/Celeste.app", "Celeste");
+        std::os::unix::fs::symlink("/Applications", t.0.join("image/Applications")).unwrap();
+        let (image, out) = (t.0.join("game.dmg"), t.0.join("out"));
+        pack("/usr/bin/hdiutil", NEW_IMAGE, &[&t.0.join("image"), &image]);
+
+        crate::extract::extract(&image, &out, |_| {}).unwrap();
+        assert!(out.join("Celeste.app/Contents/MacOS/play").is_file());
+        assert!(!out.join("Applications").is_symlink());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_real_package_as_gog_makes_them_is_unpacked_from_inside_an_image() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = Folder::new("real-package");
+        // The game travels beside the install script, not as the package's own payload.
+        t.bundle("scripts/payload", "Celeste");
+        let script = t.file("scripts/preinstall", b"#!/bin/sh\nexit 0\n");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let part = t.0.join("package.pkg");
+        let scripts = t.0.join("scripts");
+        let args = [
+            "--nopayload",
+            "--identifier",
+            "org.gameyfin.test",
+            "--scripts",
+        ];
+        pack("/usr/bin/pkgbuild", &args, &[&scripts, &part]);
+        std::fs::create_dir_all(t.0.join("image")).unwrap();
+        let whole = t.0.join("image/celeste.pkg");
+        pack("/usr/bin/productbuild", &["--package"], &[&part, &whole]);
+        std::fs::create_dir_all(t.0.join("out/Game")).unwrap();
+        let image = t.0.join("out/Game/celeste.dmg");
+        pack("/usr/bin/hdiutil", NEW_IMAGE, &[&t.0.join("image"), &image]);
+
+        let out = t.0.join("out");
+        unpack_nested(&out).unwrap();
+        assert!(out.join("Celeste.app/Contents/MacOS/play").is_file());
+        assert!(!image.exists() && !out.join("celeste.pkg").exists());
+        assert!(!out.join(".package").exists());
+    }
+
     #[test]
     fn nested_images_without_an_app_are_reported() {
         let t = Folder::new("nested-none");

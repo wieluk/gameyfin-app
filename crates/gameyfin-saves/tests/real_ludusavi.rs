@@ -16,12 +16,19 @@ const CELESTE_APP_ID: u32 = 504230;
 fn binary() -> Option<PathBuf> {
     let triple = if cfg!(windows) {
         "x86_64-pc-windows-msvc.exe"
+    } else if cfg!(target_os = "macos") {
+        "aarch64-apple-darwin"
     } else {
         "x86_64-unknown-linux-gnu"
     };
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../src-tauri/binaries")
         .join(format!("ludusavi-{triple}"));
+    // A skipped test reads as a passed one, so CI has to have it.
+    assert!(
+        path.exists() || std::env::var_os("CI").is_none(),
+        "no bundled ludusavi at {path:?}"
+    );
     path.exists().then_some(path)
 }
 
