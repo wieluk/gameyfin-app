@@ -72,13 +72,15 @@ PC. Installed games stay playable. Everything refreshes when the server is back.
 ## Updates
 
 Gameyfin checks GitHub at startup and twice a day while it runs (switch off in **Settings,
-About**). What happens next depends on how you installed it:
+About**). **Review update** shows what changed in every version since yours before anything is
+installed. What happens next depends on how you installed it:
 
 | Install | Updates |
 | --- | --- |
-| Windows `.exe`, macOS | Gameyfin downloads and applies the update itself. |
-| Flatpak | Updates come from the Flatpak repository; the button runs the same update. |
-| `.deb`, `.rpm` | Your package manager owns the files, so Gameyfin only tells you a new version exists. |
+| Windows `.exe` | Gameyfin downloads the update, closes to install it and opens again. |
+| macOS | Gameyfin downloads and applies the update itself, then offers a restart. |
+| Flatpak | Updates come from the Flatpak repository; the button runs the same update. Gameyfin offers a restart, also when your system installed the update. |
+| `.deb`, `.rpm` | Gameyfin cannot replace the package, so the button opens the page to download the new one. |
 
 ## Account
 

@@ -2,6 +2,7 @@
 
 import type { LibraryEntry } from "@/bindings/LibraryEntry";
 import type { PublicSettings } from "@/bindings/PublicSettings";
+import type { UpdateStatus } from "@/bindings/UpdateStatus";
 
 function entry(
   id: number,
@@ -138,7 +139,17 @@ const answers: Record<string, unknown> = {
   list_prefixes: [],
   rescan_library: 0,
   save_state: { kind: "off" },
-  update_status: { currentVersion: "0.0.0-dev", available: false, canInstall: false },
+  update_status: {
+    currentVersion: "0.0.0-dev",
+    latestVersion: null,
+    available: false,
+    channel: "development",
+    canInstall: false,
+    releaseUrl: "https://demo.invalid/releases",
+    releases: [],
+    restartNeeded: false,
+    error: null,
+  } satisfies UpdateStatus,
 };
 
 export async function mockInvoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {

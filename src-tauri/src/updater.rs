@@ -1,6 +1,8 @@
 //! App updates: Windows and macOS replace themselves, a Flatpak asks the host, deb and rpm only tell.
 
+use std::path::Path;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use gameyfin_core::Host;
@@ -13,8 +15,8 @@ use crate::progress::Throttle;
 use crate::sandbox::{host_command, host_flatpak, info_value, printed};
 use crate::state::AppState;
 
-/// The release feed. A draft release is not published, so this only ever sees real ones.
-const LATEST_RELEASE_URL: &str = "https://api.github.com/repos/wieluk/gameyfin-app/releases/latest";
+/// Every release rather than the latest: it brings the notes in between, and an older Mac build.
+const RELEASES_URL: &str = "https://api.github.com/repos/wieluk/gameyfin-app/releases?per_page=100";
 
 /// Where a user is sent when their package cannot update itself.
 const RELEASES_PAGE: &str = "https://github.com/wieluk/gameyfin-app/releases/latest";
@@ -67,9 +69,55 @@ pub struct UpdateStatus {
     pub channel: Channel,
     pub can_install: bool,
     pub release_url: String,
-    /// The release notes, trimmed to something a panel can show.
-    pub notes: Option<String>,
+    /// What each version after the running one changed, newest first.
+    pub releases: Vec<ReleaseNotes>,
+    /// True when a newer version is installed already, by us or by the system.
+    pub restart_needed: bool,
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ReleaseNotes {
+    pub version: String,
+    /// Markdown, empty when the release has none.
+    pub notes: String,
+    pub published_at: Option<String>,
+}
+
+impl UpdateStatus {
+    /// Offers the newest release built for `host`, with the notes of every version up to it.
+    fn offer(&mut self, releases: Vec<Release>, host: Host) {
+        let mut published: Vec<_> = releases
+            .into_iter()
+            .filter(|release| !release.draft && !release.prerelease)
+            .filter_map(|release| Some((parse_version(&release.tag_name)?, release)))
+            .collect();
+        published.sort_by(|(a, _), (b, _)| b.cmp(a));
+        let Some(newest) = published.iter().position(|(_, r)| r.is_for(host)) else {
+            return;
+        };
+
+        let (version, release) = &published[newest];
+        self.latest_version = Some(version.to_string());
+        if let Some(url) = &release.html_url {
+            self.release_url = url.clone();
+        }
+        let Some(running) = parse_version(&self.current_version) else {
+            return;
+        };
+        self.releases = published
+            .drain(newest..)
+            .take_while(|(version, _)| *version > running)
+            .map(|(version, release)| ReleaseNotes {
+                version: version.to_string(),
+                notes: release.body.unwrap_or_default().trim().to_string(),
+                published_at: release.published_at,
+            })
+            .collect();
+        self.available = !self.releases.is_empty();
+    }
 }
 
 #[derive(Debug, Clone, Serialize, ts_rs::TS)]
@@ -130,6 +178,8 @@ struct Release {
     #[serde(default)]
     html_url: Option<String>,
     #[serde(default)]
+    published_at: Option<String>,
+    #[serde(default)]
     prerelease: bool,
     #[serde(default)]
     draft: bool,
@@ -150,13 +200,9 @@ impl Release {
     }
 }
 
-/// Non-semver counts as "not newer", or a bad tag would nag forever.
-pub fn is_newer(tag: &str, current: &str) -> bool {
-    let parse = |text: &str| semver::Version::parse(text.trim().trim_start_matches(['v', 'V']));
-    match (parse(tag), parse(current)) {
-        (Ok(latest), Ok(running)) => latest > running,
-        _ => false,
-    }
+/// None for a tag that is not semver, which is never offered, or it would nag forever.
+fn parse_version(tag: &str) -> Option<semver::Version> {
+    semver::Version::parse(tag.trim().trim_start_matches(['v', 'V'])).ok()
 }
 
 pub fn current_version() -> &'static str {
@@ -170,17 +216,43 @@ const CHECK_REUSE: Duration = Duration::from_secs(60 * 60);
 static LAST_CHECK: tokio::sync::Mutex<Option<(Instant, UpdateStatus)>> =
     tokio::sync::Mutex::const_new(None);
 
+/// Set once an update is on disk, since a window rebuilt from the tray has forgotten it.
+static INSTALLED: AtomicBool = AtomicBool::new(false);
+
+/// Flatpak puts this file into the copy that is running when it installs another.
+const FLATPAK_UPDATED: &str = "/app/.updated";
+
+fn restart_needed() -> bool {
+    INSTALLED.load(Ordering::Relaxed)
+        || (detect_channel() == Channel::Flatpak && Path::new(FLATPAK_UPDATED).exists())
+}
+
 /// [`check`], reusing a recent answer unless `force`. A failed check is never reused.
 pub async fn check_cached(state: &AppState, force: bool) -> UpdateStatus {
     let mut last = LAST_CHECK.lock().await;
-    if let Some((at, status)) = last.as_ref() {
-        if !force && status.error.is_none() && at.elapsed() < CHECK_REUSE {
-            return status.clone();
+    let recent = last
+        .as_ref()
+        .filter(|(at, status)| !force && status.error.is_none() && at.elapsed() < CHECK_REUSE);
+    let status = match recent {
+        Some((_, status)) => status.clone(),
+        None => {
+            let mut status = check(state).await;
+            // Going offline does not take back an offer already made.
+            if let (Some(_), Some((_, before))) = (&status.error, last.take()) {
+                status = UpdateStatus {
+                    error: status.error,
+                    ..before
+                };
+            }
+            *last = Some((Instant::now(), status.clone()));
+            status
         }
+    };
+    // Never from the cache: the system can update a Flatpak at any time.
+    UpdateStatus {
+        restart_needed: restart_needed(),
+        ..status
     }
-    let status = check(state).await;
-    *last = Some((Instant::now(), status.clone()));
-    status
 }
 
 /// Announces each release once, however long Gameyfin sits in the tray.
@@ -200,9 +272,9 @@ pub async fn watch_for_updates(app: AppHandle) {
             }
             if let Some(version) = unannounced(&status, announced.as_deref()) {
                 crate::notify::update_available(&app, &version).await;
-                let _ = app.emit("update-available", status);
                 announced = Some(version);
             }
+            let _ = app.emit("update-status", status);
         }
         tokio::time::sleep(wait).await;
     }
@@ -213,13 +285,13 @@ fn unannounced(status: &UpdateStatus, announced: Option<&str>) -> Option<String>
     status
         .latest_version
         .clone()
-        .filter(|version| status.available && announced != Some(version))
+        .filter(|version| status.available && !status.restart_needed && announced != Some(version))
 }
 
-async fn latest_release(state: &AppState) -> Result<Release, String> {
+async fn published_releases(state: &AppState) -> Result<Vec<Release>, String> {
     let response = state
         .http()
-        .get(LATEST_RELEASE_URL)
+        .get(RELEASES_URL)
         .header(reqwest::header::ACCEPT, "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2022-11-28")
         .send()
@@ -250,7 +322,8 @@ pub async fn check(state: &AppState) -> UpdateStatus {
         channel,
         can_install: channel.can_install(),
         release_url: RELEASES_PAGE.to_string(),
-        notes: None,
+        releases: Vec::new(),
+        restart_needed: false,
         error: None,
     };
 
@@ -259,33 +332,10 @@ pub async fn check(state: &AppState) -> UpdateStatus {
         return status;
     }
 
-    let release = match latest_release(state).await {
-        Ok(release) => release,
-        Err(reason) => {
-            status.error = Some(reason);
-            return status;
-        }
-    };
-
-    // `releases/latest` excludes both already, but a wrong offer would be costly.
-    if release.draft || release.prerelease || !release.is_for(Host::current()) {
-        return status;
+    match published_releases(state).await {
+        Ok(releases) => status.offer(releases, Host::current()),
+        Err(reason) => status.error = Some(reason),
     }
-
-    status.available = is_newer(&release.tag_name, current_version());
-    status.latest_version = Some(release.tag_name.trim_start_matches(['v', 'V']).to_string());
-    if let Some(url) = release.html_url {
-        status.release_url = url;
-    }
-    status.notes = release.body.map(|body| {
-        let trimmed = body.trim();
-        if trimmed.chars().count() > 800 {
-            let cut: String = trimmed.chars().take(800).collect();
-            format!("{cut}…")
-        } else {
-            trimmed.to_string()
-        }
-    });
 
     if status.available {
         tracing::info!(
@@ -325,10 +375,16 @@ fn flatpak_outcome(
     before: Option<&str>,
     after: Option<&str>,
 ) -> CommandResult<UpdateOutcome> {
-    if before.is_none() || before != after {
+    let (Some(after), Some(known)) = (after, before.or(running)) else {
+        return Err(CommandError::msg(
+            "Flatpak finished, but Gameyfin could not read which version is installed now. \
+             Restart Gameyfin, then check the version in Settings, About.",
+        ));
+    };
+    if known != after {
         return Ok(UpdateOutcome::installed());
     }
-    if running.is_some() && running != after {
+    if running.is_some_and(|running| running != after) {
         return Ok(UpdateOutcome {
             message: "Already updated. Restart Gameyfin to run the new version.".to_string(),
             restart_needed: true,
@@ -340,13 +396,23 @@ fn flatpak_outcome(
     ))
 }
 
-/// The percentage flatpak prints in a progress line, such as `Updating… 45%`.
+/// How far a line such as `Updating 2/3… ███ 45%` is through all its parts, in percent.
 fn percent_in(line: &str) -> Option<u8> {
-    line.split(|c: char| c.is_whitespace() || "()[]".contains(c))
-        .filter_map(|token| token.strip_suffix('%'))
-        .filter_map(|digits| digits.parse::<u16>().ok())
-        .next_back()
-        .map(|percent| percent.min(100) as u8)
+    let percent = line
+        .split_whitespace()
+        .filter_map(|token| token.strip_suffix('%')?.parse::<u32>().ok())
+        .next_back()?
+        .min(100);
+    // The words around the count are translated, and not always set off by a space.
+    let count = |token: &str| {
+        let (part, parts) = token
+            .trim_matches(|c: char| !c.is_ascii_digit())
+            .split_once('/')?;
+        let (part, parts) = (part.parse::<u32>().ok()?, parts.parse::<u32>().ok()?);
+        (1..=parts).contains(&part).then_some((part, parts))
+    };
+    let (part, parts) = line.split_whitespace().find_map(count).unwrap_or((1, 1));
+    Some((((part - 1) * 100 + percent) / parts) as u8)
 }
 
 /// Reads a pipe to its end, showing flatpak's progress. Splits on `\r` for the bars.
@@ -380,10 +446,11 @@ async fn follow_flatpak(app: Option<&AppHandle>, pipe: Option<impl AsyncRead + U
     text.trim().to_string()
 }
 
-/// Runs `flatpak update` on the host, following its output so the banner can move.
+/// Runs `flatpak update` on the host, following its output so the bar can move.
+/// Not with `--noninteractive`, which prints no progress. `-y` already asks nothing.
 async fn host_flatpak_update(app: &AppHandle, app_id: &str) -> CommandResult<()> {
     let mut child = host_command("flatpak")
-        .args(["update", "-y", "--noninteractive", app_id])
+        .args(["update", "-y", app_id])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -455,11 +522,15 @@ pub async fn update_status(
 /// Installs an update where the format allows. Returns what happens next, for the user.
 #[tauri::command]
 pub async fn install_update(app: tauri::AppHandle) -> CommandResult<UpdateOutcome> {
+    static INSTALLING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let Ok(_only) = INSTALLING.try_lock() else {
+        return Err(CommandError::msg("An update is already being installed."));
+    };
     // Windows' installer ends this process to replace it.
     if cfg!(windows) {
         refuse_during_game()?;
     }
-    match detect_channel() {
+    let outcome = match detect_channel() {
         Channel::Flatpak => flatpak_update(&app).await,
         Channel::SelfInstall => self_install(&app).await,
         Channel::SystemPackage => Err(CommandError::msg(
@@ -470,7 +541,11 @@ pub async fn install_update(app: tauri::AppHandle) -> CommandResult<UpdateOutcom
         Channel::Development => Err(CommandError::msg(
             "This is a development build; there is nothing to update it to.",
         )),
+    }?;
+    if outcome.restart_needed {
+        INSTALLED.store(true, Ordering::Relaxed);
     }
+    Ok(outcome)
 }
 
 /// Leaving now would lose the upload of the running game's saves.
@@ -483,12 +558,30 @@ fn refuse_during_game() -> CommandResult<()> {
     Ok(())
 }
 
+/// The signed manifest of one release, so what is installed is what the notes described.
+fn manifest_url(version: &str) -> CommandResult<url::Url> {
+    url::Url::parse(&format!(
+        "https://github.com/wieluk/gameyfin-app/releases/download/v{version}/latest.json"
+    ))
+    .context("could not read the address of the update")
+}
+
 /// Applies a signed update. Reports a build without a signing key, which cannot.
 async fn self_install(app: &AppHandle) -> CommandResult<UpdateOutcome> {
     use tauri_plugin_updater::UpdaterExt;
 
     emit_progress(app, UpdateProgress::step("Looking for the new version…"));
-    let updater = app.updater().map_err(|e| {
+    let mut builder = app.updater_builder();
+    // Without an answer from GitHub's API the configured address, the latest release, stands.
+    if let Some(version) = check_cached(&app.state::<AppState>(), false)
+        .await
+        .latest_version
+    {
+        builder = builder
+            .endpoints(vec![manifest_url(&version)?])
+            .context("could not look for the update")?;
+    }
+    let updater = builder.build().map_err(|e| {
         CommandError::msg(format!(
             "the updater is not available in this build: {e}. \
              Download the new version from the releases page instead."
@@ -596,31 +689,82 @@ mod tests {
             channel: Channel::Flatpak,
             can_install: true,
             release_url: String::new(),
-            notes: None,
+            releases: Vec::new(),
+            restart_needed: false,
             error: None,
         };
         assert_eq!(unannounced(&status, None), Some("1.1.0".into()));
         assert_eq!(unannounced(&status, Some("1.1.0")), None);
         assert_eq!(unannounced(&status, Some("1.0.5")), Some("1.1.0".into()));
 
+        // Installed by the system already, so there is nothing left to fetch.
+        status.restart_needed = true;
+        assert_eq!(unannounced(&status, None), None);
+        status.restart_needed = false;
+
         status.available = false;
         assert_eq!(unannounced(&status, None), None);
     }
 
-    #[test]
-    fn a_release_without_a_mac_build_is_not_offered_on_a_mac() {
-        let release = |assets: &str| -> Release {
-            serde_json::from_str(&format!(r#"{{"tag_name":"v2.0.0","assets":[{assets}]}}"#))
-                .unwrap()
+    fn offered(current: &str, host: Host, releases: serde_json::Value) -> UpdateStatus {
+        let mut status = UpdateStatus {
+            current_version: current.into(),
+            latest_version: None,
+            available: false,
+            channel: Channel::SelfInstall,
+            can_install: true,
+            release_url: String::new(),
+            releases: Vec::new(),
+            restart_needed: false,
+            error: None,
         };
-        let without = release(r#"{"name":"gameyfin-app_2.0.0_x64-setup.exe"}"#);
-        let with = release(r#"{"name":"gameyfin-app_2.0.0_aarch64.app.tar.gz"}"#);
-        assert!(!without.is_for(Host::Mac) && with.is_for(Host::Mac));
-        assert!(without.is_for(Host::Windows) && without.is_for(Host::Linux));
+        status.offer(serde_json::from_value(releases).unwrap(), host);
+        status
+    }
+
+    fn versions(status: &UpdateStatus) -> Vec<&str> {
+        status.releases.iter().map(|r| r.version.as_str()).collect()
     }
 
     #[test]
-    fn is_newer_compares_semver_and_refuses_to_guess() {
+    fn every_version_since_the_running_one_brings_its_notes() {
+        // Out of order, as a patch for an older line would be.
+        let status = offered(
+            "1.0.0",
+            Host::Linux,
+            serde_json::json!([
+                {"tag_name": "v1.0.1", "body": "- Two\n", "published_at": "2026-12-23T00:00:00Z"},
+                {"tag_name": "v1.10.0", "body": "- Four", "html_url": "https://example.org/1.10.0"},
+                {"tag_name": "v1.9.0", "body": null},
+                {"tag_name": "v2.0.0-beta.1", "prerelease": true},
+                {"tag_name": "v3.0.0", "draft": true},
+                {"tag_name": "nightly"},
+                {"tag_name": "v1.0.0", "body": "- One"},
+            ]),
+        );
+        assert!(status.available);
+        assert_eq!(status.latest_version.as_deref(), Some("1.10.0"));
+        assert_eq!(status.release_url, "https://example.org/1.10.0");
+        assert_eq!(versions(&status), ["1.10.0", "1.9.0", "1.0.1"]);
+        assert_eq!(status.releases[1].notes, "");
+        assert_eq!(status.releases[2].notes, "- Two");
+    }
+
+    #[test]
+    fn a_mac_is_offered_the_newest_release_built_for_it() {
+        let releases = serde_json::json!([
+            {"tag_name": "v2.1.0", "assets": [{"name": "gameyfin-app_2.1.0_x64-setup.exe"}]},
+            {"tag_name": "v2.0.0", "assets": [{"name": "gameyfin-app_2.0.0_aarch64.app.tar.gz"}]},
+        ]);
+        let mac = offered("1.0.0", Host::Mac, releases.clone());
+        assert_eq!(versions(&mac), ["2.0.0"]);
+        assert!(!offered("2.0.0", Host::Mac, releases.clone()).available);
+        let windows = offered("1.0.0", Host::Windows, releases);
+        assert_eq!(versions(&windows), ["2.1.0", "2.0.0"]);
+    }
+
+    #[test]
+    fn versions_compare_as_semver_and_refuse_to_guess() {
         for (candidate, current, expected, why) in [
             ("v0.2.0", "0.1.0", true, "minor bump"),
             ("0.1.1", "0.1.0", true, "patch bump"),
@@ -645,7 +789,9 @@ mod tests {
             ("v1.2", "0.1.0", false, "not a full version"),
             ("v0.2.0", "not-a-version", false, "unparseable current"),
         ] {
-            assert_eq!(is_newer(candidate, current), expected, "{why}");
+            let releases = serde_json::json!([{"tag_name": candidate}]);
+            let status = offered(current, Host::Linux, releases);
+            assert_eq!(status.available, expected, "{why}");
         }
     }
 
@@ -660,11 +806,20 @@ mod tests {
 
     #[test]
     fn a_percentage_is_read_off_a_progress_line() {
-        assert_eq!(percent_in("Updating… 45%"), Some(45));
-        assert_eq!(percent_in("[███      ] 12%"), Some(12));
-        assert_eq!(percent_in("Downloading 3/4 (67%)"), Some(67));
-        // Two numbers on one line: the later one is the newer state.
-        assert_eq!(percent_in("1/2 10% 2/2 90%"), Some(90));
+        // As flatpak 1.16 prints them into a pipe.
+        assert_eq!(
+            percent_in("Updating…                        0%  0 bytes/s"),
+            Some(0)
+        );
+        assert_eq!(
+            percent_in("Updating… █████████▍             45%  1.2 MB/s  00:12"),
+            Some(45)
+        );
+        // With a new runtime there are several parts, each counting to 100 on its own.
+        assert_eq!(percent_in("Installing 1/2… ████ 100%"), Some(50));
+        assert_eq!(percent_in("Updating 2/2… ██ 50%  3 MB/s"), Some(75));
+        assert_eq!(percent_in("正在更新2/2… ██ 50%"), Some(75));
+        assert_eq!(percent_in("Updating 0/0… 50%"), Some(50));
         // A count past 100 would push the bar out of its track.
         assert_eq!(percent_in("120%"), Some(100));
         assert_eq!(percent_in("Info: nothing to count here"), None);
@@ -712,7 +867,10 @@ mod tests {
             !restart(Some("old"), Some("old")),
             "nothing newer to install"
         );
-        // An older Flatpak may not say what is running, which is no reason to claim an update.
+        // Not knowing what is installed now is no reason to claim an update.
+        assert!(flatpak_outcome(running, Some("old"), None).is_err());
+        assert!(flatpak_outcome(None, None, Some("new")).is_err());
+        // An older Flatpak may not say what is running.
         assert!(flatpak_outcome(None, Some("old"), Some("old")).is_err());
     }
 

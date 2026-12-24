@@ -159,6 +159,44 @@ function allSaveStates() {
     scope === "installed" ? window.__rows.filter((x) => x.installed) : window.__rows;
 }
 
+describe("Updating", () => {
+  it("shows the release notes, scrolling between a fixed header and footer, then the progress", async () => {
+    await open("/settings?tab=about", () => {
+      const change = (n) => `- Change number ${n} that is long enough to wrap onto a second line in a narrow window`;
+      const releases = ["1.2.0", "1.1.0", "1.0.1"].map((version) => ({
+        version,
+        notes: `### Changes\n\n${Array.from({ length: 12 }, (_, n) => change(n + 1)).join("\n")}`,
+        publishedAt: "2026-12-23T10:00:00Z",
+      }));
+      window.__handlers.get_settings = (_, answers) => ({ ...answers.get_settings, checkForUpdates: true });
+      window.__handlers.update_status = (_, answers) => ({
+        ...answers.update_status,
+        currentVersion: "1.0.0", latestVersion: "1.2.0", available: true, canInstall: true, channel: "flatpak", releases,
+      });
+      window.__handlers.install_update = () => new Promise(() => {});
+    }, { viewport: { width: 800, height: 600 } });
+
+    await page.getByRole("button", { name: "Review update" }).first().click();
+    const dialog = page.getByRole("dialog");
+    const notes = dialog.getByRole("region", { name: "What is new" });
+    await notes.getByText("1.0.1").waitFor();
+    await shot("update-notes");
+    assert.ok(await notes.evaluate((el) => el.scrollHeight > el.clientHeight), "the notes scroll");
+    const update = dialog.getByRole("button", { name: "Update to 1.2.0" });
+    const box = await update.boundingBox();
+    assert.ok(box.y + box.height <= 600, "the button stays in the window");
+    assert.deepEqual(await overflow(), []);
+
+    await update.click();
+    await dialog.getByRole("progressbar").waitFor();
+    await shot("update-running");
+    await dialog.getByRole("button", { name: "Hide" }).click();
+    await page.getByRole("button", { name: "Details" }).waitFor();
+    await shot("update-banner");
+    assert.equal((await calls("install_update")).length, 1);
+  });
+});
+
 describe("A library file that cannot be read or saved", () => {
   it("says so until it is saved, and reads everything again once it can", async () => {
     await open("/", () => {

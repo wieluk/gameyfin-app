@@ -135,7 +135,8 @@ html[data-pad-focus="true"] :focus {
   to { transform: translateX(233%); }
 }
 @media (prefers-reduced-motion: reduce) {
-  .progress-unknown { animation: none; }
+  /* Standing still, a short piece reads as a percentage. */
+  .progress-unknown { width: 100%; opacity: 0.4; animation: none; }
 }
 
 @keyframes pad-hold {
