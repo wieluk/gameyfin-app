@@ -22,6 +22,21 @@ const SECTIONS = [
   { title: "Fixed", type: "fix" },
 ];
 
+/** What ends up in the app. A commit that touches none of it, such as CI or docs, is left out. */
+const SHIPPED = [
+  "src",
+  "src-tauri",
+  "crates",
+  "flatpak",
+  "licenses",
+  ":!*.test.ts",
+  ":!*.test.tsx",
+  ":!crates/*/tests/*",
+  ":!flatpak/*.metainfo.xml",
+  // Dependency updates.
+  ":!*/Cargo.toml",
+];
+
 const capitalize = (text) => text.charAt(0).toUpperCase() + text.slice(1);
 
 const ACRONYMS = new Set(["api", "ci", "ui"]);
@@ -96,6 +111,11 @@ function git(...args) {
 
 const lines = (text) => text.split("\n").filter(Boolean);
 
+/** The subjects of the commits in `range` that changed the app itself, newest first. */
+export const changesIn = (range) =>
+  // Full history, or git skips a merged branch whose files end up the same.
+  lines(git("log", "--no-merges", "--full-history", "--format=%s", range, "--", ...SHIPPED));
+
 /** `tag` and the releases before it in its history, newest first. Needs a full clone. */
 export function releasesUpTo(tag, limit = HISTORY) {
   const tags = lines(git("tag", "--list", "v*", "--merged", tag, "--sort=-v:refname"));
@@ -105,7 +125,7 @@ export function releasesUpTo(tag, limit = HISTORY) {
       tag: name,
       version: name.replace(/^v/, ""),
       date: git("log", "-1", "--format=%cs", name),
-      sections: groupCommits(lines(git("log", "--no-merges", "--format=%s", range))),
+      sections: groupCommits(changesIn(range)),
     };
   });
 }
