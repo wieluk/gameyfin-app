@@ -26,7 +26,7 @@ const OUT_DIR = join(ROOT, "src-tauri", "binaries");
 const SIDECARS = {
   ludusavi: {
     // renovate: datasource=github-releases depName=mtkennerly/ludusavi
-    version: "0.31.0",
+    version: "0.32.1",
     url: (v, asset) => `https://github.com/mtkennerly/ludusavi/releases/download/v${v}/${asset}`,
     targets: {
       "linux-x64": {
