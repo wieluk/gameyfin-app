@@ -26,26 +26,26 @@ const OUT_DIR = join(ROOT, "src-tauri", "binaries");
 const SIDECARS = {
   ludusavi: {
     // renovate: datasource=github-releases depName=mtkennerly/ludusavi
-    version: "0.31.0",
+    version: "0.32.1",
     url: (v, asset) => `https://github.com/mtkennerly/ludusavi/releases/download/v${v}/${asset}`,
     targets: {
       "linux-x64": {
         triple: "x86_64-unknown-linux-gnu",
         asset: (v) => `ludusavi-v${v}-linux.tar.gz`,
         member: "ludusavi",
-        sha256: "7322ff45d41eae7ae064a80d8c9ecccc5b8fb6fc090a603a66369cd4b054068d",
+        sha256: "a7ede76ef4d475805e59c0641b5ee6009c0d26f26226b02b146371dd02a585f3",
       },
       "win32-x64": {
         triple: "x86_64-pc-windows-msvc",
         asset: (v) => `ludusavi-v${v}-win64.zip`,
         member: "ludusavi.exe",
-        sha256: "f47a8ad8c708f01d2eb124704973beffab205e292f5287a10fc4a101f8d68706",
+        sha256: "54d7f2d086f42cb6713d5910f7596e57c26f7276d74efe5580fc1445f9c7998c",
       },
       "darwin-arm64": {
         triple: "aarch64-apple-darwin",
         asset: (v) => `ludusavi-v${v}-mac.tar.gz`,
         member: "ludusavi",
-        sha256: "5787e64d4c795180ab485535cae0b0ef6ee14d4fbe3813797a86913a37cc47f1",
+        sha256: "b1e1ebab674a855214d9d71a0a78a081cb07e7bb17df327910ba458088d1a78a",
       },
     },
     // Ask the binary rather than trusting its presence, so a version bump replaces the old build.
