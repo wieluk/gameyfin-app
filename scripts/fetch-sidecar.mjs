@@ -44,7 +44,7 @@ const SIDECARS = {
       "darwin-arm64": {
         triple: "aarch64-apple-darwin",
         asset: (v) => `ludusavi-v${v}-mac.tar.gz`,
-        member: "ludusavi",
+        member: join("Ludusavi.app", "Contents", "MacOS", "Ludusavi"),
         sha256: "b1e1ebab674a855214d9d71a0a78a081cb07e7bb17df327910ba458088d1a78a",
       },
     },

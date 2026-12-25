@@ -204,17 +204,19 @@ pub async fn remove(config_dir: &Path) -> CoreResult<()> {
     Ok(())
 }
 
-/// The helper in the unpacked tree. Searched, since the layout is upstream's to change.
+/// The helper in the unpacked tree. Searched, since the layout is upstream's to change:
+/// from 0.32 the Mac build is `Ludusavi.app/Contents/MacOS/Ludusavi`.
 fn find_binary(root: &Path) -> CoreResult<PathBuf> {
     let wanted = binary_name();
     let mut stack = vec![root.to_path_buf()];
 
     while let Some(dir) = stack.pop() {
         for entry in std::fs::read_dir(&dir)? {
-            let path = entry?.path();
+            let entry = entry?;
+            let (path, entry_name) = (entry.path(), entry.file_name());
             if path.is_dir() {
                 stack.push(path);
-            } else if path.file_name().and_then(|n| n.to_str()) == Some(wanted) {
+            } else if entry_name.eq_ignore_ascii_case(wanted) {
                 return Ok(path);
             }
         }
@@ -326,6 +328,21 @@ mod tests {
         } else {
             assert!(name.ends_with("linux.tar.gz"), "{name}");
         }
+    }
+
+    #[test]
+    fn the_helper_is_found_inside_an_app_and_in_any_case() {
+        let dir = std::env::temp_dir().join(format!("gameyfin-tool-app-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let inside = dir.join("Ludusavi.app/Contents/MacOS");
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::write(dir.join("Ludusavi.app/Contents/Info.plist"), "").unwrap();
+        assert!(find_binary(&dir).is_err());
+
+        let helper = inside.join(binary_name().replace("ludusavi", "Ludusavi"));
+        std::fs::write(&helper, "").unwrap();
+        assert_eq!(find_binary(&dir).unwrap(), helper);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
