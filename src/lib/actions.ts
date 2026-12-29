@@ -30,6 +30,7 @@ const waiting = (label: string, icon: PrimaryAction["icon"]): PrimaryAction => (
 });
 
 const PLAY: PrimaryAction = { label: "Play", icon: "play", disabled: false, run: backend.launch };
+const PLAY_ELEVATED: PrimaryAction = { ...PLAY, label: "Run as administrator", run: backend.launchElevated };
 
 export function primaryAction(state: GameState): PrimaryAction {
   switch (state.kind) {
@@ -38,7 +39,8 @@ export function primaryAction(state: GameState): PrimaryAction {
       if (state.busy && state.busy.kind !== "failed") {
         return waiting(state.busy.kind === "preparing" ? "Setting up…" : "Installing…", "play");
       }
-      return PLAY;
+      // A refused setup leaves the game playable; only a refused start needs the other button.
+      return state.busy?.stage === "launch" && state.busy.elevationRequired ? PLAY_ELEVATED : PLAY;
     case "running":
       return waiting("Running", "play");
     // These need the chooser (see `needsChooser`). Only an archive is extracted first.
@@ -64,9 +66,7 @@ export function primaryAction(state: GameState): PrimaryAction {
     case "failed":
       // Retries the step that failed. A launch failure offers Play, not a download.
       if (state.stage === "launch") {
-        return state.elevationRequired
-          ? { label: "Run as administrator", icon: "play", disabled: false, run: backend.launchElevated }
-          : PLAY;
+        return state.elevationRequired ? PLAY_ELEVATED : PLAY;
       }
       return {
         label: `Retry ${state.stage}`,
@@ -84,8 +84,14 @@ export function needsChooser(state: GameState): boolean {
   return (
     state.kind === "downloaded" ||
     state.kind === "extracted" ||
-    (state.kind === "failed" && state.stage !== "download")
+    (state.kind === "failed" && state.stage !== "download" && state.stage !== "launch")
   );
+}
+
+/** Why the last step failed. An installed game keeps its state and carries the failure in it. */
+export function failureMessage(state: GameState): string | null {
+  if (state.kind === "failed") return state.message;
+  return state.kind === "installed" && state.busy?.kind === "failed" ? state.busy.message : null;
 }
 
 export function isInstalled(entry: Pick<LibraryEntry, "state">): boolean {

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
-import { isInDownloads, isInstalled, isLocal, primaryAction } from "./actions";
+import { backend } from "./backend";
+import { failureMessage, isInDownloads, isInstalled, isLocal, needsChooser, primaryAction } from "./actions";
 import * as fixture from "./testing";
 import type { GameState } from "@/types";
 
@@ -76,6 +77,31 @@ describe("an installed game with work in progress", () => {
   });
 });
 
+describe("an installed game that fails to start", () => {
+  const refused = (stage: "launch" | "install", elevationRequired = true) =>
+    fixture.installed({ busy: { kind: "failed", message: "It was refused", stage, elevationRequired } });
+
+  it("offers administrator rights when the start was refused without them", () => {
+    expect(primaryAction(refused("launch"))).toMatchObject({
+      label: "Run as administrator",
+      disabled: false,
+      run: backend.launchElevated,
+    });
+  });
+
+  it("offers Play after any other failure", () => {
+    expect(primaryAction(refused("launch", false)).run).toBe(backend.launch);
+    // The setup was refused, not the game: running that as administrator would not help.
+    expect(primaryAction(refused("install")).run).toBe(backend.launch);
+  });
+
+  it("says why", () => {
+    expect(failureMessage(refused("launch"))).toBe("It was refused");
+    expect(failureMessage(fixture.failed({ message: "It broke" }))).toBe("It broke");
+    expect(failureMessage(fixture.installed())).toBeNull();
+  });
+});
+
 describe("a game that fails to start", () => {
   const failedLaunch = fixture.failed({ stage: "launch" });
 
@@ -88,6 +114,8 @@ describe("a game that fails to start", () => {
 
   it("offers Play rather than Retry download", () => {
     expect(primaryAction(failedLaunch).label).toBe("Play");
+    // Else pressing it opens the install dialog instead.
+    expect(needsChooser(failedLaunch)).toBe(false);
   });
 
   it("offers administrator rights once it would not start without them", () => {

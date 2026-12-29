@@ -6,7 +6,7 @@ import { ExecutablePicker } from "./ExecutablePicker";
 import { GameSaves } from "./GameSaves";
 import { Icon } from "./Icon";
 import { ShortcutOptions } from "./ShortcutOptions";
-import { installedFiles, isInstalled, primaryAction } from "@/lib/actions";
+import { failureMessage, installedFiles, isInstalled, primaryAction } from "@/lib/actions";
 import { backend } from "@/lib/backend";
 import { isMac } from "@/lib/platform";
 import { keys, useInvalidate } from "@/lib/queries";
@@ -43,6 +43,7 @@ export function GameDetail({
   const { game, state } = entry;
   // No path while the game runs, which hides the picker until it can be changed again.
   const { path, executable } = installedFiles(state);
+  const failure = failureMessage(state);
   const stop = useAction();
   const invalidate = useInvalidate();
 
@@ -105,9 +106,7 @@ export function GameDetail({
             {isInstalled(entry) && <ShortcutOptions gameId={game.id} inline />}
           </div>
 
-          {state.kind === "failed" && (
-            <Alert className="mb-5">{state.message}</Alert>
-          )}
+          {failure && <Alert className="mb-5">{failure}</Alert>}
           {stop.error && <Alert className="mb-5">{stop.error}</Alert>}
           {isMac && !isInstalled(entry) && mayLackMacVersion(game.platforms) && (
             <Alert className="mb-5">

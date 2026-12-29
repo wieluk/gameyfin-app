@@ -192,7 +192,11 @@ function InstalledBadge({ busy }: { busy: Extract<GameState, { kind: "installed"
     case undefined:
       return <Pill>Installed</Pill>;
     case "failed":
-      return <Pill tone="bg-danger/85" title={busy.message}>Setup failed</Pill>;
+      return (
+        <Pill tone="bg-danger/85" title={busy.message}>
+          {busy.stage === "launch" ? STAGE_FAILURE.launch : "Setup failed"}
+        </Pill>
+      );
     case "installing":
       return busy.progress ? <InstallingStrip progress={busy.progress} /> : <Pill>Installing…</Pill>;
     case "preparing": {

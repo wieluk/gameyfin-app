@@ -487,3 +487,30 @@ describe("layouts", () => {
     }
   }
 });
+
+describe("A start refused without administrator rights", () => {
+  // The backend keeps the game installed and puts the failure under `busy`.
+  function refusedStart() {
+    const busy = { kind: "failed", stage: "launch", message: "It needs administrator rights", elevationRequired: true };
+    window.__handlers.list_entries = (_, answers) =>
+      answers.list_entries.map((e) => (e.game.id === 1 ? { ...e, state: { ...e.state, busy } } : e));
+  }
+
+  it("is explained in Library, and its button retries as administrator", async () => {
+    await open("/", refusedStart, { platform: "Win32" });
+    const tile = page.locator("article").filter({ hasText: "Hollow Knight" }).first();
+    await tile.getByText("Launch failed").waitFor();
+    await tile.getByRole("button", { name: "Hollow Knight", exact: true }).click();
+    const dialog = page.getByRole("dialog", { name: "Hollow Knight" });
+    await dialog.getByText("It needs administrator rights").waitFor();
+    await dialog.getByRole("button", { name: "Run as administrator" }).click();
+    assert.deepEqual(await called("launch_game_elevated"), [{ gameId: 1 }]);
+    assert.deepEqual(await calls("launch_game"), []);
+  });
+
+  it("retries as administrator from Installed too", async () => {
+    await open("/installed?game=1", refusedStart, { platform: "Win32" });
+    await page.getByRole("button", { name: "Run as administrator" }).first().click();
+    assert.deepEqual(await called("launch_game_elevated"), [{ gameId: 1 }]);
+  });
+});
