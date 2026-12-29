@@ -2478,6 +2478,7 @@ pub async fn migrate_saves(
         source.as_ref(),
         destination.as_ref(),
         &scratch,
+        &state.config_dir().join("copied-saves.json"),
         all_versions,
         |done, total| {
             if throttle.ready() || done == total {

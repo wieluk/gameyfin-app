@@ -1,9 +1,9 @@
 //! Copies saves between stores. Never deletes, and never puts an old save above a newer one.
 
-use std::collections::HashMap;
-use std::path::Path;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::save_store::{id_millis, safe_id, version_id, SaveStore, StoreResult};
 use gameyfin_api::saves::{SaveVersion, UploadMetadata, UploadOutcome};
@@ -37,11 +37,70 @@ impl MigrationSummary {
     }
 }
 
-/// Copies every game's newest save, or all of them with `all_versions`.
+/// The copy last made of each game on a server, which dates it by the upload. Without the
+/// original's date, the saves that followed it would look older than their own predecessor.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Copies {
+    /// By store, then by game.
+    stores: BTreeMap<String, BTreeMap<i64, Copied>>,
+    #[serde(skip)]
+    file: PathBuf,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Copied {
+    id: String,
+    /// When the original was saved, in epoch millis.
+    written: u64,
+}
+
+impl Copies {
+    /// Starts empty when unreadable, which only leaves more out as older.
+    async fn load(file: &Path) -> Self {
+        let text = tokio::fs::read(file).await.unwrap_or_default();
+        let mut copies: Self = serde_json::from_slice(&text).unwrap_or_default();
+        copies.file = file.to_path_buf();
+        copies
+    }
+
+    async fn record(&mut self, store: &str, game_id: i64, id: &str, original: &SaveVersion) {
+        let games = self.stores.entry(store.to_string()).or_default();
+        let Some(written) = written_at(original) else {
+            games.remove(&game_id);
+            return;
+        };
+        let id = id.to_string();
+        games.insert(game_id, Copied { id, written });
+        // Beside it first, so a crash cannot leave half a file.
+        let partial = self.file.with_extension("tmp");
+        let written = match serde_json::to_vec(self) {
+            Ok(text) => match tokio::fs::write(&partial, text).await {
+                Ok(()) => tokio::fs::rename(&partial, &self.file).await,
+                Err(e) => Err(e),
+            },
+            Err(e) => Err(e.into()),
+        };
+        if let Err(e) = written {
+            tracing::warn!(game_id, error = %e, "could not record a copied save");
+        }
+    }
+
+    /// When the content of a store's current save was made, which for a copy is not its date.
+    fn written(&self, store: &str, game_id: i64, current: &SaveVersion) -> Option<u64> {
+        let copy = self.stores.get(store).and_then(|games| games.get(&game_id));
+        copy.filter(|copy| copy.id == current.id)
+            .map(|copy| copy.written)
+            .or_else(|| written_at(current))
+    }
+}
+
+/// Copies every game's newest save, or all of them with `all_versions`. `copies` is the file
+/// that remembers them for the next run.
 pub async fn migrate<F>(
     source: &dyn SaveStore,
     destination: &dyn SaveStore,
     scratch: &Path,
+    copies: &Path,
     all_versions: bool,
     mut on_progress: F,
 ) -> StoreResult<MigrationSummary>
@@ -58,6 +117,8 @@ where
         .await
         .map_err(|e| ApiError::Other(format!("could not prepare a working folder: {e}")))?;
 
+    let mut copies = Copies::load(copies).await;
+    let store = destination.describe();
     for (index, game_id) in games.iter().copied().enumerate() {
         on_progress(index, games.len());
 
@@ -76,13 +137,23 @@ where
             }
         };
 
-        let steps = plan(&versions, &existing, destination.keeps(), all_versions);
+        let reached = existing
+            .first()
+            .map(|current| copies.written(&store, game_id, current));
+        let steps = plan(
+            &versions,
+            &existing,
+            reached,
+            destination.keeps(),
+            all_versions,
+        );
         let mut game = GameCopy {
             source,
             destination,
             scratch,
             game_id,
             newest: existing.into_iter().next().map(|v| v.id),
+            copies: &mut copies,
         };
         for step in steps {
             match game.take(step, &mut summary).await {
@@ -123,42 +194,43 @@ enum Step<'a> {
 }
 
 /// Decides per version, oldest first. Both lists are newest first; `keeps` as the store says.
+/// `reached` is when the destination's current save was made, if it has one.
 fn plan<'a>(
     versions: &'a [SaveVersion],
     existing: &[SaveVersion],
+    reached: Option<Option<u64>>,
     keeps: Option<usize>,
     all_versions: bool,
 ) -> Vec<Step<'a>> {
-    let same =
-        |a: &SaveVersion, b: &SaveVersion| a.content_hash.eq_ignore_ascii_case(&b.content_hash);
+    let versions = if all_versions {
+        versions
+    } else {
+        &versions[..versions.len().min(1)]
+    };
     let current = existing.first();
-    // A version of the source is the current save there, so only what followed it is newer.
-    let caught_up = current.and_then(|current| versions.iter().position(|v| same(v, current)));
+    // Until a newer save is put above it.
+    let mut on_top = true;
 
     let mut steps = Vec::new();
     // The source's ids as the destination knows them, so a save still names what it was built on.
     let mut renamed: HashMap<&str, String> = HashMap::new();
-    let mut floor = 0;
+    let mut taken: HashSet<String> = existing.iter().map(|v| v.id.clone()).collect();
+    let mut top = current.and_then(|v| id_millis(&v.id)).unwrap_or(0);
     for (index, version) in versions.iter().enumerate().rev() {
         let written = written_at(version);
-        let after_current = match (current, caught_up) {
-            (None, _) => true,
-            (_, Some(position)) => index < position,
-            (Some(current), None) => written > written_at(current),
+        let newer = reached.is_none_or(|reached| written > reached);
+        // A newer save counts as there only on top: a player can return to older content.
+        let known = |held: &&SaveVersion| {
+            same(held, version) && (!newer || on_top && current.is_some_and(|v| v.id == held.id))
         };
         let copy = existing
             .iter()
             .find(|v| v.id == version.id && same(v, version))
-            // Older content that came back on top is a new save, though its bytes are known.
-            .or_else(|| {
-                let returned = after_current && written > current.and_then(written_at);
-                existing.iter().find(|v| !returned && same(v, version))
-            });
+            .or_else(|| existing.iter().rev().find(known));
         if let Some(copy) = copy {
-            // Later versions go above it, unless it stands for a later one with the same bytes.
+            // Unless it stands for a later version with the same bytes.
             if !versions[..index].iter().any(|later| same(later, version)) {
                 renamed.insert(&version.id, copy.id.clone());
-                floor = floor.max(id_millis(&copy.id).unwrap_or(0));
             }
             steps.push(Step::Present {
                 id: copy.id.clone(),
@@ -166,8 +238,9 @@ fn plan<'a>(
             });
             continue;
         }
+        on_top &= !newer;
         if keeps.is_none() {
-            steps.push(if after_current {
+            steps.push(if newer {
                 Step::Upload(version)
             } else {
                 Step::Older
@@ -175,17 +248,24 @@ fn plan<'a>(
             continue;
         }
 
-        let mut millis = written.unwrap_or(0).max(floor + 1);
+        let mut millis = written.unwrap_or(0);
+        if newer {
+            millis = millis.max(top + 1);
+            top = millis;
+        }
         let id = loop {
-            let id = version_id(millis, version.installation_id.as_deref());
             // An id is a file name, and one from a store must not steer a write.
-            let id = safe_id(&id);
-            if !existing.iter().any(|v| v.id == id) {
+            let id = safe_id(&version_id(millis, version.installation_id.as_deref()));
+            if taken.insert(id.clone()) {
                 break id;
             }
             millis += 1;
         };
-        floor = millis;
+        // Whatever its date says, an older save never becomes the current one.
+        if !newer && current.is_some_and(|current| id >= current.id) {
+            steps.push(Step::Older);
+            continue;
+        }
         let base = version.base_save_id.as_deref();
         let to = SaveVersion {
             base_save_id: base.map(|b| renamed.get(b).cloned().unwrap_or_else(|| b.to_string())),
@@ -199,13 +279,14 @@ fn plan<'a>(
         });
     }
 
-    if !all_versions {
-        steps = steps.pop().into_iter().collect();
-    }
     if let Some(keeps) = keeps {
         drop_unkept(&mut steps, existing, keeps);
     }
     steps
+}
+
+fn same(a: &SaveVersion, b: &SaveVersion) -> bool {
+    a.content_hash.eq_ignore_ascii_case(&b.content_hash)
 }
 
 /// Leaves out what the next cleanup would delete again, or every run would copy it anew.
@@ -253,6 +334,7 @@ struct GameCopy<'a> {
     game_id: i64,
     /// The destination's newest save as far as this run knows.
     newest: Option<String>,
+    copies: &'a mut Copies,
 }
 
 impl GameCopy<'_> {
@@ -350,6 +432,10 @@ impl GameCopy<'_> {
         };
         match self.destination.upload(game_id, archive, &metadata).await {
             Ok(UploadOutcome::Stored(stored)) => {
+                let store = self.destination.describe();
+                self.copies
+                    .record(&store, game_id, &stored.id, version)
+                    .await;
                 self.newest = Some(stored.id);
                 Ok(true)
             }

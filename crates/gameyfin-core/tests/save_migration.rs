@@ -50,9 +50,16 @@ async fn bodies(store: &dyn SaveStore, dir: &Path) -> Vec<String> {
 }
 
 async fn copy(from: &dyn SaveStore, to: &dyn SaveStore, dir: &Path, all: bool) -> MigrationSummary {
-    migrate(from, to, &dir.join("tmp"), all, |_, _| {})
-        .await
-        .unwrap()
+    migrate(
+        from,
+        to,
+        &dir.join("tmp"),
+        &dir.join("copies.json"),
+        all,
+        |_, _| {},
+    )
+    .await
+    .unwrap()
 }
 
 /// Files every upload as the newest and dates it itself, like a Gameyfin server.
@@ -149,9 +156,16 @@ async fn only_the_newest_version_moves_by_default() {
     put(&source, &dir, 42, "old").await;
     put(&source, &dir, 42, "new").await;
 
-    let summary = migrate(&source, &destination, &dir.join("tmp"), false, |_, _| {})
-        .await
-        .unwrap();
+    let summary = migrate(
+        &source,
+        &destination,
+        &dir.join("tmp"),
+        &dir.join("copies.json"),
+        false,
+        |_, _| {},
+    )
+    .await
+    .unwrap();
 
     assert_eq!(1, summary.games);
     assert_eq!(1, summary.copied);
@@ -169,9 +183,16 @@ async fn the_full_history_moves_when_asked_newest_last() {
     put(&source, &dir, 42, "old").await;
     put(&source, &dir, 42, "new").await;
 
-    let summary = migrate(&source, &destination, &dir.join("tmp"), true, |_, _| {})
-        .await
-        .unwrap();
+    let summary = migrate(
+        &source,
+        &destination,
+        &dir.join("tmp"),
+        &dir.join("copies.json"),
+        true,
+        |_, _| {},
+    )
+    .await
+    .unwrap();
 
     assert_eq!(2, summary.copied);
     // Newest first at the destination too, so the order survived the copy.
@@ -185,9 +206,16 @@ async fn nothing_is_removed_from_the_source() {
     let destination = FolderStore::new(dir.join("to"), 10);
     put(&source, &dir, 42, "only").await;
 
-    migrate(&source, &destination, &dir.join("tmp"), true, |_, _| {})
-        .await
-        .unwrap();
+    migrate(
+        &source,
+        &destination,
+        &dir.join("tmp"),
+        &dir.join("copies.json"),
+        true,
+        |_, _| {},
+    )
+    .await
+    .unwrap();
 
     assert_eq!(1, source.list(42).await.unwrap().len());
     assert_eq!(vec![42], source.games().await.unwrap());
@@ -200,12 +228,26 @@ async fn running_it_twice_copies_nothing_the_second_time() {
     let destination = FolderStore::new(dir.join("to"), 10);
     put(&source, &dir, 42, "only").await;
 
-    migrate(&source, &destination, &dir.join("tmp"), true, |_, _| {})
-        .await
-        .unwrap();
-    let again = migrate(&source, &destination, &dir.join("tmp"), true, |_, _| {})
-        .await
-        .unwrap();
+    migrate(
+        &source,
+        &destination,
+        &dir.join("tmp"),
+        &dir.join("copies.json"),
+        true,
+        |_, _| {},
+    )
+    .await
+    .unwrap();
+    let again = migrate(
+        &source,
+        &destination,
+        &dir.join("tmp"),
+        &dir.join("copies.json"),
+        true,
+        |_, _| {},
+    )
+    .await
+    .unwrap();
 
     assert_eq!(0, again.copied);
     assert_eq!(1, again.skipped);
@@ -225,6 +267,7 @@ async fn every_game_is_visited_and_reported() {
         &source,
         &destination,
         &dir.join("tmp"),
+        &dir.join("copies.json"),
         false,
         |_, total| {
             seen = total;
@@ -245,9 +288,16 @@ async fn an_empty_source_is_a_successful_no_op() {
     let source = FolderStore::new(dir.join("from"), 10);
     let destination = FolderStore::new(dir.join("to"), 10);
 
-    let summary = migrate(&source, &destination, &dir.join("tmp"), true, |_, _| {})
-        .await
-        .unwrap();
+    let summary = migrate(
+        &source,
+        &destination,
+        &dir.join("tmp"),
+        &dir.join("copies.json"),
+        true,
+        |_, _| {},
+    )
+    .await
+    .unwrap();
 
     assert_eq!(0, summary.games);
     assert_eq!(0, summary.copied);
@@ -378,26 +428,6 @@ async fn an_interrupted_copy_to_a_server_carries_on_where_it_stopped() {
 }
 
 #[tokio::test]
-async fn a_history_the_old_app_copied_halfway_is_finished_in_order() {
-    // It gave copies the time of the copy, which is later than the saves still missing.
-    let dir = scratch("halfway");
-    let source = FolderStore::new(dir.join("from"), 10);
-    for body in ["first", "second", "third"] {
-        put(&source, &dir, 42, body).await;
-    }
-    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-    let destination = FolderStore::new(dir.join("to"), 10);
-    put(&destination, &dir, 42, "first").await;
-
-    copy(&source, &destination, &dir, true).await;
-
-    assert_eq!(
-        vec!["third", "second", "first"],
-        bodies(&destination, &dir).await
-    );
-}
-
-#[tokio::test]
 async fn returning_to_an_older_save_is_copied_as_the_newest() {
     let dir = scratch("returned");
     let source = FolderStore::new(dir.join("from"), 10);
@@ -513,4 +543,142 @@ async fn two_pcs_first_saves_in_a_folder_synced_later_are_a_conflict() {
         matches!(state, SaveSyncState::Conflict { .. }),
         "got {state:?}"
     );
+}
+
+#[tokio::test]
+async fn returning_to_an_older_save_at_the_destination_is_newer_progress() {
+    // The current save there has the bytes of an old one, but it is no copy.
+    let dir = scratch("returnedthere");
+    let source = FolderStore::new(dir.join("from"), 10);
+    for body in ["a", "b"] {
+        put(&source, &dir, 42, body).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+
+    for (name, played) in [
+        ("known", &["a", "b", "a"][..]),
+        ("unknown", &["a", "c", "a"]),
+        ("cleaned", &["c", "a"]),
+        ("alone", &["a"]),
+    ] {
+        let folder = FolderStore::new(dir.join(name), 10);
+        let server = ServerLike::new();
+        for body in played {
+            put(&folder, &dir, 42, body).await;
+            put(&server, &dir, 42, body).await;
+        }
+        for all in [false, true, true] {
+            copy(&source, &folder, &dir, all).await;
+            copy(&source, &server, &dir, all).await;
+        }
+        assert_eq!("a", bodies(&folder, &dir).await[0], "{name} folder");
+        let newest_first: Vec<_> = played.iter().rev().copied().collect();
+        assert_eq!(newest_first, bodies(&server, &dir).await, "{name} server");
+    }
+}
+
+#[tokio::test]
+async fn a_return_after_a_copy_survives_copying_again() {
+    let dir = scratch("returnedafter");
+    let source = FolderStore::new(dir.join("from"), 10);
+    for body in ["a", "b"] {
+        put(&source, &dir, 42, body).await;
+    }
+    let folder = FolderStore::new(dir.join("to"), 3);
+    let server = ServerLike::new();
+    copy(&source, &folder, &dir, true).await;
+    copy(&source, &server, &dir, true).await;
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    for body in ["c", "d", "a"] {
+        put(&folder, &dir, 42, body).await;
+        put(&server, &dir, 42, body).await;
+    }
+
+    for all in [false, true] {
+        let to_folder = copy(&source, &folder, &dir, all).await;
+        let to_server = copy(&source, &server, &dir, all).await;
+        assert_eq!(0, to_folder.copied + to_server.copied);
+    }
+    assert_eq!(vec!["a", "d", "c"], bodies(&folder, &dir).await);
+    assert_eq!(vec!["a", "d", "c", "b", "a"], bodies(&server, &dir).await);
+}
+
+#[tokio::test]
+async fn an_interrupted_copy_onto_older_saves_still_carries_on() {
+    let dir = scratch("interruptedonto");
+    let server = ServerLike::new();
+    // Dated before the source's saves, as it was there first.
+    server.now.store(1_000_000_000, SeqCst);
+    put(&server, &dir, 42, "before").await;
+    server.now.store(4_000_000_000, SeqCst);
+    let source = FolderStore::new(dir.join("from"), 10);
+    for body in ["a", "b", "a", "c"] {
+        put(&source, &dir, 42, body).await;
+    }
+    server.works_for.store(3, SeqCst);
+    copy(&source, &server, &dir, true).await;
+    assert_eq!(vec!["a", "b", "a", "before"], bodies(&server, &dir).await);
+
+    server.works_for.store(usize::MAX, SeqCst);
+    copy(&source, &server, &dir, true).await;
+    assert_eq!(
+        vec!["c", "a", "b", "a", "before"],
+        bodies(&server, &dir).await
+    );
+}
+
+#[tokio::test]
+async fn a_return_on_a_server_that_keeps_one_save_survives_copying_again() {
+    let dir = scratch("keepsone");
+    let source = FolderStore::new(dir.join("from"), 10);
+    for body in ["a", "b"] {
+        put(&source, &dir, 42, body).await;
+    }
+    let server = ServerLike::new();
+    copy(&source, &server, &dir, true).await;
+    put(&server, &dir, 42, "a").await;
+    // Looks just like a copy that stopped after its first save.
+    server.held.lock().unwrap().drain(..2);
+
+    let again = copy(&source, &server, &dir, true).await;
+    assert_eq!(0, again.copied);
+    assert_eq!(vec!["a"], bodies(&server, &dir).await);
+}
+
+#[tokio::test]
+async fn without_a_record_of_the_copy_the_server_keeps_its_current_save() {
+    // Another PC repeats the copy, or the file is damaged.
+    let dir = scratch("norecord");
+    let source = FolderStore::new(dir.join("from"), 10);
+    put(&source, &dir, 42, "a").await;
+    let server = ServerLike::new();
+    copy(&source, &server, &dir, true).await;
+    put(&source, &dir, 42, "b").await;
+    std::fs::write(dir.join("copies.json"), "{ half").unwrap();
+
+    let again = copy(&source, &server, &dir, true).await;
+    assert_eq!((0, 1, 1), (again.copied, again.skipped, again.older));
+    assert_eq!(vec!["a"], bodies(&server, &dir).await);
+}
+
+#[tokio::test]
+async fn a_newest_save_the_destination_already_had_still_ends_on_top() {
+    let dir = scratch("samebytes");
+    let folder = FolderStore::new(dir.join("to"), 10);
+    let server = ServerLike::new();
+    server.now.store(1_000_000_000, SeqCst);
+    put(&folder, &dir, 42, "a").await;
+    put(&server, &dir, 42, "a").await;
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let source = FolderStore::new(dir.join("from"), 10);
+    put(&source, &dir, 42, "b").await;
+    put(&source, &dir, 42, "a").await;
+
+    // Already the current save, so there is nothing to do.
+    assert_eq!(0, copy(&source, &server, &dir, false).await.copied);
+    copy(&source, &folder, &dir, true).await;
+    copy(&source, &server, &dir, true).await;
+
+    assert_eq!(vec!["a", "b", "a"], bodies(&folder, &dir).await);
+    assert_eq!(vec!["a", "b", "a"], bodies(&server, &dir).await);
 }
