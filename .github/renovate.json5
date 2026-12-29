@@ -6,7 +6,7 @@
   // Gives a hijacked release time to be noticed and pulled before it reaches a PR.
   minimumReleaseAge: "3 days",
   // npm 12 refuses Tailwind's bundled packages when only the lockfile is written (npm/cli#9819).
-  constraints: { npm: "<12" },
+  constraints: { npm: "<13" },
   lockFileMaintenance: { enabled: true, schedule: ["before 6am on monday"] },
   customManagers: [
     {
