@@ -34,10 +34,11 @@ The app works with [Gameyfin](https://github.com/gameyfin/gameyfin) 2.4 and newe
 need a newer server:
 
 - **2.6**: staying signed in past the server's four-hour session
-- **2.6.1**: resuming a paused download, for games that are a single file
+- **2.6.1**: resuming a paused download and noticing a replaced file without a server scan, for
+  games that are a single file
 - **2.8**: filtering by series
 
-**Save sync to the server** is not merged into Gameyfin yet. It needs
+**Save sync to the server** is not part of Gameyfin. It needs the server image
 `ghcr.io/wieluk/gameyfin:gameyfin-app`, built from the `integration/gameyfin-app` branch of
 [this fork](https://github.com/wieluk/gameyfin). A folder or WebDAV share works with any server.
 

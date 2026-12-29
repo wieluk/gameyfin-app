@@ -7,8 +7,8 @@ Gameyfin backs up your saves after you play and restores the newest one before y
 on every PC that syncs to the same place. You can also restore older versions and move
 saves to a new location.
 
-> **Using a Gameyfin server for saves** needs server support that is not merged into
-> [Gameyfin](https://github.com/gameyfin/gameyfin) yet. Until it is, run
+> **Keeping saves on a Gameyfin server** is not part of
+> [Gameyfin](https://github.com/gameyfin/gameyfin). It needs the image
 > `ghcr.io/wieluk/gameyfin:gameyfin-app` as your server.
 > A folder or WebDAV share works with any Gameyfin server.
 
