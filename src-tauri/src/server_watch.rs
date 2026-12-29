@@ -1,12 +1,15 @@
 //! Watches the server for lost sign-ins, outages, new games and changed files, and the library file.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use gameyfin_api::{Game, GameyfinClient};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
+use tokio::task::JoinSet;
 
-use crate::library_state::GameRecord;
+use crate::library_state::{GameRecord, LibraryState};
 use crate::state::AppState;
 
 const WATCH_FILE: &str = "server-watch.json";
@@ -31,19 +34,38 @@ struct Seen {
 
 /// How often installed games' files are measured. Rarely, since it can wake a sleeping disk.
 const MEASURE_EVERY: Duration = Duration::from_secs(12 * 60 * 60);
+/// When a file that could not be measured is tried again. Not at every check, for the same reason.
+const REMEASURE_AFTER: Duration = Duration::from_secs(30 * 60);
+/// How many files are measured at once, so one slow disk does not hold up the rest.
+const MEASURE_AT_ONCE: usize = 4;
 /// The first server that answers for a file's length without counting a download.
 const MEASURES_SINCE: semver::Version = semver::Version::new(2, 6, 1);
 
-/// The listed size of each game when its file was last measured.
+/// When each game's file is next measured, and its listed size at the last try.
 #[derive(Debug, Default)]
-struct Measured {
-    since: Option<Instant>,
-    listed: HashMap<i64, u64>,
+struct Measured(HashMap<i64, (u64, Instant)>);
+
+impl Measured {
+    fn is_due(&self, game: &Game, now: Instant) -> bool {
+        self.0
+            .get(&game.id)
+            .is_none_or(|&(listed, next)| listed != game.metadata.file_size || now >= next)
+    }
+
+    fn note(&mut self, game: &Game, file: Measure, now: Instant) {
+        let wait = match file {
+            Measure::NotAsked => REMEASURE_AFTER,
+            Measure::NotAFile | Measure::File(_) => MEASURE_EVERY,
+        };
+        self.0
+            .insert(game.id, (game.metadata.file_size, now + wait));
+    }
 }
 
 /// What the server said about a game's file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Measure {
+    /// Not due, or the server gave no answer.
     NotAsked,
     /// A folder, or a server that does not say.
     NotAFile,
@@ -119,13 +141,8 @@ pub async fn run(app: AppHandle) {
         }
 
         if authenticated && !offline && ticks.is_multiple_of(CATALOG_EVERY) {
-            let account = format!(
-                "{}|{}",
-                settings.server_url.unwrap_or_default(),
-                settings.username.unwrap_or_default()
-            );
             let before = seen.clone();
-            check_catalog(&app, &mut seen, &mut measured, &account).await;
+            check_catalog(&app, &mut seen, &mut measured).await;
             if seen != before {
                 if let Err(e) = crate::persist::write_json(&file, &seen, false).await {
                     tracing::warn!("could not record what the server holds: {e}");
@@ -136,9 +153,15 @@ pub async fn run(app: AppHandle) {
     }
 }
 
-async fn check_catalog(app: &AppHandle, seen: &mut Seen, measured: &mut Measured, account: &str) {
+async fn check_catalog(app: &AppHandle, seen: &mut Seen, measured: &mut Measured) {
     let state = app.state::<AppState>();
-    let _account = state.account.read().await;
+    let signed_in = state.account.read().await;
+    let settings = state.settings();
+    let account = format!(
+        "{}|{}",
+        settings.server_url.unwrap_or_default(),
+        settings.username.unwrap_or_default()
+    );
     let games = match state.games().await {
         Ok(games) => games,
         Err(e) => return tracing::debug!("could not check the library for changes: {e}"),
@@ -152,21 +175,52 @@ async fn check_catalog(app: &AppHandle, seen: &mut Seen, measured: &mut Measured
         })
         .collect();
 
-    if seen.account.as_deref() != Some(account) {
+    if seen.account.as_deref() != Some(&account) {
         *measured = Measured::default();
     }
-    let added = added_games(seen, account, &listed);
+    let added = added_games(seen, &account, &listed);
     if !added.is_empty() {
         crate::notify::new_games(app, &added).await;
     }
 
     let library = state.library();
-    let installed: HashMap<i64, GameRecord> = games
+    let installed = |library: &LibraryState| -> HashMap<i64, GameRecord> {
+        games
+            .iter()
+            .map(|g| (g.id, library.record(g.id)))
+            .filter(|(_, record)| record.is_installed())
+            .collect()
+    };
+    let now = Instant::now();
+    let records = installed(&library);
+    let due: Vec<(Game, bool)> = games
         .iter()
-        .map(|g| (g.id, library.record(g.id)))
-        .filter(|(_, record)| record.is_installed())
+        .filter(|g| measured.is_due(g, now))
+        // One recorded with a length came from a server that measures.
+        .filter_map(|g| Some((g.clone(), records.get(&g.id)?.file_bytes.is_some())))
         .collect();
-    let files = measure_files(&state, measured, &games, &installed).await;
+    let client = state.client();
+    // Signing in or out waits for this, and everything else then waits for that.
+    drop(signed_in);
+    let files = match client {
+        Some(client) if !due.is_empty() => {
+            measure_files(&client, settings.download_provider.as_deref(), &due).await
+        }
+        _ => HashMap::new(),
+    };
+
+    let _signed_in = state.account.read().await;
+    // Another library by now, which these answers say nothing about.
+    if !Arc::ptr_eq(&library, &state.library()) {
+        return;
+    }
+    for (game, _) in &due {
+        if let Some(file) = files.get(&game.id) {
+            measured.note(game, *file, Instant::now());
+        }
+    }
+    // Read again: a game can be installed or removed while its file is measured.
+    let installed = installed(&library);
     let mut downloaded = HashMap::new();
     for game in &mut listed {
         let Some(record) = installed.get(&game.id) else {
@@ -194,62 +248,57 @@ async fn check_catalog(app: &AppHandle, seen: &mut Seen, measured: &mut Measured
     }
 }
 
-/// Asks for the length of each installed game's file: a server lists the size of its last full
-/// scan, so a replaced file can go unnoticed for long.
+/// Asks for the length of each game's file: a server lists the size of its last full scan, so a
+/// replaced file can go unnoticed for long. The flag says the server is known to measure.
+/// Leaves out the games it did not get to.
 async fn measure_files(
-    state: &AppState,
-    measured: &mut Measured,
-    games: &[gameyfin_api::Game],
-    installed: &HashMap<i64, GameRecord>,
+    client: &GameyfinClient,
+    preferred: Option<&str>,
+    due: &[(Game, bool)],
 ) -> HashMap<i64, Measure> {
     let mut files = HashMap::new();
-    if measured
-        .since
-        .is_none_or(|since| since.elapsed() >= MEASURE_EVERY)
-    {
-        measured.since = Some(Instant::now());
-        measured.listed.clear();
-    }
-    let due: Vec<_> = games
-        .iter()
-        .filter(|g| installed.contains_key(&g.id))
-        .filter(|g| measured.listed.get(&g.id) != Some(&g.metadata.file_size))
-        .collect();
-    let (false, Some(client)) = (due.is_empty(), state.client()) else {
-        return files;
-    };
     let Ok(providers) = client.download_providers().await else {
         return files;
     };
-    let preferred = state.settings().download_provider;
-    let Some(provider) = crate::ipc::session::choose_provider(&providers, preferred.as_deref())
-    else {
+    let Some(provider) = crate::ipc::session::choose_provider(&providers, preferred) else {
         return files;
     };
     let version = client.server_version().await.ok().flatten();
     let measures = version.is_some_and(|v| measures_files(&v));
-    for game in due {
-        // One recorded with a length came from a server that measures.
-        let known = installed
-            .get(&game.id)
-            .is_some_and(|r| r.file_bytes.is_some());
-        let file = if known || measures {
-            match client.file_length(game, &provider.key).await {
-                Ok(Some(length)) => Measure::File(length),
-                Ok(None) => Measure::NotAFile,
-                Err(e) if e.is_unreachable() => break,
-                Err(e) => {
-                    tracing::debug!(game_id = game.id, "could not measure the file: {e}");
-                    Measure::NotAsked
-                }
+
+    let mut waiting = due.iter();
+    let mut asked = JoinSet::new();
+    let mut reachable = true;
+    loop {
+        while reachable && asked.len() < MEASURE_AT_ONCE {
+            let Some((game, known)) = waiting.next() else {
+                break;
+            };
+            if !known && !measures {
+                files.insert(game.id, Measure::NotAFile);
+                continue;
             }
-        } else {
-            Measure::NotAFile
+            let (client, game, provider) = (client.clone(), game.clone(), provider.key.clone());
+            asked.spawn(async move { (game.id, client.file_length(&game, &provider).await) });
+        }
+        let Some(answer) = asked.join_next().await else {
+            return files;
         };
-        measured.listed.insert(game.id, game.metadata.file_size);
-        files.insert(game.id, file);
+        let Ok((game_id, answer)) = answer else {
+            continue;
+        };
+        let file = match answer {
+            Ok(Some(length)) => Measure::File(length),
+            Ok(None) => Measure::NotAFile,
+            Err(e) => {
+                tracing::debug!(game_id, "could not measure the file: {e}");
+                // The rest wait for the next check, which starts past the ones that failed.
+                reachable &= !e.is_unreachable();
+                Measure::NotAsked
+            }
+        };
+        files.insert(game_id, file);
     }
-    files
 }
 
 fn measures_files(version: &str) -> bool {
@@ -524,6 +573,91 @@ mod tests {
         let changes = changed_sizes(&mut seen, &listed(&[(1, "Hades", 0)]), |_| Some(150));
         assert_eq!(changes, SizeChanges::default());
         assert_eq!(seen.announced_sizes.get(&1), Some(&170));
+    }
+
+    fn game(id: i64, size: u64) -> Game {
+        let mut game = Game {
+            id,
+            ..Game::default()
+        };
+        game.metadata.file_size = size;
+        game
+    }
+
+    #[test]
+    fn a_failed_measurement_is_tried_again_long_before_an_answered_one() {
+        let mut measured = Measured::default();
+        let start = Instant::now();
+        let games = [game(1, 10), game(2, 20), game(3, 30)];
+        assert!(games.iter().all(|g| measured.is_due(g, start)));
+
+        measured.note(&games[0], Measure::File(10), start);
+        measured.note(&games[1], Measure::NotAsked, start);
+        // The third was never reached, so it stays due.
+        let due = |after| {
+            let now = start + after;
+            games.each_ref().map(|g| measured.is_due(g, now))
+        };
+        assert_eq!([false, false, true], due(Duration::from_secs(60)));
+        assert_eq!([false, true, true], due(REMEASURE_AFTER));
+        assert_eq!([true, true, true], due(MEASURE_EVERY));
+        // A new listed size is a reason to look at once.
+        assert!(measured.is_due(&game(1, 11), start));
+    }
+
+    /// A server whose file for game `n` is answered with `files[n - 1]`.
+    async fn server_with(files: &[usize]) -> (mockito::ServerGuard, Vec<mockito::Mock>) {
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("POST", "/connect/DownloadProviderEndpoint/getProviders")
+            .with_header("content-type", "application/json")
+            .with_body(r#"[{"key":"direct","name":"Direct","priority":1}]"#)
+            .create_async()
+            .await;
+        let mut asked = Vec::new();
+        for (index, &status) in files.iter().enumerate() {
+            let path = format!("/download/{}", index + 1);
+            asked.push(
+                server
+                    .mock("HEAD", mockito::Matcher::Regex(format!("^{path}(\\?.*)?$")))
+                    .with_status(status)
+                    .with_header("accept-ranges", "bytes")
+                    .with_header("etag", "\"x\"")
+                    .with_header("content-length", "170")
+                    .create_async()
+                    .await,
+            );
+        }
+        (server, asked)
+    }
+
+    async fn measure(server: &mockito::ServerGuard, games: i64) -> HashMap<i64, Measure> {
+        let auth = Arc::new(gameyfin_api::DeviceTokenAuth::new("token"));
+        let client = GameyfinClient::new(server.url(), auth).unwrap();
+        let due: Vec<_> = (1..=games).map(|id| (game(id, 10), true)).collect();
+        measure_files(&client, None, &due).await
+    }
+
+    #[tokio::test]
+    async fn one_file_that_cannot_be_measured_does_not_hide_the_others() {
+        let (server, _asked) = server_with(&[500, 200, 404, 200, 200, 200]).await;
+        let files = measure(&server, 6).await;
+        for id in [1, 3] {
+            assert_eq!(Some(&Measure::NotAsked), files.get(&id), "{id}");
+        }
+        for id in [2, 4, 5, 6] {
+            assert_eq!(Some(&Measure::File(170)), files.get(&id), "{id}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_server_is_not_asked_about_every_game() {
+        let (server, asked) = server_with(&[503; 12]).await;
+        let files = measure(&server, 12).await;
+        assert!(files.values().all(|file| *file == Measure::NotAsked));
+        // Those under way finish; the rest stay due.
+        assert_eq!(MEASURE_AT_ONCE, files.len());
+        assert!(!asked[MEASURE_AT_ONCE].matched_async().await);
     }
 
     #[test]
