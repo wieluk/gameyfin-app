@@ -43,8 +43,7 @@ pub struct WineRelease {
     pub version: String,
     pub asset: String,
     pub url: String,
-    /// From the release's `sha256sums.txt`, `None` when that file is absent.
-    pub sha256: Option<String>,
+    pub sha256: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,7 +91,14 @@ pub async fn latest_release(http: &reqwest::Client) -> CoreResult<WineRelease> {
             .ok()
             .and_then(|text| sha_for(&text, &build.name)),
         None => None,
-    };
+    }
+    .or_else(|| build.sha256())
+    .ok_or_else(|| {
+        CoreError::Other(format!(
+            "Wine {} has no checksum to check it against, so it was not installed",
+            release.tag_name
+        ))
+    })?;
     Ok(WineRelease {
         version: release.tag_name.clone(),
         asset: build.name.clone(),
@@ -128,7 +134,7 @@ where
         url: &release.url,
         asset: &release.asset,
         label: "Wine build",
-        checksum: release.sha256.clone().map(github::Checksum::Sha256),
+        checksum: github::Checksum::Sha256(release.sha256.clone()),
     };
     let place = |_: &Path| root.join(CURRENT);
     let destination = package

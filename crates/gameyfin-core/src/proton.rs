@@ -131,8 +131,10 @@ pub struct ProtonRelease {
     pub tag: String,
     pub asset: String,
     pub url: String,
-    /// The sibling `.sha512sum`. `None` when a release omits it, which is logged.
+    /// The sibling `.sha512sum`, preferred over `sha256`. A release with neither is not offered.
     pub sums_url: Option<String>,
+    /// GitHub's own digest.
+    pub sha256: Option<String>,
     pub size_bytes: u64,
 }
 
@@ -243,6 +245,10 @@ fn release_from(family: ProtonFamily, entry: &github::Release, v3: bool) -> Opti
         .iter()
         .find_map(|wanted| entry.asset(wanted))?;
     let sums = entry.asset(&format!("{}.sha512sum", archive_stem(&asset.name)));
+    let sha256 = asset.sha256();
+    if sums.is_none() && sha256.is_none() {
+        return None;
+    }
 
     Some(ProtonRelease {
         family,
@@ -250,6 +256,7 @@ fn release_from(family: ProtonFamily, entry: &github::Release, v3: bool) -> Opti
         asset: asset.name.clone(),
         url: asset.url.clone(),
         sums_url: sums.map(|sums| sums.url.clone()),
+        sha256,
         size_bytes: asset.size,
     })
 }
@@ -266,15 +273,21 @@ where
     F: FnMut(crate::download::Progress) + Send,
 {
     // Read first, so a build that cannot be checked is never downloaded.
-    let checksum = match &release.sums_url {
-        Some(url) => {
+    let checksum = match (&release.sums_url, &release.sha256) {
+        (Some(url), _) => {
             let sums = github::text(http, url).await?;
             let expected = crate::wine::sha_for(&sums, &release.asset).ok_or_else(|| {
                 CoreError::Other(format!("the checksum file does not name {}", release.asset))
             })?;
-            Some(github::Checksum::Sha512(expected))
+            github::Checksum::Sha512(expected)
         }
-        None => None,
+        (None, Some(sum)) => github::Checksum::Sha256(sum.clone()),
+        (None, None) => {
+            return Err(CoreError::Other(format!(
+                "{} has no checksum to check it against, so it was not installed",
+                release.tag
+            )))
+        }
     };
     let root = proton_root(config_dir);
     let package = github::Package {
@@ -463,6 +476,22 @@ mod tests {
 
         assert!(is_prerelease_tag("UMU-Proton-9.0-beta16-2"));
         assert!(!is_prerelease_tag("UMU-Proton-9.0-4e"));
+    }
+
+    #[test]
+    fn without_a_checksum_file_githubs_digest_does_and_without_either_nothing_is_offered() {
+        let mut bare = entry("GE-Proton11-6", &["GE-Proton11-6-x86_64.tar.gz"]);
+        assert_eq!(release_from(ProtonFamily::GeProton, &bare, true), None);
+
+        bare = serde_json::from_value(serde_json::json!({
+            "tag_name": "GE-Proton11-6",
+            "assets": [{"name": "GE-Proton11-6-x86_64.tar.gz",
+                        "browser_download_url": "https://example.test/x", "digest": "sha256:abc"}],
+        }))
+        .unwrap();
+        let release = release_from(ProtonFamily::GeProton, &bare, true).unwrap();
+        assert_eq!(release.sums_url, None);
+        assert_eq!(release.sha256.as_deref(), Some("abc"));
     }
 
     #[test]

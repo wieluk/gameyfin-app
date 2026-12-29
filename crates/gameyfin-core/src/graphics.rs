@@ -13,6 +13,8 @@ const MARKER: &str = ".gameyfin-graphics.json";
 
 /// The last DXVK for hardware below Vulkan 1.3. That branch never got a stable successor.
 const LEGACY_DXVK: &str = "1.10.3";
+/// Published before GitHub kept digests. Winetricks pins the same one.
+const LEGACY_DXVK_SHA256: &str = "8d1a3c912761b450c879f98478ae64f6f6639e40ce6848170a0f6b8596fd53c6";
 
 /// GitHub page size. Both projects release often enough that this reaches well back.
 const FEED_PAGE: usize = 50;
@@ -83,8 +85,7 @@ pub struct ComponentRelease {
     pub asset: String,
     pub url: String,
     pub size_bytes: u64,
-    /// From GitHub's asset digest. `None` when absent, which is reported.
-    pub sha256: Option<String>,
+    pub sha256: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -164,17 +165,20 @@ pub async fn releases(
     Ok(releases.collect())
 }
 
-/// One release entry from the feed, if it publishes the asset we want.
+/// One release entry from the feed, if it publishes the asset we want and a checksum for it.
 fn release_from(component: Component, entry: &github::Release) -> Option<ComponentRelease> {
     let version = entry.tag_name.trim_start_matches('v').to_string();
     let asset = entry.asset(&component.asset_for(&version))?;
+    let pinned = (component == Component::Dxvk && version == LEGACY_DXVK)
+        .then(|| LEGACY_DXVK_SHA256.to_string());
+    let sha256 = pinned.or_else(|| asset.sha256())?;
     (!entry.prerelease).then(|| ComponentRelease {
         component,
         version,
         asset: asset.name.clone(),
         url: asset.url.clone(),
         size_bytes: asset.size,
-        sha256: asset.sha256(),
+        sha256,
     })
 }
 
@@ -212,7 +216,7 @@ where
         url: &release.url,
         asset: &release.asset,
         label: release.component.label(),
-        checksum: release.sha256.clone().map(github::Checksum::Sha256),
+        checksum: github::Checksum::Sha256(release.sha256.clone()),
     };
     let unpack = |archive: &Path, into: &Path| {
         crate::extract::extract(archive, into, |_| {})?;
@@ -410,7 +414,21 @@ mod tests {
         assert_eq!(release.version, "3.1");
         assert_eq!(release.url, "http://x");
         assert_eq!(release.size_bytes, 4096);
-        assert_eq!(release.sha256.as_deref(), Some("abc123"));
+        assert_eq!(release.sha256, "abc123");
+    }
+
+    #[test]
+    fn a_release_without_a_checksum_is_not_offered_except_the_pinned_one() {
+        let entry = |version: &str| -> github::Release {
+            serde_json::from_value(serde_json::json!({
+                "tag_name": format!("v{version}"),
+                "assets": [{"name": format!("dxvk-{version}.tar.gz"), "browser_download_url": "http://x"}]
+            }))
+            .unwrap()
+        };
+        assert_eq!(release_from(Component::Dxvk, &entry("2.6.1")), None);
+        let legacy = release_from(Component::Dxvk, &entry(LEGACY_DXVK)).unwrap();
+        assert_eq!(legacy.sha256, LEGACY_DXVK_SHA256);
     }
 
     #[test]

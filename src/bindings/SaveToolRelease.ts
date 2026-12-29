@@ -4,4 +4,4 @@ export type SaveToolRelease = { version: string, asset: string, url: string, siz
 /**
  * From GitHub's asset digest: catches a corrupted transfer, not a malicious publisher.
  */
-sha256: string | null, };
+sha256: string, };

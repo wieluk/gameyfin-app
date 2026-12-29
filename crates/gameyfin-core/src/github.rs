@@ -83,7 +83,7 @@ pub(crate) struct Package<'a> {
     pub asset: &'a str,
     /// What it is called when something goes wrong.
     pub label: &'a str,
-    pub checksum: Option<Checksum>,
+    pub checksum: Checksum,
 }
 
 impl Package<'_> {
@@ -127,12 +127,8 @@ impl Package<'_> {
 
     async fn verify(&self, archive: &Path) -> CoreResult<()> {
         let (expected, actual) = match &self.checksum {
-            Some(Checksum::Sha256(sum)) => (sum, file_hex::<sha2::Sha256>(archive).await?),
-            Some(Checksum::Sha512(sum)) => (sum, file_hex::<sha2::Sha512>(archive).await?),
-            None => {
-                tracing::warn!(asset = self.asset, "no checksum published; not verified");
-                return Ok(());
-            }
+            Checksum::Sha256(sum) => (sum, file_hex::<sha2::Sha256>(archive).await?),
+            Checksum::Sha512(sum) => (sum, file_hex::<sha2::Sha512>(archive).await?),
         };
         if actual.eq_ignore_ascii_case(expected) {
             return Ok(());

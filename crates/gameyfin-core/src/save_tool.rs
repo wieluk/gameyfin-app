@@ -21,7 +21,7 @@ pub struct SaveToolRelease {
     pub url: String,
     pub size_bytes: u64,
     /// From GitHub's asset digest: catches a corrupted transfer, not a malicious publisher.
-    pub sha256: Option<String>,
+    pub sha256: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ts_rs::TS)]
@@ -128,13 +128,17 @@ pub async fn releases(http: &reqwest::Client, limit: usize) -> CoreResult<Vec<Sa
         let Some(asset) = entry.asset(&asset_for(&entry.tag_name)?) else {
             continue;
         };
+        // Releases from before GitHub kept digests cannot be checked.
+        let Some(sha256) = asset.sha256() else {
+            continue;
+        };
         // Pre-releases are opt-in upstream and not something to offer by default.
         if !entry.prerelease {
             found.push(SaveToolRelease {
                 asset: asset.name.clone(),
                 url: asset.url.clone(),
                 size_bytes: asset.size,
-                sha256: asset.sha256(),
+                sha256,
                 version: entry.tag_name.clone(),
             });
         }
@@ -163,7 +167,7 @@ where
         url: &release.url,
         asset: &release.asset,
         label: "save helper",
-        checksum: release.sha256.clone().map(github::Checksum::Sha256),
+        checksum: github::Checksum::Sha256(release.sha256.clone()),
     };
     let unpack = |archive: &Path, into: &Path| {
         crate::extract::extract(archive, into, |_| {})?;
@@ -236,7 +240,7 @@ mod tests {
             asset: "x".into(),
             url: "https://example.invalid/x".into(),
             size_bytes: 1,
-            sha256: None,
+            sha256: String::new(),
         }
     }
 
