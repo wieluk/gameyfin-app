@@ -282,6 +282,8 @@ async fn settle_download(
     use gameyfin_core::download::Outcome;
     let game_id = game.id;
     let library = app.state::<AppState>().library();
+    // Resumable means one unchanging file, whose length can be compared later.
+    let file_bytes = last.filter(|p| p.resumable).and_then(|p| p.total_bytes);
     match result {
         // The torrent provider answers with metainfo, which is not a game to install.
         Ok(Outcome::File(outcome))
@@ -302,6 +304,7 @@ async fn settle_download(
                     r.archive_bytes = outcome.bytes;
                     r.partial_download = None;
                     r.source_bytes = game.metadata.file_size;
+                    r.file_bytes = file_bytes;
                 })
                 .await;
             library.clear_activity(game_id);
@@ -326,6 +329,7 @@ async fn settle_download(
                 .update_record(game_id, |r| {
                     r.partial_download = None;
                     r.source_bytes = game.metadata.file_size;
+                    r.file_bytes = file_bytes;
                 })
                 .await;
             let scanned = dir.clone();

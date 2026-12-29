@@ -61,6 +61,8 @@ pub struct GameRecord {
     pub partial_download: Option<PartialDownload>,
     /// The server's size when downloaded, to notice a change. Zero is unknown.
     pub source_bytes: u64,
+    /// The length of the single file it came as, which the server can be asked for again.
+    pub file_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

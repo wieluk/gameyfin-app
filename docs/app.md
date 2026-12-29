@@ -50,9 +50,17 @@ Failures and sign-outs are always shown; the others stay quiet while you are loo
 window.
 
 While you are signed in, Gameyfin checks the server every two minutes and the library every
-ten. A game counts as updated when its size on the server changes from the size you
-downloaded, which any Gameyfin server reports. Renaming a game's file or folder on the server
-makes it a new game instead.
+ten. A game counts as updated when its size on the server differs from the size you
+downloaded:
+
+- **A game stored as a single file**, on Gameyfin 2.6.1 or newer: Gameyfin measures the file itself
+  when it starts and twice a day, so a replaced file is noticed without a scan on the server. A game
+  installed with an older version of the app may need one more download first.
+- **Any other game**: the size the server lists is compared. The server measures it again only in a
+  full library scan, or when its file system watcher is on.
+
+A new version of exactly the same size is not noticed. Renaming a game's file or folder on the
+server makes it a new game instead.
 
 Proton builds do not update by themselves, since a new build can break a game that ran.
 Gameyfin checks twice a day for a newer UMU-Proton, GE-Proton or Proton-CachyOS, only for the

@@ -1,11 +1,12 @@
 //! Watches the server for lost sign-ins, outages, new games and changed files, and the library file.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::time::Duration;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
 
+use crate::library_state::GameRecord;
 use crate::state::AppState;
 
 const WATCH_FILE: &str = "server-watch.json";
@@ -26,6 +27,27 @@ struct Seen {
     game_ids: BTreeSet<i64>,
     /// The server size already told per game, so each change is told once.
     announced_sizes: BTreeMap<i64, u64>,
+}
+
+/// How often installed games' files are measured. Rarely, since it can wake a sleeping disk.
+const MEASURE_EVERY: Duration = Duration::from_secs(12 * 60 * 60);
+/// The first server that answers for a file's length without counting a download.
+const MEASURES_SINCE: semver::Version = semver::Version::new(2, 6, 1);
+
+/// The listed size of each game when its file was last measured.
+#[derive(Debug, Default)]
+struct Measured {
+    since: Option<Instant>,
+    listed: HashMap<i64, u64>,
+}
+
+/// What the server said about a game's file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Measure {
+    NotAsked,
+    /// A folder, or a server that does not say.
+    NotAFile,
+    File(u64),
 }
 
 /// The connection as this run has seen it.
@@ -73,6 +95,7 @@ pub async fn run(app: AppHandle) {
     let file = state.config_dir().join(WATCH_FILE);
     let mut seen: Seen = crate::persist::read_json_or_default(&file).await;
     let mut link = Link::default();
+    let mut measured = Measured::default();
     let mut ticks = 0u32;
     loop {
         tokio::time::sleep(TICK).await;
@@ -102,7 +125,7 @@ pub async fn run(app: AppHandle) {
                 settings.username.unwrap_or_default()
             );
             let before = seen.clone();
-            check_catalog(&app, &mut seen, &account).await;
+            check_catalog(&app, &mut seen, &mut measured, &account).await;
             if seen != before {
                 if let Err(e) = crate::persist::write_json(&file, &seen, false).await {
                     tracing::warn!("could not record what the server holds: {e}");
@@ -113,14 +136,14 @@ pub async fn run(app: AppHandle) {
     }
 }
 
-async fn check_catalog(app: &AppHandle, seen: &mut Seen, account: &str) {
+async fn check_catalog(app: &AppHandle, seen: &mut Seen, measured: &mut Measured, account: &str) {
     let state = app.state::<AppState>();
     let _account = state.account.read().await;
     let games = match state.games().await {
         Ok(games) => games,
         Err(e) => return tracing::debug!("could not check the library for changes: {e}"),
     };
-    let listed: Vec<Listed> = games
+    let mut listed: Vec<Listed> = games
         .iter()
         .map(|g| Listed {
             id: g.id,
@@ -129,16 +152,38 @@ async fn check_catalog(app: &AppHandle, seen: &mut Seen, account: &str) {
         })
         .collect();
 
+    if seen.account.as_deref() != Some(account) {
+        *measured = Measured::default();
+    }
     let added = added_games(seen, account, &listed);
     if !added.is_empty() {
         crate::notify::new_games(app, &added).await;
     }
 
     let library = state.library();
-    let sizes = changed_sizes(seen, &listed, |id| {
-        let record = library.record(id);
-        record.is_installed().then_some(record.source_bytes)
-    });
+    let installed: HashMap<i64, GameRecord> = games
+        .iter()
+        .map(|g| (g.id, library.record(g.id)))
+        .filter(|(_, record)| record.is_installed())
+        .collect();
+    let files = measure_files(&state, measured, &games, &installed).await;
+    let mut downloaded = HashMap::new();
+    for game in &mut listed {
+        let Some(record) = installed.get(&game.id) else {
+            continue;
+        };
+        let file = files.get(&game.id).copied().unwrap_or(Measure::NotAsked);
+        if record.file_bytes.is_none() && file == Measure::File(record.source_bytes) {
+            // Downloaded before lengths were recorded, and still the same file.
+            library
+                .update_record(game.id, |r| r.file_bytes = Some(r.source_bytes))
+                .await;
+        }
+        let (now, then) = sizes_to_compare(record, game.size, file);
+        game.size = now;
+        downloaded.insert(game.id, then);
+    }
+    let sizes = changed_sizes(seen, &listed, |id| downloaded.get(&id).copied());
     for (game_id, size) in sizes.baselines {
         library
             .update_record(game_id, |r| r.source_bytes = size)
@@ -146,6 +191,79 @@ async fn check_catalog(app: &AppHandle, seen: &mut Seen, account: &str) {
     }
     for (game_id, title) in sizes.changed {
         crate::notify::game_files_changed(app, game_id, &title).await;
+    }
+}
+
+/// Asks for the length of each installed game's file: a server lists the size of its last full
+/// scan, so a replaced file can go unnoticed for long.
+async fn measure_files(
+    state: &AppState,
+    measured: &mut Measured,
+    games: &[gameyfin_api::Game],
+    installed: &HashMap<i64, GameRecord>,
+) -> HashMap<i64, Measure> {
+    let mut files = HashMap::new();
+    if measured
+        .since
+        .is_none_or(|since| since.elapsed() >= MEASURE_EVERY)
+    {
+        measured.since = Some(Instant::now());
+        measured.listed.clear();
+    }
+    let due: Vec<_> = games
+        .iter()
+        .filter(|g| installed.contains_key(&g.id))
+        .filter(|g| measured.listed.get(&g.id) != Some(&g.metadata.file_size))
+        .collect();
+    let (false, Some(client)) = (due.is_empty(), state.client()) else {
+        return files;
+    };
+    let Ok(providers) = client.download_providers().await else {
+        return files;
+    };
+    let preferred = state.settings().download_provider;
+    let Some(provider) = crate::ipc::session::choose_provider(&providers, preferred.as_deref())
+    else {
+        return files;
+    };
+    let version = client.server_version().await.ok().flatten();
+    let measures = version.is_some_and(|v| measures_files(&v));
+    for game in due {
+        // One recorded with a length came from a server that measures.
+        let known = installed
+            .get(&game.id)
+            .is_some_and(|r| r.file_bytes.is_some());
+        let file = if known || measures {
+            match client.file_length(game, &provider.key).await {
+                Ok(Some(length)) => Measure::File(length),
+                Ok(None) => Measure::NotAFile,
+                Err(e) if e.is_unreachable() => break,
+                Err(e) => {
+                    tracing::debug!(game_id = game.id, "could not measure the file: {e}");
+                    Measure::NotAsked
+                }
+            }
+        } else {
+            Measure::NotAFile
+        };
+        measured.listed.insert(game.id, game.metadata.file_size);
+        files.insert(game.id, file);
+    }
+    files
+}
+
+fn measures_files(version: &str) -> bool {
+    semver::Version::parse(version.trim_start_matches('v')).is_ok_and(|v| v >= MEASURES_SINCE)
+}
+
+/// The server's size now and the one downloaded. A zero for now leaves the game for later.
+fn sizes_to_compare(record: &GameRecord, listed: u64, file: Measure) -> (u64, u64) {
+    match (record.file_bytes, file) {
+        (Some(then), Measure::File(now)) => (now, then),
+        // The listed size can be older than the file that was downloaded.
+        (Some(then), Measure::NotAsked) => (0, then),
+        (None, Measure::File(now)) if now == record.source_bytes => (now, now),
+        _ => (listed, record.source_bytes),
     }
 }
 
@@ -357,6 +475,68 @@ mod tests {
         let changes = changed_sizes(&mut seen, &games, |_| Some(0));
         assert_eq!(changes.baselines, [(1, 10)]);
         assert!(changes.changed.is_empty());
+    }
+
+    #[test]
+    fn a_file_is_compared_by_its_own_length_not_the_listed_size() {
+        let record = GameRecord {
+            source_bytes: 100,
+            file_bytes: Some(150),
+            ..GameRecord::default()
+        };
+        // Downloaded after the last full scan: the listed size is the older file's.
+        assert_eq!(
+            sizes_to_compare(&record, 100, Measure::File(150)),
+            (150, 150)
+        );
+        // Replaced, and no scan has noticed.
+        assert_eq!(
+            sizes_to_compare(&record, 100, Measure::File(170)),
+            (170, 150)
+        );
+        assert_eq!(sizes_to_compare(&record, 100, Measure::NotAsked).0, 0);
+        assert_eq!(
+            sizes_to_compare(&record, 120, Measure::NotAFile),
+            (120, 100)
+        );
+    }
+
+    #[test]
+    fn without_a_recorded_length_the_listed_size_still_counts() {
+        let record = GameRecord {
+            source_bytes: 100,
+            ..GameRecord::default()
+        };
+        for file in [Measure::NotAsked, Measure::NotAFile, Measure::File(108)] {
+            assert_eq!(sizes_to_compare(&record, 120, file), (120, 100), "{file:?}");
+        }
+        // Still the file that was downloaded, whatever the server lists.
+        assert_eq!(
+            sizes_to_compare(&record, 120, Measure::File(100)),
+            (100, 100)
+        );
+    }
+
+    #[test]
+    fn a_file_not_measured_this_time_is_neither_news_nor_forgotten() {
+        let mut seen = Seen::default();
+        seen.announced_sizes.insert(1, 170);
+        let changes = changed_sizes(&mut seen, &listed(&[(1, "Hades", 0)]), |_| Some(150));
+        assert_eq!(changes, SizeChanges::default());
+        assert_eq!(seen.announced_sizes.get(&1), Some(&170));
+    }
+
+    #[test]
+    fn only_servers_that_do_not_count_it_are_asked_for_a_length() {
+        for (version, measures) in [
+            ("2.6.0", false),
+            ("2.6.1", true),
+            ("2.8.2", true),
+            ("v2.10.0", true),
+            ("unknown", false),
+        ] {
+            assert_eq!(measures_files(version), measures, "{version}");
+        }
     }
 
     #[test]

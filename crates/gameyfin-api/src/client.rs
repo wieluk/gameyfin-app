@@ -90,6 +90,30 @@ impl GameyfinClient {
         })
     }
 
+    /// How long a game's single file is on the server now. `None` for a folder, zipped on the fly.
+    /// Before Gameyfin 2.6.1 the server counts this as a download.
+    pub async fn file_length(&self, game: &Game, provider_key: &str) -> ApiResult<Option<u64>> {
+        let req = self
+            .http()
+            .head(self.download_url(game, provider_key))
+            .header(reqwest::header::ACCEPT_ENCODING, "identity");
+        let resp = self.auth().apply(req).await?.send().await?;
+        let status = resp.status().as_u16();
+        if !resp.status().is_success() {
+            return Err(ApiError::Status {
+                endpoint: "HEAD download".into(),
+                status,
+                body: String::new(),
+            });
+        }
+        let header = |name| resp.headers().get(name).and_then(|v| v.to_str().ok());
+        let is_file = header(reqwest::header::ACCEPT_RANGES) == Some("bytes")
+            && header(reqwest::header::ETAG).is_some_and(|tag| !tag.starts_with("W/"));
+        // Read by hand: reqwest reports the length of the empty body.
+        let length = header(reqwest::header::CONTENT_LENGTH).and_then(|v| v.parse().ok());
+        Ok(length.filter(|_| is_file))
+    }
+
     /// Signed in with an API key, which Hilla does not accept.
     pub fn rest_only(&self) -> bool {
         self.auth.rest_only()

@@ -454,7 +454,7 @@ pub async fn save_choice_needed(app: &AppHandle, game_id: i64, title: &str, rout
     send(app, Note { route, ..note }).await;
 }
 
-/// Stock servers have no versions, so new files show as the game's size changing.
+/// New files show as the game's size changing, since a server may know no versions.
 pub async fn game_files_changed(app: &AppHandle, game_id: i64, title: &str) {
     let body = format!("{title} has new files. Download it again to update.");
     let note = Note::new(Category::GameUpdate, "Game updated on the server", body);
