@@ -55,7 +55,7 @@ again after each update. To get a new game in sooner, press **Update game databa
 | Location | Use it when |
 | --- | --- |
 | **Gameyfin server** | Your server supports save sync (see the note above). Retention is set on the server. |
-| **A folder** | Something else syncs that folder: Syncthing, rclone, Nextcloud or Dropbox. In the Flatpak it must be inside your home folder. If two PCs upload before the folder has caught up, the next sync shows a [conflict](#conflicts) rather than picking one. |
+| **A folder** | Something else syncs that folder: Syncthing, rclone, Nextcloud or Dropbox. In the Flatpak it must be inside your home folder. If two PCs upload before the folder has caught up, even their very first saves, the next sync shows a [conflict](#conflicts) rather than picking one. |
 | **WebDAV** | You have a Nextcloud, ownCloud or other WebDAV share and do not want to mount it. Use an app password: it is stored unencrypted. |
 
 For a folder or WebDAV, **Versions to keep per game** (default 10) sets how many old
@@ -227,7 +227,10 @@ one, for example after switching location. Pick the old place under **Copy from*
 - Nothing is deleted from the source, so running it again is safe and only copies what is
   missing.
 - By default only each game's newest save is copied. Tick **Copy every version** for the full
-  history.
+  history, up to the number of versions the new place keeps.
+- A newer save already in the new place stays the current one. A folder or WebDAV puts older
+  saves below it. The Gameyfin server files every upload as the newest, so older ones are left
+  out there, and the result says how many.
 - Set up both places before copying.
 
 ## Ludusavi version

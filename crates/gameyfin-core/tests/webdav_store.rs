@@ -286,3 +286,102 @@ async fn games_are_the_numeric_collections_at_the_root() {
 
     assert_eq!(vec![7, 42], games, "numeric collections only, sorted");
 }
+
+#[tokio::test]
+async fn a_save_on_top_of_one_from_a_faster_clock_gets_an_id_above_it() {
+    let mut server = mockito::Server::new_async().await;
+    server
+        .mock("PROPFIND", "/42")
+        .with_status(207)
+        .with_body(multistatus(&["9000000000000_device-b.json"]))
+        .create_async()
+        .await;
+    server
+        .mock("GET", "/42/9000000000000_device-b.json")
+        .with_body(sidecar("9000000000000_device-b", "theirs"))
+        .create_async()
+        .await;
+    server
+        .mock("MKCOL", "/42")
+        .with_status(405)
+        .create_async()
+        .await;
+    let puts = server
+        .mock(
+            "PUT",
+            mockito::Matcher::Regex(r"^/42/9000000000001_device-a\.(zip|json)$".into()),
+        )
+        .with_status(201)
+        .expect(2)
+        .create_async()
+        .await;
+
+    let file = scratch("skew").join("a.zip");
+    std::fs::write(&file, b"PK\x03\x04").unwrap();
+    store(&server.url())
+        .upload(
+            42,
+            &file,
+            &meta("mine", Some("9000000000000_device-b"), false),
+        )
+        .await
+        .unwrap();
+
+    puts.assert_async().await;
+}
+
+#[tokio::test]
+async fn a_save_that_cannot_be_read_fails_the_listing_instead_of_vanishing() {
+    let mut server = mockito::Server::new_async().await;
+    server
+        .mock("PROPFIND", "/42")
+        .with_status(207)
+        .with_body(multistatus(&["0000000000009_device-b.json"]))
+        .create_async()
+        .await;
+    let busy = server
+        .mock("GET", "/42/0000000000009_device-b.json")
+        .with_status(503)
+        .create_async()
+        .await;
+    assert!(store(&server.url()).list(42).await.is_err());
+
+    // Deleted by another PC since the listing, which is no failure.
+    busy.remove_async().await;
+    server
+        .mock("GET", "/42/0000000000009_device-b.json")
+        .with_status(404)
+        .create_async()
+        .await;
+    assert!(store(&server.url()).list(42).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_inserted_version_keeps_its_id_and_its_protection() {
+    let mut server = mockito::Server::new_async().await;
+    server
+        .mock("MKCOL", "/42")
+        .with_status(405)
+        .create_async()
+        .await;
+    let mut puts = Vec::new();
+    for extension in ["zip", "locked", "json"] {
+        let path = format!("/42/0000000000001_device-a.{extension}");
+        let put = server.mock("PUT", path.as_str()).with_status(201);
+        puts.push(put.expect(1).create_async().await);
+    }
+
+    let file = scratch("insert").join("a.zip");
+    std::fs::write(&file, b"PK\x03\x04").unwrap();
+    let mut version: gameyfin_api::saves::SaveVersion =
+        serde_json::from_str(&sidecar("0000000000001_device-a", "old")).unwrap();
+    version.locked = true;
+    store(&server.url())
+        .insert(42, &file, &version)
+        .await
+        .unwrap();
+
+    for put in puts {
+        put.assert_async().await;
+    }
+}

@@ -248,26 +248,23 @@ pub fn decide(
 
 /// Whether `newest` was written without seeing `ours`, as a replicated folder allows.
 fn forked(versions: &[SaveVersion], newest: &SaveVersion, ours: Option<&str>) -> bool {
-    let Some(ours) = ours else { return false };
-    let Some(our_base) = versions
-        .iter()
-        .find(|v| v.id == ours)
-        .and_then(|v| v.base_save_id.as_deref())
-    else {
+    // Ours may be cleaned up by now, after which nothing can be told.
+    let Some(ours) = ours.filter(|ours| versions.iter().any(|v| v.id == *ours)) else {
         return false;
     };
     let mut at = newest;
     // Bounded by the list, so a cycle in hand-edited sidecars cannot hang a refresh.
     for _ in 0..versions.len() {
-        if at.id == ours {
+        // No recorded base, as on a server, says nothing either way.
+        let Some(base) = at.base_save_id.as_deref() else {
             return false;
+        };
+        // A save is always built on an older one, so past ours the line cannot reach it.
+        if base <= ours {
+            return base != ours;
         }
-        match at.base_save_id.as_deref() {
-            Some(base) if base == our_base => return true,
-            Some(base) => match versions.iter().find(|v| v.id == base) {
-                Some(next) => at = next,
-                None => return false,
-            },
+        match versions.iter().find(|v| v.id == base) {
+            Some(next) => at = next,
             None => return false,
         }
     }
@@ -733,6 +730,61 @@ mod tests {
         ];
         let state = decide(&synced_to(5), &versions, false, &on(SavePlatform::Windows));
         assert!(matches!(state, SaveSyncState::Conflict { .. }));
+    }
+
+    #[test]
+    fn two_first_saves_are_a_conflict() {
+        // Both PCs found an empty folder, so neither save was built on the other.
+        let first = |id| SaveVersion {
+            base_save_id: Some(String::new()),
+            ..remote(id, "WINDOWS")
+        };
+        let versions = [first(9), first(5)];
+        let state = decide(&synced_to(5), &versions, false, &on(SavePlatform::Windows));
+        assert!(matches!(state, SaveSyncState::Conflict { .. }));
+        // The other PC went on playing, which does not make it see ours.
+        let versions = [on_top_of(remote(9, "WINDOWS"), 8), first(8), first(5)];
+        let state = decide(&synced_to(5), &versions, false, &on(SavePlatform::Windows));
+        assert!(matches!(state, SaveSyncState::Conflict { .. }));
+    }
+
+    #[test]
+    fn several_uploads_since_the_common_save_are_still_a_conflict() {
+        let versions = [
+            on_top_of(remote(9, "WINDOWS"), 1),
+            on_top_of(remote(5, "WINDOWS"), 4),
+            on_top_of(remote(4, "WINDOWS"), 1),
+            remote(1, "WINDOWS"),
+        ];
+        for kept in [4, 3] {
+            // Also once cleanup took the save both were built on.
+            let state = decide(
+                &synced_to(5),
+                &versions[..kept],
+                false,
+                &on(SavePlatform::Windows),
+            );
+            assert!(matches!(state, SaveSyncState::Conflict { .. }), "{kept}");
+        }
+    }
+
+    #[test]
+    fn a_line_that_cleanup_cut_short_is_trusted() {
+        // 9 was built on 7, which is gone: whether 7 saw ours can no longer be told.
+        let versions = [
+            on_top_of(remote(9, "WINDOWS"), 7),
+            on_top_of(remote(5, "WINDOWS"), 1),
+        ];
+        let state = decide(&synced_to(5), &versions, false, &on(SavePlatform::Windows));
+        assert!(matches!(state, SaveSyncState::RemoteNewer { .. }));
+        // Ours itself is gone, which is what happens on a PC not used for a while.
+        let state = decide(
+            &synced_to(3),
+            &[on_top_of(remote(9, "WINDOWS"), 1)],
+            false,
+            &on(SavePlatform::Windows),
+        );
+        assert!(matches!(state, SaveSyncState::RemoteNewer { .. }));
     }
 
     #[test]

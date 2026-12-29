@@ -7,5 +7,6 @@ export type SaveVersion = {
 id: string, gameId: number, gameTitle: string | null, sizeBytes: number, contentHash: string, platform: string, installationId: string | null, deviceName: string | null, ludusaviTitle: string | null, locked: boolean, createdAt: string | null, 
 /**
  * The newest version when this was written, so a store without locking can spot a clash.
+ * Empty for a first save, absent where nobody recorded it.
  */
 baseSaveId?: string | null, };

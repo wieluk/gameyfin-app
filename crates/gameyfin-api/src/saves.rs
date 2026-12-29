@@ -39,6 +39,7 @@ pub struct SaveVersion {
     #[serde(default)]
     pub created_at: Option<String>,
     /// The newest version when this was written, so a store without locking can spot a clash.
+    /// Empty for a first save, absent where nobody recorded it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_save_id: Option<String>,
 }

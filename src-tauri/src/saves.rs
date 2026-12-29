@@ -2724,6 +2724,8 @@ pub enum LaunchGate {
 
 /// Restores a newer save before the start. Only a failed restore holds the game.
 pub async fn before_launch(app: &AppHandle, state: &AppState, game_id: i64) -> LaunchGate {
+    // Left by a start that failed or ended at once, it would keep this session from uploading.
+    crate::state::lock(&state.unsynced_sessions()).remove(&game_id);
     let settings = state.settings();
     if !settings.save_sync_enabled || !settings.sync_saves_on_launch {
         return LaunchGate::Proceed;

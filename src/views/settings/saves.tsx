@@ -264,7 +264,8 @@ export function MigrationSection() {
     <Section title="Copy saves here" help="moveSaves">
       <p className={HINT}>
         Copies your saves from another place into {PLACE[active]}. Nothing is removed from the
-        place you copy from, and a second run only copies what is missing.
+        place you copy from, and a second run only copies what is missing. A newer save already
+        here stays the current one.
       </p>
 
       {/* Rarely needed, so folded until asked for or until a switch of place suggests it. */}
@@ -338,6 +339,7 @@ export function MigrationSection() {
                 {summary.copied} copied from {plural(summary.games, "game")}
                 {summary.copied > 0 ? ` (${formatBytes(summary.bytes)})` : ""}
                 {summary.skipped > 0 ? `, ${summary.skipped} already here` : ""}
+                {summary.older > 0 ? `, ${summary.older} left out as older than the saves here` : ""}
                 {summary.failed > 0 ? `, ${summary.failed} failed` : ""}
               </p>
               {summary.problems.map((problem) => (

@@ -46,6 +46,21 @@ pub trait SaveStore: Send + Sync {
         Ok(deleted)
     }
 
+    /// How many versions stay, for a store that can take one into its past with [`Self::insert`].
+    fn keeps(&self) -> Option<usize> {
+        None
+    }
+
+    /// Adds a copied version under its own id, wherever that sorts. Removes nothing.
+    async fn insert(
+        &self,
+        _game_id: i64,
+        _archive: &Path,
+        _version: &SaveVersion,
+    ) -> StoreResult<()> {
+        Err(ApiError::Other("this store only takes new saves".into()))
+    }
+
     /// Shown in the UI, so the user can tell which target they are looking at.
     fn describe(&self) -> String;
 }
@@ -80,20 +95,30 @@ pub fn safe_id(id: &str) -> String {
     }
 }
 
-/// An unused id. Padded epoch millis sort by time, and a collision must not overwrite.
+/// Padded epoch millis, so ids sort by time.
+pub(crate) fn version_id(millis: u64, installation: Option<&str>) -> String {
+    format!("{millis:013}_{}", installation.unwrap_or("unknown"))
+}
+
+/// The time a folder or WebDAV id leads with. `None` for a server's number.
+pub(crate) fn id_millis(id: &str) -> Option<u64> {
+    let (digits, _) = id.split_once('_')?;
+    let plain = digits.len() == 13 && digits.bytes().all(|b| b.is_ascii_digit());
+    plain.then(|| digits.parse().ok()).flatten()
+}
+
+/// An id above every other: a clock behind another PC's must not file a new save as an old one.
 fn next_version_id(existing: &[SaveVersion], installation: Option<&str>) -> StoreResult<String> {
-    let installation = installation.unwrap_or("unknown");
-    let mut millis = std::time::SystemTime::now()
+    let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(other)?
-        .as_millis();
-    loop {
-        let id = format!("{millis:013}_{installation}");
-        if !existing.iter().any(|v| v.id == id) {
-            return Ok(id);
-        }
-        millis += 1;
-    }
+        .as_millis() as u64;
+    let after_newest = existing
+        .iter()
+        .filter_map(|v| id_millis(&v.id))
+        .max()
+        .map_or(0, |newest| newest + 1);
+    Ok(version_id(now.max(after_newest), installation))
 }
 
 pub struct ServerStore {
@@ -227,19 +252,29 @@ fn new_version(
         ludusavi_title: metadata.ludusavi_title.clone(),
         locked: false,
         created_at: Some(iso8601_now()),
-        base_save_id: existing.first().map(|v| v.id.clone()),
+        // Empty for a first save, which unlike no record at all shows two PCs both made one.
+        base_save_id: Some(existing.first().map(|v| v.id.clone()).unwrap_or_default()),
     })
 }
 
-/// Removes the oldest unlocked versions past the limit. Failures are only logged.
-async fn prune(store: &dyn SaveStore, game_id: i64, keep: usize) -> StoreResult<()> {
+/// Removes the oldest unlocked versions past the limit, never `stored`. Failures are only logged.
+async fn prune(store: &dyn SaveStore, game_id: i64, keep: usize, stored: &str) -> StoreResult<()> {
     let versions = store.list(game_id).await?;
-    for stale in versions.iter().filter(|v| !v.locked).skip(keep) {
+    let others = versions.iter().filter(|v| !v.locked && v.id != stored);
+    for stale in others.skip(keep - 1) {
         if let Err(e) = store.delete(game_id, &stale.id).await {
             tracing::warn!(game_id, version = %stale.id, error = %e, "an old save stays");
         }
     }
     Ok(())
+}
+
+/// The lock is a marker file of its own. In the sidecar too, it could never be undone.
+fn sidecar_of(version: &SaveVersion) -> SaveVersion {
+    SaveVersion {
+        locked: false,
+        ..version.clone()
+    }
 }
 
 fn other(error: impl std::fmt::Display) -> ApiError {
@@ -289,23 +324,33 @@ impl SaveStore for FolderStore {
             return Ok(outcome);
         }
 
+        let size = tokio::fs::metadata(archive).await.map_err(other)?.len();
+        let version = new_version(game_id, &existing, size, metadata)?;
+        self.insert(game_id, archive, &version).await?;
+
+        prune(self, game_id, self.max_versions, &version.id).await?;
+        Ok(UploadOutcome::Stored(Box::new(version)))
+    }
+
+    fn keeps(&self) -> Option<usize> {
+        Some(self.max_versions)
+    }
+
+    async fn insert(&self, game_id: i64, archive: &Path, version: &SaveVersion) -> StoreResult<()> {
         tokio::fs::create_dir_all(self.game_dir(game_id))
             .await
             .map_err(other)?;
-        let size = tokio::fs::metadata(archive).await.map_err(other)?.len();
-        let version = new_version(game_id, &existing, size, metadata)?;
-
         tokio::fs::copy(archive, self.file(game_id, &version.id, "zip"))
             .await
             .map_err(other)?;
-        // The sidecar lands second, so a listing skips a half-finished upload.
-        let sidecar = serde_json::to_vec_pretty(&version).map_err(other)?;
+        if version.locked {
+            self.set_locked(game_id, &version.id, true).await?;
+        }
+        // The sidecar lands last, so a listing skips a half-finished upload.
+        let sidecar = serde_json::to_vec_pretty(&sidecar_of(version)).map_err(other)?;
         tokio::fs::write(self.file(game_id, &version.id, "json"), sidecar)
             .await
-            .map_err(other)?;
-
-        prune(self, game_id, self.max_versions).await?;
-        Ok(UploadOutcome::Stored(Box::new(version)))
+            .map_err(other)
     }
 
     async fn fetch(&self, game_id: i64, version_id: &str, destination: &Path) -> StoreResult<()> {
@@ -523,9 +568,11 @@ impl SaveStore for WebDavStore {
         let mut versions = Vec::new();
         for name in names.iter().filter(|n| n.ends_with(".json")) {
             let response = self.request(Method::GET, &format!("{dir}/{name}")).await?;
-            if !response.status().is_success() {
+            // Gone since the listing. Any other failure would hide a save, maybe the newest.
+            if response.status() == StatusCode::NOT_FOUND {
                 continue;
             }
+            let response = accepted(response, "webdav get")?;
             let text = response.text().await.map_err(ApiError::Transport)?;
             versions.extend(serde_json::from_str::<SaveVersion>(&text));
         }
@@ -544,19 +591,30 @@ impl SaveStore for WebDavStore {
             return Ok(outcome);
         }
 
-        self.ensure_collection(&game_id.to_string()).await?;
-        let bytes = tokio::fs::read(archive).await.map_err(other)?;
-        let version = new_version(game_id, &existing, bytes.len() as u64, metadata)?;
-        let sidecar = serde_json::to_vec(&version).map_err(other)?;
+        let size = tokio::fs::metadata(archive).await.map_err(other)?.len();
+        let version = new_version(game_id, &existing, size, metadata)?;
+        self.insert(game_id, archive, &version).await?;
 
-        // Sidecar second, so an interrupted upload leaves an archive nothing lists.
-        for (extension, body) in [("zip", bytes), ("json", sidecar)] {
-            let path = format!("{game_id}/{}.{extension}", version.id);
-            accepted(self.put(&path, body).await?, "webdav put")?;
-        }
-
-        prune(self, game_id, self.max_versions).await?;
+        prune(self, game_id, self.max_versions, &version.id).await?;
         Ok(UploadOutcome::Stored(Box::new(version)))
+    }
+
+    fn keeps(&self) -> Option<usize> {
+        Some(self.max_versions)
+    }
+
+    async fn insert(&self, game_id: i64, archive: &Path, version: &SaveVersion) -> StoreResult<()> {
+        self.ensure_collection(&game_id.to_string()).await?;
+        let path = |extension| format!("{game_id}/{}.{extension}", version.id);
+        let bytes = tokio::fs::read(archive).await.map_err(other)?;
+        accepted(self.put(&path("zip"), bytes).await?, "webdav put")?;
+        if version.locked {
+            self.set_locked(game_id, &version.id, true).await?;
+        }
+        // The sidecar lands last, so an interrupted upload leaves an archive nothing lists.
+        let sidecar = serde_json::to_vec(&sidecar_of(version)).map_err(other)?;
+        accepted(self.put(&path("json"), sidecar).await?, "webdav put")?;
+        Ok(())
     }
 
     async fn fetch(&self, game_id: i64, version_id: &str, destination: &Path) -> StoreResult<()> {
@@ -799,7 +857,7 @@ mod folder_tests {
         assert_eq!(2, listed.len(), "the losing version is kept, not replaced");
         // Recorded as written on top of what it beat, so another PC sees a newer save, not a fork.
         assert_eq!(Some(listed[1].id.clone()), listed[0].base_save_id);
-        assert_eq!(None, listed[1].base_save_id);
+        assert_eq!(Some(""), listed[1].base_save_id.as_deref());
     }
 
     #[tokio::test]
@@ -909,6 +967,80 @@ mod folder_tests {
         assert_eq!(2, listed.len());
         assert_eq!("d", listed[0].content_hash, "newest survives");
         assert_eq!("c", listed[1].content_hash);
+    }
+
+    /// Puts back a version as another PC, whose clock reads `millis`, would have written it.
+    fn written_at(root: &Path, millis: u64, hash: &str) -> String {
+        let id = version_id(millis, Some("device-a"));
+        let version = serde_json::json!({
+            "id": id, "gameId": 42, "sizeBytes": 4, "contentHash": hash,
+            "installationId": "device-a", "baseSaveId": "",
+        });
+        std::fs::create_dir_all(root.join("42")).unwrap();
+        std::fs::write(root.join(format!("42/{id}.json")), version.to_string()).unwrap();
+        std::fs::write(root.join(format!("42/{id}.zip")), b"PK\x03\x04").unwrap();
+        id
+    }
+
+    #[tokio::test]
+    async fn a_save_on_top_of_one_from_a_faster_clock_is_still_the_newest() {
+        let root = scratch("skew");
+        let store = store_with(&root, 1).await;
+        let file = archive(&root, b"PK\x03\x04one");
+        let ahead = id_millis(&next_version_id(&[], None).unwrap()).unwrap() + 3_600_000;
+        let base = written_at(&root, ahead, "from-the-fast-clock");
+
+        let mut metadata = meta("played-since", Some(&base), false);
+        metadata.installation_id = Some("device-b".into());
+        store.upload(42, &file, &metadata).await.unwrap();
+
+        let listed = store.list(42).await.unwrap();
+        assert_eq!(1, listed.len(), "a limit of one: {listed:?}");
+        assert_eq!("played-since", listed[0].content_hash);
+    }
+
+    #[tokio::test]
+    async fn cleanup_never_takes_the_save_just_stored() {
+        // No id sorts above this one, so only the cleanup itself can protect the upload.
+        let root = scratch("unbeatable");
+        let store = store_with(&root, 1).await;
+        let file = archive(&root, b"PK\x03\x04one");
+        written_at(&root, 9_999_999_999_999, "from-a-broken-clock");
+
+        store
+            .upload(42, &file, &meta("played-since", None, true))
+            .await
+            .unwrap();
+
+        let listed = store.list(42).await.unwrap();
+        assert_eq!(1, listed.len(), "{listed:?}");
+        assert_eq!("played-since", listed[0].content_hash);
+    }
+
+    #[test]
+    fn only_a_folder_id_carries_a_time() {
+        assert_eq!(Some(1_700_000_000_000), id_millis("1700000000000_device-a"));
+        for id in ["42", "17_device-a", "170000000000x_device-a", ""] {
+            assert_eq!(None, id_millis(id), "{id}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_inserted_lock_can_be_undone() {
+        let root = scratch("insertlock");
+        let store = store_with(&root, 5).await;
+        let file = archive(&root, b"PK\x03\x04one");
+        let version: SaveVersion = serde_json::from_value(serde_json::json!({
+            "id": "0000000000001_device-a", "gameId": 42, "sizeBytes": 4,
+            "contentHash": "aaa", "locked": true,
+        }))
+        .unwrap();
+
+        store.insert(42, &file, &version).await.unwrap();
+        assert!(store.list(42).await.unwrap()[0].locked);
+
+        store.set_locked(42, &version.id, false).await.unwrap();
+        assert!(!store.list(42).await.unwrap()[0].locked);
     }
 
     #[tokio::test]

@@ -8,4 +8,8 @@ games: number, copied: number,
 /**
  * Already at the destination, byte for byte.
  */
-skipped: number, failed: number, bytes: number, problems: Array<string>, };
+skipped: number, 
+/**
+ * Left out: older than the destination's newest save, or than what it keeps.
+ */
+older: number, failed: number, bytes: number, problems: Array<string>, };
