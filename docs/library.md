@@ -56,7 +56,8 @@ Finished downloads stay.
 
 - Zip and tar downloads are unpacked while they arrive, so a game needs only its own size in
   free space. 7z, rar, disc images and other archives are unpacked as soon as the download
-  finishes.
+  finishes. With **Delete the archive after extracting** off, every archive is saved first and
+  kept, which needs space for both.
 - **Pause** keeps what has arrived and **Resume** carries on from there, also after quitting
   the app. A failed download resumes the same way with **Retry**. This needs
   Gameyfin 2.6.1 or newer and a game stored as a single file. Anything else starts over.

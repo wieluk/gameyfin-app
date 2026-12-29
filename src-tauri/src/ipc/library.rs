@@ -162,7 +162,7 @@ pub(super) async fn begin_download(
             );
             let unpack_into = destination
                 .parent()
-                .filter(|_| settings.auto_extract || settings.auto_install)
+                .filter(|_| unpacks_on_arrival(&settings))
                 .map(|dir| dir.join(EXTRACT_DIR));
             PartialDownload {
                 destination,
@@ -268,6 +268,11 @@ pub(super) async fn begin_download(
         notify(&app);
     });
     Ok(())
+}
+
+/// Whether an archive is unpacked while it downloads, which leaves no archive to keep.
+fn unpacks_on_arrival(settings: &crate::settings::Settings) -> bool {
+    (settings.auto_extract || settings.auto_install) && settings.delete_archive_after_extract
 }
 
 /// Records how a transfer ended, and goes on to unpack or install a finished one.
@@ -1157,6 +1162,21 @@ mod tests {
             &roots
         ));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_archive_to_keep_is_saved_before_it_is_unpacked() {
+        let settings =
+            |auto_extract, auto_install, delete_archive_after_extract| crate::settings::Settings {
+                auto_extract,
+                auto_install,
+                delete_archive_after_extract,
+                ..Default::default()
+            };
+        assert!(unpacks_on_arrival(&settings(true, false, true)));
+        assert!(unpacks_on_arrival(&settings(false, true, true)));
+        assert!(!unpacks_on_arrival(&settings(true, true, false)));
+        assert!(!unpacks_on_arrival(&settings(false, false, true)));
     }
 
     #[test]

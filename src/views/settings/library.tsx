@@ -19,7 +19,7 @@ export function AutomationSection() {
       {/* Not under the switch above: these two apply when you extract by hand as well. */}
       <SwitchField
         label="Delete the archive after extracting"
-        hint="Remove the archive once its files are unpacked, also when you extract it yourself."
+        hint="Remove the archive once its files are unpacked, also when you extract it yourself. Turn it off to keep every archive, which needs space for both."
         checked={settings.data?.deleteArchiveAfterExtract ?? true}
         onChange={(next) => save({ deleteArchiveAfterExtract: next })}
       />
