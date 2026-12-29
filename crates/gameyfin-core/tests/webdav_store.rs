@@ -385,3 +385,105 @@ async fn an_inserted_version_keeps_its_id_and_its_protection() {
         put.assert_async().await;
     }
 }
+
+#[tokio::test]
+async fn a_protection_the_share_refuses_is_an_error() {
+    let mut server = mockito::Server::new_async().await;
+    server
+        .mock("MKCOL", "/42")
+        .with_status(405)
+        .create_async()
+        .await;
+    let archive = server
+        .mock("PUT", "/42/0000000000001_device-a.zip")
+        .with_status(201)
+        .create_async()
+        .await;
+    // A share answers 404 or 409 when the folder it belongs in is gone.
+    server
+        .mock("PUT", "/42/0000000000001_device-a.locked")
+        .with_status(404)
+        .create_async()
+        .await;
+    let sidecar_put = server
+        .mock("PUT", "/42/0000000000001_device-a.json")
+        .expect(0)
+        .create_async()
+        .await;
+    server
+        .mock("DELETE", "/42/0000000000001_device-a.locked")
+        .with_status(404)
+        .create_async()
+        .await;
+    let store = store(&server.url());
+
+    let file = scratch("refusedlock").join("a.zip");
+    std::fs::write(&file, b"PK\x03\x04").unwrap();
+    let mut version: gameyfin_api::saves::SaveVersion =
+        serde_json::from_str(&sidecar("0000000000001_device-a", "old")).unwrap();
+    version.locked = true;
+    assert!(store.insert(42, &file, &version).await.is_err());
+    assert!(store.set_locked(42, &version.id, true).await.is_err());
+    archive.assert_async().await;
+    // Never listed as a save that only looks protected.
+    sidecar_put.assert_async().await;
+
+    // Not being protected is what unlocking is after.
+    store.set_locked(42, &version.id, false).await.unwrap();
+}
+
+/// A share whose sidecars hold `bodies`, by file name.
+async fn share_with(bodies: &[(&str, String)]) -> mockito::ServerGuard {
+    let mut server = mockito::Server::new_async().await;
+    let names: Vec<_> = bodies.iter().map(|(name, _)| *name).collect();
+    server
+        .mock("PROPFIND", "/42")
+        .with_status(207)
+        .with_body(multistatus(&names))
+        .create_async()
+        .await;
+    for (name, body) in bodies {
+        server
+            .mock("GET", format!("/42/{name}").as_str())
+            .with_body(body)
+            .create_async()
+            .await;
+    }
+    server
+}
+
+#[tokio::test]
+async fn an_unreadable_newest_save_fails_the_listing_and_is_named() {
+    let old = sidecar("0000000000001_device-a", "old");
+    for broken in ["{", "", r#"{"id":"0000000000002_device-b"}"#] {
+        let server = share_with(&[
+            ("0000000000001_device-a.json", old.clone()),
+            ("0000000000002_device-b.json", broken.into()),
+        ])
+        .await;
+        let error = store(&server.url()).list(42).await.unwrap_err();
+        assert!(
+            error.to_string().contains("42/0000000000002_device-b.json"),
+            "{error}"
+        );
+    }
+    // Also when it is the only one, which would otherwise look like an empty share.
+    let server = share_with(&[("0000000000001_device-a.json", "{".into())]).await;
+    assert!(store(&server.url()).list(42).await.is_err());
+}
+
+#[tokio::test]
+async fn an_old_unreadable_save_or_a_foreign_file_does_not_stop_the_sync() {
+    let server = share_with(&[
+        ("0000000000001_device-a.json", "{".into()),
+        (
+            "0000000000002_device-b.json",
+            sidecar("0000000000002_device-b", "new"),
+        ),
+        ("notes.json", "{".into()),
+    ])
+    .await;
+    let listed = store(&server.url()).list(42).await.unwrap();
+    assert_eq!(1, listed.len());
+    assert_eq!("new", listed[0].content_hash);
+}

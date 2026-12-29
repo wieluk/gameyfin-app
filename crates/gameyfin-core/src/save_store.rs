@@ -257,16 +257,25 @@ fn new_version(
     })
 }
 
-/// Removes the oldest unlocked versions past the limit, never `stored`. Failures are only logged.
-async fn prune(store: &dyn SaveStore, game_id: i64, keep: usize, stored: &str) -> StoreResult<()> {
-    let versions = store.list(game_id).await?;
-    let others = versions.iter().filter(|v| !v.locked && v.id != stored);
-    for stale in others.skip(keep - 1) {
+/// Removes the oldest unlocked versions past the limit. Failures are only logged.
+///
+/// Only ones in `seen`, the listing from before the upload: a save another PC stored since was
+/// built on without this one, and two PCs cleaning up at once would delete each other's.
+async fn prune(store: &dyn SaveStore, game_id: i64, keep: usize, seen: &[SaveVersion]) {
+    // Listed again, since one may have been protected or deleted meanwhile.
+    let versions = match store.list(game_id).await {
+        Ok(versions) => versions,
+        Err(e) => return tracing::warn!(game_id, error = %e, "old saves stay for now"),
+    };
+    let old = versions
+        .iter()
+        .filter(|v| !v.locked && seen.iter().any(|s| s.id == v.id));
+    // The save just stored is the first of those kept.
+    for stale in old.skip(keep - 1) {
         if let Err(e) = store.delete(game_id, &stale.id).await {
             tracing::warn!(game_id, version = %stale.id, error = %e, "an old save stays");
         }
     }
-    Ok(())
 }
 
 /// The lock is a marker file of its own. In the sidecar too, it could never be undone.
@@ -328,7 +337,7 @@ impl SaveStore for FolderStore {
         let version = new_version(game_id, &existing, size, metadata)?;
         self.insert(game_id, archive, &version).await?;
 
-        prune(self, game_id, self.max_versions, &version.id).await?;
+        prune(self, game_id, self.max_versions, &existing).await;
         Ok(UploadOutcome::Stored(Box::new(version)))
     }
 
@@ -566,18 +575,38 @@ impl SaveStore for WebDavStore {
             .collect();
 
         let mut versions = Vec::new();
-        for name in names.iter().filter(|n| n.ends_with(".json")) {
-            let response = self.request(Method::GET, &format!("{dir}/{name}")).await?;
+        let mut unreadable = Vec::new();
+        for id in names.iter().filter_map(|name| name.strip_suffix(".json")) {
+            let response = self
+                .request(Method::GET, &format!("{dir}/{id}.json"))
+                .await?;
             // Gone since the listing. Any other failure would hide a save, maybe the newest.
             if response.status() == StatusCode::NOT_FOUND {
                 continue;
             }
             let response = accepted(response, "webdav get")?;
             let text = response.text().await.map_err(ApiError::Transport)?;
-            versions.extend(serde_json::from_str::<SaveVersion>(&text));
+            match serde_json::from_str::<SaveVersion>(&text) {
+                Ok(version) => versions.push(version),
+                Err(e) => {
+                    tracing::warn!(game_id, id, error = %e, "a save's details cannot be read");
+                    unreadable.push(id);
+                }
+            }
         }
 
-        Ok(finish_listing(versions, &locked))
+        let versions = finish_listing(versions, &locked);
+        // It may be the current save. An older one only misses from the history, which must not
+        // stop every backup from then on.
+        let newest = versions.first().map_or("", |v| v.id.as_str());
+        let hidden = |id: &&str| id_millis(id).is_some() && *id > newest;
+        if let Some(id) = unreadable.into_iter().find(hidden) {
+            return Err(ApiError::Other(format!(
+                "The newest save on the WebDAV share cannot be read. If this keeps happening, \
+                 delete {dir}/{id}.json there."
+            )));
+        }
+        Ok(versions)
     }
 
     async fn upload(
@@ -595,7 +624,7 @@ impl SaveStore for WebDavStore {
         let version = new_version(game_id, &existing, size, metadata)?;
         self.insert(game_id, archive, &version).await?;
 
-        prune(self, game_id, self.max_versions, &version.id).await?;
+        prune(self, game_id, self.max_versions, &existing).await;
         Ok(UploadOutcome::Stored(Box::new(version)))
     }
 
@@ -645,14 +674,14 @@ impl SaveStore for WebDavStore {
 
     async fn set_locked(&self, game_id: i64, version_id: &str, locked: bool) -> StoreResult<()> {
         let path = format!("{game_id}/{version_id}.locked");
-        let response = if locked {
-            self.put(&path, Vec::new()).await?
-        } else {
-            self.request(Method::DELETE, &path).await?
-        };
+        if locked {
+            accepted(self.put(&path, Vec::new()).await?, "webdav lock")?;
+            return Ok(());
+        }
+        let response = self.request(Method::DELETE, &path).await?;
         // Unlocking something already unlocked is a 404, which is the state we wanted.
         if response.status() != StatusCode::NOT_FOUND {
-            accepted(response, "webdav lock")?;
+            accepted(response, "webdav unlock")?;
         }
         Ok(())
     }
@@ -1015,6 +1044,50 @@ mod folder_tests {
         let listed = store.list(42).await.unwrap();
         assert_eq!(1, listed.len(), "{listed:?}");
         assert_eq!("played-since", listed[0].content_hash);
+    }
+
+    #[tokio::test]
+    async fn two_pcs_cleaning_up_at_once_keep_both_new_saves() {
+        let root = scratch("cleanuprace");
+        let store = store_with(&root, 1).await;
+        written_at(&root, 1, "common");
+        // Both listed the store before either stored its save.
+        let seen = store.list(42).await.unwrap();
+        written_at(&root, 2, "ours");
+        written_at(&root, 3, "theirs");
+
+        prune(&store, 42, 1, &seen).await;
+        prune(&store, 42, 1, &seen).await;
+
+        let hashes = |versions: Vec<SaveVersion>| -> Vec<_> {
+            versions.into_iter().map(|v| v.content_hash).collect()
+        };
+        assert_eq!(
+            vec!["theirs", "ours"],
+            hashes(store.list(42).await.unwrap())
+        );
+
+        // Once a PC has seen both, the limit counts again.
+        let file = archive(&root, b"PK\x03\x04one");
+        store
+            .upload(42, &file, &meta("later", None, true))
+            .await
+            .unwrap();
+        assert_eq!(vec!["later"], hashes(store.list(42).await.unwrap()));
+    }
+
+    #[tokio::test]
+    async fn a_save_protected_during_an_upload_survives_its_cleanup() {
+        let root = scratch("lockrace");
+        let store = store_with(&root, 1).await;
+        let kept = written_at(&root, 1, "kept");
+        let seen = store.list(42).await.unwrap();
+        store.set_locked(42, &kept, true).await.unwrap();
+        written_at(&root, 2, "ours");
+
+        prune(&store, 42, 1, &seen).await;
+
+        assert_eq!(2, store.list(42).await.unwrap().len());
     }
 
     #[test]
